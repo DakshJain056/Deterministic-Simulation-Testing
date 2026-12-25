@@ -7,6 +7,7 @@ members = [
     "crates/real-runtime",
     "crates/chaos-cli",
     "crates/chaos-proxy",
+    "crates/chaos-wasm",
 ]
 
 [workspace.package]

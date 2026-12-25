@@ -22,6 +22,6 @@
 | `T15` | V2 Opt-2 | `chaos-cli` | Helium | DONE | `chaos-cli verify` exit codes `0`/`1`/`2` + ASCII timeline + offline HTML report (`sample_valid_kv`: `0`, `sample_buggy_lock`: `1`, `5 -> 2` ops; 73 workspace tests passed) |
 | `T16` | V2 Opt-3 | `chaos-proxy` | Hydrogen | DONE | Protocol-agnostic Tokio TCP chaos proxy (`config.rs`, `proxy.rs`, active-stream RST preemption, asymmetric links, blackhole, drop/delay; 6 async/unit tests, 79 workspace tests passed) |
 | `T17` | V2 Opt-3 | `chaos-proxy`, `chaos-cli` | Hydrogen | DONE | RAII `ProcessGuard` + `ProcessNemesis` (`SIGKILL`/restart/`Drop`/panic/`SIGINT` reap) + `chaos-cli proxy-test` E2E (`83` workspace tests passed; binary smoke `kills=1, restarts=1, isolations=1`, `ALL_REAPED_OK`) |
-| `T18` | V2 Opt-4 | `chaos-wasm` | Hydrogen | TODO | Sans-IO `wasm-bindgen` bridge compiling cleanly to `wasm32` |
+| `T18` | V2 Opt-4 | `chaos-wasm` | Hydrogen | DONE | Sans-IO `wasm-bindgen` bridge (`WasmChaosLab`, `wasm32-unknown-unknown` check exit `0`, 5 native unit tests, 88 workspace tests passed) |
 | `T19` | V2 Opt-4 | `viewer` | Helium | TODO | Dual-mode Live WASM Chaos Lab + Universal Trace/History Inspector |
 | `T20` | V2 Final | `.github`, `README.md` | Hydrogen | TODO | GitHub Actions CI + Pages WASM deploy + Tool-Positioned README |

@@ -261,3 +261,16 @@
   - `./scripts/gate_ticket.sh`: exit `0` — Sans-IO OK; Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`); `83` tests passed, `0` failed (`chaos-cli`: 10 in `4.09s`, `chaos-proxy`: 9 in `0.06s`, `oracle`: 30 in `4.24s`, `raft-core`: 19 in `0.00s`, `real-runtime`: 4 in `0.02s`, `sim-kernel` unit: 10 in `0.71s`, `phase2_cluster`: 1 in `36.52s`)
   - Binary smoke test (`target/debug/chaos-cli proxy-test --config ...`, `duration=4s`, `crash_interval=2s`, `partition_interval=2s`, `heal_window=1s`): `EXIT: 0`, `kills=1 | restarts=1 | isolations=1 | blackholes=0`, `Workload exit code: 0`, `PASS: verified 1 ops across 1 keys in 0.04 ms`, `SPAWNED_PIDS: [538947, 538955]`, `ALL_REAPED_OK`
 - **Notes for Next Ticket (`T18`):** Option 3 (`T16`–`T17`) is complete and verified end-to-end. `T18` begins Option 4 (`crates/chaos-wasm`, Sans-IO `wasm-bindgen` bridge compiling to `wasm32`).
+
+## Handover — T18: Sans-IO WebAssembly Engine Bridge (`crates/chaos-wasm`)
+- **Date / Model Used:** 2026-12-25 / Gemini Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `Cargo.toml` — added `"crates/chaos-wasm"` workspace member
+  - `crates/chaos-wasm/Cargo.toml` — `cdylib`+`rlib` manifest (`raft-core`, `sim-kernel`, `oracle`, `wasm-bindgen = "0.2"`, `serde_json`, `rand`, and wasm32-scoped `getrandom = { version = "0.2", features = ["js"] }`)
+  - `crates/chaos-wasm/src/lib.rs` — `WasmChaosLab` matching `specs/contracts_v2.md` Section 3 (`new`, `try_new`, `run_duration_ms`, `step_ms`, `isolate_leader`, `kill_node`, `restart_node`, `heal_all`, `shrink_and_export`), `InteractiveCluster` built over `sim-kernel`/`oracle` primitives with `Pause` sentinel stepping, `node_epoch` timer fencing, `DirtyReboot`, and 5 native unit tests
+- **Decisions & Gotchas Logged:** `ADR-021` (no new gotchas; both `wasm32-unknown-unknown` check and `./scripts/gate_ticket.sh` passed on first run)
+- **Verification Output:**
+  - `rustup target add wasm32-unknown-unknown && cargo check --target wasm32-unknown-unknown -p chaos-wasm`: exit `0` (`Finished dev profile in 16.85s`, 0 warnings)
+  - `./scripts/gate_ticket.sh`: exit `0` — Sans-IO OK; Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`); `88` tests passed, `0` failed (`chaos-cli`: 10 in `5.31s`, `chaos-proxy`: 9 in `0.06s`, `chaos-wasm`: 5 in `4.81s`, `oracle`: 30 in `5.12s`, `raft-core`: 19 in `0.00s`, `real-runtime`: 4 in `0.02s`, `sim-kernel` unit: 10 in `0.86s`, `phase2_cluster`: 1 in `52.09s`)
+- **Notes for Next Ticket (`T19`):** `chaos-wasm` compiles cleanly for `wasm32-unknown-unknown` and exports `WasmChaosLab` matching `specs/contracts_v2.md` Section 3 verbatim. `run_duration_ms`, `step_ms`, and `shrink_and_export` return compact JSON (`shrink_and_export` returns `{"error":"..."}` when a seed does not fail within `duration_ms`). `T19` can build with `wasm-pack` (or `wasm-bindgen` CLI) into `viewer/pkg` and wire Dual-Mode Live WASM Chaos Lab into `viewer/index.html`.

@@ -1,0 +1,20 @@
+[package]
+name = "chaos-wasm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+raft-core = { path = "../raft-core" }
+sim-kernel = { path = "../sim-kernel" }
+oracle = { path = "../oracle" }
+wasm-bindgen = "0.2"
+serde_json.workspace = true
+rand.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# rand_core 0.6 (via sim-kernel -> rand/rand_chacha) pulls getrandom 0.2,
+# which requires the "js" feature to compile on wasm32-unknown-unknown.
+getrandom = { version = "0.2", features = ["js"] }
