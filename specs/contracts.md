@@ -269,3 +269,12 @@ Exported `trace.json` MUST follow this exact top-level structure:
 }
 ```
 *(In Rust, use `#[serde(tag = "type")]` on `TraceEventKind` so JSON matches the exact `"type": "..."` objects above.)*
+
+## 5. Backend versions
+
+[Versioned backend boundaries](backend_versions.md) govern additive evidence,
+fault and execution contracts. The legacy TraceFile in section 4 remains an
+inspection format with its original numeric types and digest scope. Its
+nullable violation field reports the presence of a recorded violation.
+Evidence coverage is unknown unless supplied separately. Core public types,
+RPCs, durable state and V1 post-swap CAS semantics retain their existing contracts.

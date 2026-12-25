@@ -218,3 +218,12 @@
 - **Status:** Accepted
 - **Decision:** Pin baseline evidence to the audited commit and lockfile. Record fresh runs separately from historical audit observations. Use the board for ownership and the selected card for the write scope and gates. Give the existing ADR-015 entries [CLI](#adr-015-cli-metrics) and [runtime](#adr-015-real-runtime) aliases while keeping their original headings and text.
 - **Alternatives considered:** Treating the historical audit observations as current checks would obscure unavailable artifacts. Renumbering either ADR-015 would change existing references. Shipping the full draft queue in T21 would exceed the selected card's scope.
+
+## ADR-025: Independent backend versions and legacy readers
+
+- **Date / Ticket:** 2026-12-26 / T22
+- **Status:** Accepted for producer implementation in the designated tickets
+- **Context:** The baseline replay can exit 0 with a known violation. Legacy traces do not establish coverage or dispatch, and V1 and V2 histories disagree on successful CAS result semantics.
+- **Decision:** Version verdict, session, execution, fault and evidence independently. Preserve established readers and export new representations separately. Reject unsupported explicit versions and record missing evidence as unknown. Reserve execution version 1 for portable sampling of the historical stream topology and version 2 for isolated streams in the shared simulation session. Use per-node election derivation and an explicit generation.
+- **Alternatives considered:** A single version across all outputs couples incompatible release cycles. Adding new event tags or semantic fields to the legacy trace can invalidate readers or misstate historical evidence. Splitting RNG streams during the portable sampler change would obscure the source of replay differences.
+- **Consequences:** Producer tickets implement and test their applicable boundaries. The [registry](../../specs/backend_versions.md) assigns owners and compatibility gates. No runtime, Rust type, wire or durable-state implementation changed in T22.

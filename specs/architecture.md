@@ -9,7 +9,7 @@ Building a **Deterministic Simulation Testing (DST)** engine puts this project i
 2. **FLP Impossibility & Split-Brain:** Raft chooses **Safety (CP)** over **Availability (AP)** during partitions.
 3. **Consistency Models & Linearizability:** Every client op appears atomic at a single point between invoke and complete; **ReadIndex** fixes Stale Leader Reads.
 4. **Sans-IO Architecture:** Pure deterministic state machine `(State, Event) -> (NewState, Vec<Effect>)` with zero sockets, timers, disks, or system clocks inside `raft-core`.
-5. **Deterministic Simulation Testing:** Replace wall clock, scheduler, RNG, network, and disk flushes with a single seeded `ChaCha8Rng` and discrete-event priority queue so hours of chaos run in seconds and replay bit-for-bit.
+5. **Deterministic Simulation Testing:** Drive virtual scheduling, networking and disk effects from an ordered event queue and one root seed. [Execution versions](backend_versions.md#execution-versions-and-root-seed) bind seed derivation, stream ownership and replay semantics.
 
 ---
 
@@ -53,3 +53,12 @@ Zero-build HTML5 Canvas viewer showing horizontal lifelines (Nodes 0–4 + Clien
 - **Phase 3 (`sim-kernel/chaos.rs`):** 4 profiles (`flaky-wan`, `partition-storm`, `crash-recovery`, `apocalypse`) + mandatory final 10s quiet heal-and-converge liveness check.
 - **Phase 4 (`oracle`):** Continuous white-box Raft invariants after every step (`ElectionSafety`, `LeaderAppendOnly`, `LogMatching`, `StateMachineSafety`), per-key Wing & Gong linearizability checker, and `--shrink` delta-debugging trace minimizer.
 - **Phase 5 (`real-runtime`, `chaos-cli`, `viewer`):** Thin Tokio TCP runtime, `rayon` multi-core CLI (`fuzz`, `replay`, `benchmark-mutations`), interactive Canvas viewer, and pre-loaded shrunk traces (`figure8`, `stale-leader-read`).
+
+## 4. Execution and evidence boundaries
+
+The simulation owns virtual time and deterministic RNG state. The real runtime
+shares the Sans-IO Raft core and records observed process and TCP behavior.
+The [compatibility matrix](backend_versions.md#compatibility-matrix) defines
+the versioned interfaces and the evidence required for native/WASM parity and
+real-runtime verdicts. The phased exit criteria above describe the historical
+implementation milestones.

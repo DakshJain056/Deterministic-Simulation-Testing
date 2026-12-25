@@ -147,3 +147,10 @@
 - **Ticket / Files:** T21 (`docs/backend/baseline.md`, frozen `chaos-cli replay`)
 - **Behavior:** The old replay command returns exit 0 when it completes a replay that reports an injected violation. This is the historical contract in [ADR-015 for T10](DECISIONS.md#adr-015-cli-metrics). T21 changed documentation and found no new runtime failure.
 - **Rule for Future Agents:** **Use the recorded verdict or trace violation field when comparing pre-remediation replays. Preserve known failures as data.**
+
+## GOTCHA-020: Cached fixture paths can point to a deleted staged snapshot
+
+- **Ticket / Files:** T22 verification, `crates/chaos-cli/src/verify_cmd.rs` and staged delivery gate.
+- **Symptom:** The worktree mechanical gate exited 101 because `cli_verify_valid_buggy_and_invalid_exit_codes` tried to read the KV fixture from the deleted T21 staging snapshot. It returned 2 instead of 0.
+- **Cause / recovery:** The reused target directory supplied a test binary with `env!("CARGO_MANIFEST_DIR")` compiled against the staged snapshot path. The fixture exists in the project. A fresh target directory rebuilds those binaries for the current checkout.
+- **Rule for Future Agents:** **Use separate fresh Cargo target directories for the worktree gate and the staged snapshot whenever tests embed checkout paths.**

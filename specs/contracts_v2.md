@@ -144,3 +144,12 @@ impl WasmChaosLab {
     pub fn shrink_and_export(&self, duration_ms: u64) -> String;   // returns shrunk TraceFile JSON
 }
 ```
+
+## 4. Backend versions
+
+[Versioned backend boundaries](backend_versions.md) define additive verdict,
+session and evidence contracts. The historical exit meanings above apply
+to the legacy CLI. A command adopting the versioned CI verdict documents
+its exit changes. The legacy NDJSON records keep pre-swap KV CAS semantics.
+Existing proxy config and WASM methods remain available, with versioned
+artifacts exposed through separate outputs or entry points.
