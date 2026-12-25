@@ -1,10 +1,10 @@
 # chaos-sim: Linearizability Verifier, Localhost Chaos Proxy & Live WASM DST Lab
 
-[![Deploy WASM Viewer to GitHub Pages](https://github.com/DakshJain056/Deterministic-Simulation-Testing/actions/workflows/pages.yml/badge.svg)](https://github.com/DakshJain056/Deterministic-Simulation-Testing/actions/workflows/pages.yml)
+[![Deploy WASM Viewer to GitHub Pages](https://github.com/DakshJain056/chaos-sim/actions/workflows/pages.yml/badge.svg)](https://github.com/DakshJain056/chaos-sim/actions/workflows/pages.yml)
 
 > **One Rust binary (`chaos-cli`) + one zero-build browser lab to catch concurrency and consensus bugs before production.** Built in the lineage of FoundationDB and TigerBeetle (`VOPR`).
 
-**Live Interactive Browser Lab:** [dakshjain056.github.io/Deterministic-Simulation-Testing](https://dakshjain056.github.io/chaos-sim/) *(runs `raft-core` + `sim-kernel` + `oracle` compiled to WebAssembly right in your browser, plus a universal trace & NDJSON history inspector)*
+**Live Interactive Browser Lab:** [dakshjain056.github.io/chaos-sim](https://dakshjain056.github.io/chaos-sim/) *(runs `raft-core` + `sim-kernel` + `oracle` compiled to WebAssembly right in your browser, plus a universal trace & NDJSON history inspector)*
 
 ---
 
@@ -15,7 +15,7 @@
 2. **Single-Binary Localhost Chaos Proxy (`chaos-cli proxy-test`)**
    "Mini-Jepsen" for laptops and GitHub Actions. A protocol-agnostic Tokio TCP proxy mesh (`crates/chaos-proxy`) plus a deterministic `SIGKILL`/restart process nemesis with RAII + `SIGINT` cleanup. Injects latency, drops, asymmetric partitions, blackholes, and hard crashes against any clustered server binary, then automatically verifies and shrinks the workload's `ops.jsonl` history.
 3. **Live Browser WASM Chaos Lab + Sans-IO Raft DST Proof Engine**
-   Test-drive single-seed Deterministic Simulation Testing directly in the browser ([open live lab](https://dakshjain056.github.io/Deterministic-Simulation-Testing/)), inspect Lamport space-time RPC traces and shrunk Raft counterexamples, and review the full dual-runtime Sans-IO `raft-core` proof suite (`5/5` historical Raft bugs caught, `10,000/10,000` clean seeds passing, `2,097x` real-time parallel fuzzing).
+   Test-drive single-seed Deterministic Simulation Testing directly in the browser ([open live lab](https://dakshjain056.github.io/chaos-sim/)), inspect Lamport space-time RPC traces and shrunk Raft counterexamples, and review the full dual-runtime Sans-IO `raft-core` proof suite (`5/5` historical Raft bugs caught, `10,000/10,000` clean seeds passing, `2,097x` real-time parallel fuzzing).
 
 ---
 
@@ -184,7 +184,7 @@ done
 
 ### 4. Interactive Lamport Trace Viewer & Shrunk Failure Traces
 
-Open [`viewer/index.html`](viewer/index.html) locally (via `python3 -m http.server -d viewer 8080` or drag-and-drop on `file://`) or via GitHub Pages at [dakshjain056.github.io/Deterministic-Simulation-Testing/](https://dakshjain056.github.io/Deterministic-Simulation-Testing/) to inspect pre-shrunk failure traces frame-by-frame with zero build step.
+Open [`viewer/index.html`](viewer/index.html) locally (via `python3 -m http.server -d viewer 8080` or drag-and-drop on `file://`) or via GitHub Pages at [dakshjain056.github.io/chaos-sim/](https://dakshjain056.github.io/chaos-sim/) to inspect pre-shrunk failure traces frame-by-frame with zero build step.
 
 | Sample Trace | Size / Events | Faults Shrunk | Catching Oracle | Reproduce & Export Command |
 | :--- | :---: | :---: | :--- | :--- |
