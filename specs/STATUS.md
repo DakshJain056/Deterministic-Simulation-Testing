@@ -16,5 +16,5 @@
 | `T09` | Phase 4 | `oracle` | Hydrogen | TODO | Delta-debugging failure minimizer (`--shrink`) |
 | `T10` | Phase 5 | `chaos-cli` | Helium | TODO | `rayon` parallel fuzz, single-seed replay, mutation benchmarks |
 | `T11` | Phase 5 | `real-runtime` | Hydrogen | TODO | Localhost Tokio TCP + `sync_all` runtime & DST vs TCP bench |
-| `T12` | Phase 5 | `viewer` | Helium | TODO | Zero-build HTML5 Canvas Lamport trace viewer |
+| `T12` | Phase 5 | `viewer` | Helium | DONE | Zero-build HTML5 Canvas Lamport viewer (node + live browser verified, 0 JS errors; samples pending `T13`) |
 | `T13` | Final | All / `README.md` | Hydrogen | TODO | 10k seeds, 5/5 mutation table, sample traces, final README |

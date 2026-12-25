@@ -56,3 +56,10 @@
 - **Root Cause:** `scripts/ship_ticket.sh` stages everything with `git add -A`, and SSH remotes are blocked by sandbox isolation.
 - **Fix / Workaround:** Soft-reset the unpushed commit (`git reset --soft HEAD~1`), unstage foreign files (`git restore --staged viewer/index.html`), commit only ticket-owned files, and run only `git pull --rebase origin main` and `git push -u origin main` outside the sandbox.
 - **Rule for Future Agents:** **Check `git status` before shipping when parallel agents share the workspace; never sweep unrelated untracked files into your ticket commit, and only elevate `git pull`/`git push` for network/SSH.**
+
+## GOTCHA-007: Depth-1 `flat()` in Vanilla DOM Builder & Broad `edit_file` Replacements
+- **Ticket / Files:** T12 (`viewer/index.html`)
+- **Symptom:** Passing `rows` (an array of `[labelEl, valueEl]` pairs returned by `buildDetailRow`) into `el("div", { class: "detail-list" }, rows)` would stringify nested arrays as `[object HTMLDivElement]` because `children.flat()` only flattens depth 1; separately, an `edit_file` call targeting a repeated 2-line `renderInspector(); requestDraw();` snippet inserted `ev.timestamp_ns` into two functions where `ev` was out of scope.
+- **Root Cause:** `Array.prototype.flat()` defaults to depth `1`, and `edit_file` replaces every matching occurrence in the file.
+- **Fix / Workaround:** Changed `children.flat()` to `children.flat(Infinity)`, switched all three `cursorClock` updates to safely read `state.selection ? state.selection.timestamp_ns : 0`, and verified zero `[object ...]` text plus zero JS console errors in a real browser.
+- **Rule for Future Agents:** **Use `flat(Infinity)` in variadic DOM builders, include unique surrounding context in `edit_file` targets, and inspect the replacement count in every `edit_file` response.**

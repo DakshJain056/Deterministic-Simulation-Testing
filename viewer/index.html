@@ -1,0 +1,3540 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>chaos-sim — Lamport Space-Time Trace Viewer</title>
+  <style>
+    :root {
+      --bg-page: #f4efe6;
+      --bg-panel: #faf7f2;
+      --bg-canvas: #fcfaf6;
+      --bg-toolbar: #ece4d6;
+      --bg-chip: #e4dac9;
+      --bg-hover: #e7dfd0;
+      --border: #d3c9b7;
+      --border-strong: #b4a792;
+      --ink: #1c2228;
+      --ink-muted: #56606b;
+      --ink-faint: #848e98;
+
+      --vote: #b86209;
+      --vote-reply: #d18426;
+      --ae: #0f766e;
+      --ae-reply: #0369a1;
+      --client: #4338ca;
+      --drop: #b91c1c;
+      --drop-bg: #fef2f2;
+      --drop-border: #dc2626;
+      --ok: #166534;
+      --ok-bg: #eef7f0;
+      --ok-border: #86efac;
+
+      --leader-fg: #92400e;
+      --leader-bg: #fef3c7;
+      --leader-bd: #d97706;
+      --cand-fg: #075985;
+      --cand-bg: #e0f2fe;
+      --cand-bd: #38bdf8;
+      --foll-fg: #475569;
+      --foll-bg: #e9edf1;
+      --foll-bd: #94a3b8;
+
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg-page);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    /* Header Toolbar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      padding: 8px 14px;
+      background: var(--bg-toolbar);
+      border-bottom: 1px solid var(--border-strong);
+      flex-shrink: 0;
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      margin-right: 4px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .brand .tag {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      padding: 1px 6px;
+      border-radius: 3px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-panel);
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    .brand .tag.source-demo {
+      background: #fef3c7;
+      border-color: #d97706;
+      color: #92400e;
+    }
+
+    .brand .tag.source-file {
+      background: #e0f2fe;
+      border-color: #0284c7;
+      color: #075985;
+    }
+
+    .meta-strip {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      flex: 1;
+      min-width: 180px;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 3px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .chip .k {
+      color: var(--ink-muted);
+      font-family: var(--sans);
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .chip.shrunk {
+      background: #fff7ed;
+      border-color: #ea580c;
+      color: #9a3412;
+    }
+
+    .chip.bug-active {
+      background: #fef2f2;
+      border-color: #dc2626;
+      color: #991b1b;
+      font-weight: 600;
+    }
+
+    .chip.copyable {
+      cursor: pointer;
+    }
+
+    .chip.copyable:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+
+    .loader-controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    button, .file-btn, select {
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink);
+      background: var(--bg-panel);
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      padding: 4px 9px;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease;
+      white-space: nowrap;
+    }
+
+    button:hover, .file-btn:hover, select:hover {
+      background: #ffffff;
+      border-color: #8f816d;
+    }
+
+    button:active, .file-btn:active {
+      background: var(--bg-chip);
+    }
+
+    button.active {
+      background: var(--ink);
+      color: #faf7f2;
+      border-color: var(--ink);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .file-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: var(--ink);
+      color: #faf7f2;
+      border-color: var(--ink);
+    }
+
+    .file-btn:hover {
+      background: #2f3842;
+      border-color: #2f3842;
+    }
+
+    .file-btn input[type="file"] {
+      display: none;
+    }
+
+    .sample-btn {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 4px 8px;
+    }
+
+    /* Violation / Status Banner */
+    .banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 7px 14px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .banner.violation {
+      background: linear-gradient(90deg, #991b1b 0%, #b91c1c 100%);
+      color: #fef2f2;
+      border-bottom-color: #7f1d1d;
+    }
+
+    .banner.clean {
+      background: var(--ok-bg);
+      color: var(--ok);
+      border-bottom-color: #bbf7d0;
+    }
+
+    .banner.error {
+      background: #fff7ed;
+      color: #9a3412;
+      border-bottom-color: #fdba74;
+    }
+
+    .banner-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .oracle-badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      padding: 2px 7px;
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.18);
+      border: 1px solid rgba(255, 255, 255, 0.35);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .banner.clean .oracle-badge {
+      background: #dcfce7;
+      border-color: #86efac;
+      color: #166534;
+    }
+
+    .banner-msg {
+      font-size: 12.5px;
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .banner-time {
+      font-family: var(--mono);
+      font-size: 11px;
+      opacity: 0.9;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .banner-jump {
+      background: #ffffff;
+      color: #991b1b;
+      border-color: #fecaca;
+      font-weight: 700;
+      padding: 3px 10px;
+      flex-shrink: 0;
+    }
+
+    .banner-jump:hover {
+      background: #fee2e2;
+      border-color: #fca5a5;
+    }
+
+    /* Notice Toast (subtle inline note when falling back from missing sample) */
+    .notice-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 14px;
+      background: #fef9e7;
+      border-bottom: 1px solid #e6d5a3;
+      color: #7c5210;
+      font-size: 11.5px;
+      flex-shrink: 0;
+    }
+
+    .notice-bar.visible {
+      display: flex;
+    }
+
+    .notice-bar button {
+      padding: 1px 6px;
+      font-size: 11px;
+      border-color: #e0c98a;
+      background: transparent;
+      color: #7c5210;
+    }
+
+    /* Controls Bar */
+    .controls-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 12px;
+      padding: 5px 14px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .ctrl-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .ctrl-group .sep {
+      width: 1px;
+      height: 18px;
+      background: var(--border);
+      margin: 0 4px;
+    }
+
+    .zoom-readout {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+      min-width: 66px;
+      text-align: center;
+    }
+
+    .filter-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-panel);
+      font-size: 11px;
+      color: var(--ink);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .filter-chip.off {
+      opacity: 0.42;
+      text-decoration: line-through;
+    }
+
+    .swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+
+    .swatch.dashed {
+      border-radius: 0;
+      height: 2px;
+      border-top: 2px dashed var(--drop);
+      background: transparent;
+    }
+
+    .cursor-clock {
+      margin-left: auto;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    /* Main Split Area */
+    .workspace {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .canvas-column {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      position: relative;
+      background: var(--bg-canvas);
+    }
+
+    .canvas-wrap {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+      cursor: grab;
+      user-select: none;
+      touch-action: none;
+    }
+
+    .canvas-wrap.dragging {
+      cursor: grabbing;
+    }
+
+    .canvas-wrap.pointer {
+      cursor: pointer;
+    }
+
+    canvas#timelineCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .drop-overlay {
+      position: absolute;
+      inset: 8px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      border: 2px dashed var(--ae);
+      border-radius: 8px;
+      background: rgba(250, 247, 242, 0.92);
+      color: var(--ae);
+      font-size: 16px;
+      font-weight: 700;
+      pointer-events: none;
+      z-index: 30;
+    }
+
+    .drop-overlay.visible {
+      display: flex;
+    }
+
+    .tooltip {
+      position: absolute;
+      pointer-events: none;
+      z-index: 20;
+      max-width: 340px;
+      padding: 7px 9px;
+      border-radius: 5px;
+      background: rgba(28, 34, 40, 0.95);
+      color: #f8f5ef;
+      font-size: 11.5px;
+      line-height: 1.38;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      display: none;
+      white-space: pre-line;
+      font-family: var(--mono);
+    }
+
+    /* Minimap */
+    .minimap-wrap {
+      height: 46px;
+      flex-shrink: 0;
+      border-top: 1px solid var(--border);
+      background: #f0eadf;
+      position: relative;
+      cursor: ew-resize;
+      user-select: none;
+    }
+
+    canvas#minimapCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    /* Legend Footer */
+    .legend-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 14px;
+      padding: 4px 12px;
+      background: var(--bg-toolbar);
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--ink-muted);
+      flex-shrink: 0;
+    }
+
+    .legend-items {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+
+    .legend-box {
+      width: 12px;
+      height: 8px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+
+    .legend-line {
+      width: 16px;
+      height: 0;
+      border-top: 2px solid #000;
+      display: inline-block;
+    }
+
+    .legend-line.dashed {
+      border-top-style: dashed;
+      border-top-color: var(--drop);
+    }
+
+    .legend-hint {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-faint);
+    }
+
+    /* Inspector Sidebar */
+    .sidebar {
+      width: 356px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border-strong);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow-y: auto;
+    }
+
+    .sidebar-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      background: var(--bg-toolbar);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 5;
+    }
+
+    .sidebar-header h2 {
+      margin: 0;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink);
+    }
+
+    .sidebar-body {
+      padding: 10px 12px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      overflow: hidden;
+    }
+
+    .card-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 9px;
+      background: #f5f0e7;
+      border-bottom: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-muted);
+    }
+
+    .card-body {
+      padding: 8px 9px;
+    }
+
+    .role-badge {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 3px;
+      border: 1px solid transparent;
+    }
+
+    .role-Leader {
+      color: var(--leader-fg);
+      background: var(--leader-bg);
+      border-color: var(--leader-bd);
+    }
+
+    .role-Candidate {
+      color: var(--cand-fg);
+      background: var(--cand-bg);
+      border-color: var(--cand-bd);
+    }
+
+    .role-Follower {
+      color: var(--foll-fg);
+      background: var(--foll-bg);
+      border-color: var(--foll-bd);
+    }
+
+    .role-Crashed {
+      color: #f8fafc;
+      background: #334155;
+      border-color: #0f172a;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+
+    .metric {
+      padding: 5px 6px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+
+    .metric .label {
+      font-size: 9.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-muted);
+    }
+
+    .metric .val {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-top: 1px;
+    }
+
+    .snap-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 7px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-muted);
+    }
+
+    .snap-nav {
+      display: flex;
+      gap: 4px;
+    }
+
+    .snap-nav button {
+      padding: 1px 6px;
+      font-size: 10.5px;
+    }
+
+    .detail-list {
+      display: grid;
+      grid-template-columns: 92px 1fr;
+      gap: 4px 8px;
+      font-size: 11.5px;
+    }
+
+    .detail-list .dk {
+      color: var(--ink-muted);
+      font-weight: 500;
+    }
+
+    .detail-list .dv {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink);
+      word-break: break-word;
+    }
+
+    table.data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    table.data-table th {
+      text-align: left;
+      padding: 4px 6px;
+      border-bottom: 1px solid var(--border-strong);
+      background: #faf7f2;
+      font-family: var(--sans);
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-muted);
+    }
+
+    table.data-table td {
+      padding: 4px 6px;
+      border-bottom: 1px solid #ece6da;
+      vertical-align: top;
+      word-break: break-word;
+    }
+
+    table.data-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    table.data-table tr.row-uncommitted {
+      background: #fffbeb;
+    }
+
+    table.data-table tr.row-applied {
+      background: #f0fdf4;
+    }
+
+    .state-dot {
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+
+    .state-dot.applied { background: #16a34a; }
+    .state-dot.committed { background: #0284c7; }
+    .state-dot.uncommitted { background: #d97706; }
+
+    .link-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 6px;
+    }
+
+    .link-pill {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      padding: 2px 6px;
+      border-radius: 3px;
+      background: #fef2f2;
+      border: 1px solid #fca5a5;
+      color: #991b1b;
+    }
+
+    .empty-state {
+      color: var(--ink-faint);
+      font-style: italic;
+      font-size: 11.5px;
+      padding: 4px 0;
+    }
+
+    details.raw-json summary {
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      padding: 5px 9px;
+      background: #f5f0e7;
+    }
+
+    details.raw-json pre {
+      margin: 0;
+      padding: 8px 9px;
+      max-height: 220px;
+      overflow: auto;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      line-height: 1.35;
+      background: #1f2428;
+      color: #e6edf3;
+    }
+
+    .node-jump-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .node-jump-pills button {
+      padding: 2px 7px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+    }
+
+    @media (max-width: 960px) {
+      .workspace {
+        flex-direction: column;
+      }
+      .sidebar {
+        width: 100%;
+        height: 40%;
+        border-left: none;
+        border-top: 1px solid var(--border-strong);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <!-- Top Header & Trace Loader -->
+    <header class="topbar">
+      <div class="brand">
+        <h1>chaos-sim Lamport Viewer</h1>
+        <span id="sourceBadge" class="tag source-demo">Demo Fallback</span>
+      </div>
+
+      <div id="metaStrip" class="meta-strip"></div>
+
+      <div class="loader-controls">
+        <label class="file-btn" title="Load an exported TraceFile JSON (specs/contracts.md Section 4)">
+          Open trace.json
+          <input id="fileInput" type="file" accept=".json,application/json">
+        </label>
+        <select id="sampleSelect" aria-label="Sample trace selector">
+          <option value="samples/figure8.json">samples/figure8.json</option>
+          <option value="samples/stale_leader_read.json">samples/stale_leader_read.json</option>
+          <option value="builtin:figure8">Built-in: Figure 8 Demo</option>
+          <option value="builtin:stale_leader_read">Built-in: Stale Read Demo</option>
+        </select>
+        <button id="btnSampleFig8" class="sample-btn" title="Quick-load viewer/samples/figure8.json (falls back to built-in demo if missing or file://)">figure8.json</button>
+        <button id="btnSampleStale" class="sample-btn" title="Quick-load viewer/samples/stale_leader_read.json (falls back to built-in demo if missing or file://)">stale_leader_read.json</button>
+      </div>
+    </header>
+
+    <!-- Violation or Pass Banner -->
+    <div id="banner" class="banner clean">
+      <div class="banner-left">
+        <span id="bannerOracle" class="oracle-badge">OK</span>
+        <span id="bannerMsg" class="banner-msg">No trace loaded.</span>
+      </div>
+      <span id="bannerTime" class="banner-time"></span>
+      <button id="btnJumpViolation" class="banner-jump" style="display:none;">Jump to Violation</button>
+    </div>
+
+    <!-- Subtle Fallback Notice -->
+    <div id="noticeBar" class="notice-bar">
+      <span id="noticeText"></span>
+      <button id="btnDismissNotice" type="button">Dismiss</button>
+    </div>
+
+    <!-- Navigation & Filter Bar -->
+    <div class="controls-bar">
+      <div class="ctrl-group">
+        <button id="btnZoomOut" title="Zoom out (-)">−</button>
+        <span id="zoomReadout" class="zoom-readout">1.0×</span>
+        <button id="btnZoomIn" title="Zoom in (+)">+</button>
+        <button id="btnFit" title="Fit entire trace (0)">Fit</button>
+        <span class="sep"></span>
+        <button id="btnPrevEvent" title="Previous event ([)">◀ Event</button>
+        <button id="btnNextEvent" title="Next event (])">Event ▶</button>
+        <button id="btnPlay" title="Auto-step through events (Space)">Play</button>
+      </div>
+
+      <div class="ctrl-group" id="filterBar">
+        <span class="filter-chip" data-filter="vote"><span class="swatch" style="background:var(--vote)"></span>Vote</span>
+        <span class="filter-chip" data-filter="append"><span class="swatch" style="background:var(--ae)"></span>Append</span>
+        <span class="filter-chip" data-filter="client"><span class="swatch" style="background:var(--client)"></span>ClientOp</span>
+        <span class="filter-chip" data-filter="dropped"><span class="swatch dashed"></span>Dropped</span>
+        <span class="filter-chip" data-filter="partitions"><span class="swatch" style="background:rgba(225,86,65,0.45)"></span>Partitions</span>
+        <span class="filter-chip" data-filter="snapshots"><span class="swatch" style="background:var(--leader-bd)"></span>Snapshots</span>
+        <span class="filter-chip" data-filter="labels">Labels</span>
+      </div>
+
+      <div id="cursorClock" class="cursor-clock">t = 0.00 ms</div>
+    </div>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace">
+      <section class="canvas-column">
+        <div id="canvasWrap" class="canvas-wrap">
+          <canvas id="timelineCanvas"></canvas>
+          <div id="tooltip" class="tooltip"></div>
+          <div id="dropOverlay" class="drop-overlay">Drop trace.json to inspect</div>
+        </div>
+        <div id="minimapWrap" class="minimap-wrap" title="Click or drag to jump along the virtual timeline">
+          <canvas id="minimapCanvas"></canvas>
+        </div>
+        <footer class="legend-bar">
+          <div class="legend-items">
+            <span class="legend-item"><span class="legend-line" style="border-top-color:var(--vote)"></span>RequestVote</span>
+            <span class="legend-item"><span class="legend-line" style="border-top-color:var(--ae)"></span>AppendEntries</span>
+            <span class="legend-item"><span class="legend-line" style="border-top-color:var(--client)"></span>ClientOp</span>
+            <span class="legend-item"><span class="legend-line dashed"></span>Dropped ×</span>
+            <span class="legend-item"><span class="legend-box" style="background:rgba(225,86,65,0.28);border:1px solid rgba(198,63,44,0.65)"></span>Partition</span>
+            <span class="legend-item"><span class="legend-box" style="background:#334155"></span>Crashed</span>
+          </div>
+          <span class="legend-hint">Drag: pan · Wheel: zoom · Click lifeline: snapshot · V: violation · 0: fit</span>
+        </footer>
+      </section>
+
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <h2>Inspector</h2>
+          <span id="inspectorTime" style="font-family:var(--mono);font-size:11px;color:var(--ink-muted);">—</span>
+        </div>
+        <div id="inspectorBody" class="sidebar-body">
+          <div class="empty-state">Click any lifeline, RPC arrow, partition band, or event marker to inspect details.</div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script>
+  (() => {
+    "use strict";
+
+    // =========================================================================
+    // 1. Built-in Fallback Demo Traces (strictly matching specs/contracts.md §4)
+    //    Used only when opened via file:// or when viewer/samples/*.json is missing.
+    // =========================================================================
+    const MS = 1_000_000;
+
+    function makeBuiltInFigure8Trace() {
+      const events = [];
+      let seq = 1;
+      const add = (ms, kind) => {
+        events.push({ seq_id: seq++, timestamp_ns: Math.round(ms * MS), kind });
+      };
+      const snap = (ms, id, role, current_term, voted_for, commit_index, last_applied, log_tail, kv) => {
+        add(ms, {
+          type: "NodeStateSnapshot",
+          snapshot: {
+            id,
+            role,
+            current_term,
+            voted_for,
+            commit_index,
+            last_applied,
+            log_len: log_tail.length,
+            log_tail,
+            kv: Object.assign({}, kv),
+          },
+        });
+      };
+      const rpc = (ms, from, to, rpc_name, term, deliveredMs, dropped, summary) => {
+        add(ms, {
+          type: "RpcSent",
+          from,
+          to,
+          rpc_name,
+          term,
+          delivered_ns: dropped ? null : Math.round(deliveredMs * MS),
+          dropped,
+          summary,
+        });
+      };
+      const eNoop1 = { index: 1, term: 1, req_id: 0, client_id: 0, cmd: { Get: { key: "" } } };
+      const ePutV1 = { index: 2, term: 2, req_id: 1, client_id: 100, cmd: { Put: { key: "k0", value: "v1" } } };
+      const ePutV2 = { index: 2, term: 3, req_id: 2, client_id: 101, cmd: { Put: { key: "k0", value: "v2" } } };
+      const eNoop5 = { index: 3, term: 5, req_id: 0, client_id: 0, cmd: { Get: { key: "" } } };
+
+      // Initial term-1 baseline: Node 0 leader, all 5 nodes hold committed noop at index 1.
+      for (let i = 0; i < 5; i++) {
+        snap(0, i, i === 0 ? "Leader" : "Follower", 1, 0, 1, 1, [eNoop1], {});
+      }
+
+      // Term 2: Node 0 wins election & receives Put(k0=v1), replicates ONLY to Node 1.
+      snap(45, 0, "Candidate", 2, 0, 1, 1, [eNoop1], {});
+      rpc(46, 0, 1, "RequestVote", 2, 58, false, "term=2 last_idx=1 last_term=1");
+      rpc(46, 0, 2, "RequestVote", 2, 61, false, "term=2 last_idx=1 last_term=1");
+      rpc(46, 0, 3, "RequestVote", 2, 64, false, "term=2 last_idx=1 last_term=1");
+      rpc(59, 1, 0, "RequestVoteReply", 2, 72, false, "term=2 granted=true");
+      rpc(62, 2, 0, "RequestVoteReply", 2, 75, false, "term=2 granted=true");
+      snap(73, 0, "Leader", 2, 0, 1, 1, [eNoop1], {});
+
+      // Partition isolates {0, 1} from {2, 3, 4} while Node 0 writes Put(k0=v1) at idx=2, term=2.
+      add(95, {
+        type: "PartitionChange",
+        blocked_links: [[0, 2], [2, 0], [0, 3], [3, 0], [0, 4], [4, 0], [1, 2], [2, 1]],
+      });
+      add(110, {
+        type: "ClientOp",
+        op_id: 1,
+        client_id: 100,
+        phase: "Invoke",
+        target_node: 0,
+        summary: "Put(k0=v1)",
+      });
+      snap(112, 0, "Leader", 2, 0, 1, 1, [eNoop1, ePutV1], {});
+      rpc(114, 0, 1, "AppendEntries", 2, 128, false, "prev=1 entries=1 [i2:t2 Put(k0=v1)] commit=1");
+      rpc(114, 0, 2, "AppendEntries", 2, null, true, "prev=1 entries=1 (partitioned)");
+      rpc(114, 0, 3, "AppendEntries", 2, null, true, "prev=1 entries=1 (partitioned)");
+      rpc(114, 0, 4, "AppendEntries", 2, null, true, "prev=1 entries=1 (partitioned)");
+      snap(129, 1, "Follower", 2, 0, 1, 1, [eNoop1, ePutV1], {});
+      rpc(130, 1, 0, "AppendEntriesReply", 2, 144, false, "term=2 ok=true match=2");
+
+      // Node 0 crashes before reaching a majority with (idx=2, term=2).
+      add(190, { type: "NodeCrash", node: 0, crashed: true });
+      add(215, { type: "PartitionChange", blocked_links: [] });
+
+      // Term 3: Node 4 (missing idx=2) wins votes from Nodes 2 and 3, appends Put(k0=v2) at idx=2 term=3.
+      snap(250, 4, "Candidate", 3, 4, 1, 1, [eNoop1], {});
+      rpc(252, 4, 2, "RequestVote", 3, 266, false, "term=3 last_idx=1 last_term=1");
+      rpc(252, 4, 3, "RequestVote", 3, 269, false, "term=3 last_idx=1 last_term=1");
+      rpc(252, 4, 1, "RequestVote", 3, null, true, "term=3 last_idx=1 (dropped)");
+      rpc(267, 2, 4, "RequestVoteReply", 3, 281, false, "term=3 granted=true");
+      rpc(270, 3, 4, "RequestVoteReply", 3, 284, false, "term=3 granted=true");
+      snap(282, 4, "Leader", 3, 4, 1, 1, [eNoop1], {});
+      add(300, {
+        type: "ClientOp",
+        op_id: 2,
+        client_id: 101,
+        phase: "Invoke",
+        target_node: 4,
+        summary: "Put(k0=v2)",
+      });
+      snap(303, 4, "Leader", 3, 4, 1, 1, [eNoop1, ePutV2], {});
+      rpc(306, 4, 2, "AppendEntries", 3, null, true, "prev=1 entries=1 (delayed/dropped)");
+      rpc(306, 4, 3, "AppendEntries", 3, null, true, "prev=1 entries=1 (delayed/dropped)");
+      // Node 4 crashes holding (idx=2, term=3) locally only.
+      add(365, { type: "NodeCrash", node: 4, crashed: true });
+
+      // Term 4: Node 0 recovers with (idx=2, term=2) and wins election from Nodes 1, 2, 3.
+      add(415, { type: "NodeCrash", node: 0, crashed: false });
+      snap(425, 0, "Candidate", 4, 0, 1, 1, [eNoop1, ePutV1], {});
+      rpc(427, 0, 1, "RequestVote", 4, 440, false, "term=4 last_idx=2 last_term=2");
+      rpc(427, 0, 2, "RequestVote", 4, 443, false, "term=4 last_idx=2 last_term=2");
+      rpc(427, 0, 3, "RequestVote", 4, 445, false, "term=4 last_idx=2 last_term=2");
+      rpc(441, 1, 0, "RequestVoteReply", 4, 454, false, "term=4 granted=true");
+      rpc(444, 2, 0, "RequestVoteReply", 4, 457, false, "term=4 granted=true");
+      rpc(446, 3, 0, "RequestVoteReply", 4, 459, false, "term=4 granted=true");
+      snap(456, 0, "Leader", 4, 0, 1, 1, [eNoop1, ePutV1], {});
+
+      // Replicates old-term entry (idx=2, term=2) to Node 2 -> now on majority {0, 1, 2}!
+      rpc(470, 0, 2, "AppendEntries", 4, 486, false, "prev=1 entries=1 [i2:t2 Put(k0=v1)] commit=1");
+      rpc(470, 0, 1, "AppendEntries", 4, 484, false, "prev=2 entries=0 commit=1");
+      snap(488, 2, "Follower", 4, 0, 1, 1, [eNoop1, ePutV1], {});
+      rpc(490, 2, 0, "AppendEntriesReply", 4, 505, false, "term=4 ok=true match=2");
+
+      // BUG 1 (figure8): Node 0 commits entry 2 (term 2 < current_term 4) purely by majority count!
+      snap(506, 0, "Leader", 4, 0, 2, 2, [eNoop1, ePutV1], { k0: "v1" });
+      add(507, {
+        type: "ClientOp",
+        op_id: 1,
+        client_id: 100,
+        phase: "Return",
+        target_node: 0,
+        summary: "Ok",
+      });
+      rpc(509, 0, 1, "AppendEntries", 4, 524, false, "prev=2 entries=0 commit=2 (BUG: t2 in t4)");
+      snap(526, 1, "Follower", 4, 0, 2, 2, [eNoop1, ePutV1], { k0: "v1" });
+      // Node 0 crashes before committing a term-4 entry to a majority.
+      add(575, { type: "NodeCrash", node: 0, crashed: true });
+
+      // Term 5: Node 4 restarts with (idx=2, term=3) > (idx=2, term=2) and wins election legally!
+      add(625, { type: "NodeCrash", node: 4, crashed: false });
+      snap(635, 4, "Candidate", 5, 4, 1, 1, [eNoop1, ePutV2], {});
+      rpc(637, 4, 1, "RequestVote", 5, 650, false, "term=5 last_idx=2 last_term=3");
+      rpc(637, 4, 2, "RequestVote", 5, 653, false, "term=5 last_idx=2 last_term=3");
+      rpc(637, 4, 3, "RequestVote", 5, 656, false, "term=5 last_idx=2 last_term=3");
+      rpc(654, 2, 4, "RequestVoteReply", 5, 668, false, "term=5 granted=true");
+      rpc(657, 3, 4, "RequestVoteReply", 5, 671, false, "term=5 granted=true");
+      snap(670, 4, "Leader", 5, 4, 1, 1, [eNoop1, ePutV2, eNoop5], {});
+
+      // Node 4 overwrites (idx=2, term=2, v1) with (idx=2, term=3, v2) on Nodes 2 & 3 and commits via term-5 noop!
+      rpc(682, 4, 2, "AppendEntries", 5, 698, false, "prev=1 entries=2 [i2:t3 v2, i3:t5 noop] commit=1");
+      rpc(682, 4, 3, "AppendEntries", 5, 701, false, "prev=1 entries=2 [i2:t3 v2, i3:t5 noop] commit=1");
+      rpc(700, 2, 4, "AppendEntriesReply", 5, 715, false, "term=5 ok=true match=3");
+      rpc(703, 3, 4, "AppendEntriesReply", 5, 718, false, "term=5 ok=true match=3");
+      snap(717, 4, "Leader", 5, 4, 3, 3, [eNoop1, ePutV2, eNoop5], { k0: "v2" });
+      add(718, {
+        type: "ClientOp",
+        op_id: 2,
+        client_id: 101,
+        phase: "Return",
+        target_node: 4,
+        summary: "Ok",
+      });
+      rpc(722, 4, 2, "AppendEntries", 5, 738, false, "prev=3 entries=0 commit=3");
+      rpc(722, 4, 3, "AppendEntries", 5, 742, false, "prev=3 entries=0 commit=3");
+      snap(740, 2, "Follower", 5, 4, 3, 3, [eNoop1, ePutV2, eNoop5], { k0: "v2" });
+      snap(744, 3, "Follower", 5, 4, 3, 3, [eNoop1, ePutV2, eNoop5], { k0: "v2" });
+
+      return {
+        metadata: {
+          seed: 42,
+          profile: "apocalypse",
+          injected_bug: "figure8",
+          node_count: 5,
+          duration_ns: 820 * MS,
+          blake3_hash: "demo-fallback-figure8-not-a-simulation-hash",
+          shrunk: true,
+        },
+        violation: {
+          timestamp_ns: 744 * MS,
+          oracle: "StateMachineSafety",
+          message: "Node 1 applied Put(k0=v1) at index 2 (term 2) while Node 3 applied Put(k0=v2) at index 2 (term 3)",
+        },
+        events,
+      };
+    }
+
+    function makeBuiltInStaleReadTrace() {
+      const events = [];
+      let seq = 1;
+      const add = (ms, kind) => {
+        events.push({ seq_id: seq++, timestamp_ns: Math.round(ms * MS), kind });
+      };
+      const snap = (ms, id, role, current_term, voted_for, commit_index, last_applied, log_tail, kv) => {
+        add(ms, {
+          type: "NodeStateSnapshot",
+          snapshot: {
+            id,
+            role,
+            current_term,
+            voted_for,
+            commit_index,
+            last_applied,
+            log_len: log_tail.length,
+            log_tail,
+            kv: Object.assign({}, kv),
+          },
+        });
+      };
+      const rpc = (ms, from, to, rpc_name, term, deliveredMs, dropped, summary) => {
+        add(ms, {
+          type: "RpcSent",
+          from,
+          to,
+          rpc_name,
+          term,
+          delivered_ns: dropped ? null : Math.round(deliveredMs * MS),
+          dropped,
+          summary,
+        });
+      };
+
+      const e1 = { index: 1, term: 1, req_id: 0, client_id: 0, cmd: { Get: { key: "" } } };
+      const e2 = { index: 2, term: 1, req_id: 1, client_id: 100, cmd: { Put: { key: "k0", value: "v1" } } };
+      const e3 = { index: 3, term: 2, req_id: 0, client_id: 0, cmd: { Get: { key: "" } } };
+      const e4 = { index: 4, term: 2, req_id: 2, client_id: 100, cmd: { Put: { key: "k0", value: "v2" } } };
+
+      for (let i = 0; i < 5; i++) {
+        snap(0, i, i === 0 ? "Leader" : "Follower", 1, 0, 2, 2, [e1, e2], { k0: "v1" });
+      }
+      rpc(40, 0, 1, "AppendEntries", 1, 52, false, "prev=2 entries=0 commit=2 (hb)");
+      rpc(40, 0, 2, "AppendEntries", 1, 55, false, "prev=2 entries=0 commit=2 (hb)");
+      rpc(40, 0, 3, "AppendEntries", 1, 53, false, "prev=2 entries=0 commit=2 (hb)");
+      rpc(40, 0, 4, "AppendEntries", 1, 56, false, "prev=2 entries=0 commit=2 (hb)");
+
+      // Partition isolates old Leader Node 0 from majority {1, 2, 3, 4}.
+      add(120, {
+        type: "PartitionChange",
+        blocked_links: [
+          [0, 1], [1, 0], [0, 2], [2, 0],
+          [0, 3], [3, 0], [0, 4], [4, 0],
+        ],
+      });
+      rpc(140, 0, 1, "AppendEntries", 1, null, true, "heartbeat (partitioned)");
+      rpc(140, 0, 2, "AppendEntries", 1, null, true, "heartbeat (partitioned)");
+
+      // Majority elects Node 1 in term 2.
+      snap(210, 1, "Candidate", 2, 1, 2, 2, [e1, e2], { k0: "v1" });
+      rpc(212, 1, 2, "RequestVote", 2, 224, false, "term=2 last_idx=2 last_term=1");
+      rpc(212, 1, 3, "RequestVote", 2, 226, false, "term=2 last_idx=2 last_term=1");
+      rpc(212, 1, 4, "RequestVote", 2, 228, false, "term=2 last_idx=2 last_term=1");
+      rpc(212, 1, 0, "RequestVote", 2, null, true, "term=2 last_idx=2 (partitioned)");
+      rpc(226, 2, 1, "RequestVoteReply", 2, 238, false, "term=2 granted=true");
+      rpc(228, 3, 1, "RequestVoteReply", 2, 241, false, "term=2 granted=true");
+      snap(240, 1, "Leader", 2, 1, 2, 2, [e1, e2, e3], { k0: "v1" });
+      rpc(244, 1, 2, "AppendEntries", 2, 258, false, "prev=2 entries=1 [i3:t2 noop]");
+      rpc(244, 1, 3, "AppendEntries", 2, 260, false, "prev=2 entries=1 [i3:t2 noop]");
+      rpc(260, 2, 1, "AppendEntriesReply", 2, 272, false, "term=2 ok=true match=3");
+      rpc(262, 3, 1, "AppendEntriesReply", 2, 275, false, "term=2 ok=true match=3");
+      snap(274, 1, "Leader", 2, 1, 3, 3, [e1, e2, e3], { k0: "v1" });
+
+      // Client 100 writes Put(k0=v2) on new Leader Node 1 and gets ack at 384ms.
+      add(315, {
+        type: "ClientOp",
+        op_id: 2,
+        client_id: 100,
+        phase: "Invoke",
+        target_node: 1,
+        summary: "Put(k0=v2)",
+      });
+      snap(318, 1, "Leader", 2, 1, 3, 3, [e1, e2, e3, e4], { k0: "v1" });
+      rpc(320, 1, 2, "AppendEntries", 2, 338, false, "prev=3 entries=1 [i4:t2 Put(k0=v2)] commit=3");
+      rpc(320, 1, 3, "AppendEntries", 2, 341, false, "prev=3 entries=1 [i4:t2 Put(k0=v2)] commit=3");
+      rpc(320, 1, 4, "AppendEntries", 2, 344, false, "prev=3 entries=1 [i4:t2 Put(k0=v2)] commit=3");
+      rpc(340, 2, 1, "AppendEntriesReply", 2, 358, false, "term=2 ok=true match=4");
+      rpc(343, 3, 1, "AppendEntriesReply", 2, 361, false, "term=2 ok=true match=4");
+      snap(362, 1, "Leader", 2, 1, 4, 4, [e1, e2, e3, e4], { k0: "v2" });
+      add(365, {
+        type: "ClientOp",
+        op_id: 2,
+        client_id: 100,
+        phase: "Return",
+        target_node: 1,
+        summary: "Ok",
+      });
+      rpc(368, 1, 2, "AppendEntries", 2, 382, false, "prev=4 entries=0 commit=4");
+      rpc(368, 1, 3, "AppendEntries", 2, 385, false, "prev=4 entries=0 commit=4");
+      snap(384, 2, "Follower", 2, 1, 4, 4, [e1, e2, e3, e4], { k0: "v2" });
+      snap(387, 3, "Follower", 2, 1, 4, 4, [e1, e2, e3, e4], { k0: "v2" });
+
+      // BUG 2 (stale-leader-read): Client 101 reads from partitioned old leader Node 0!
+      add(430, {
+        type: "ClientOp",
+        op_id: 3,
+        client_id: 101,
+        phase: "Invoke",
+        target_node: 0,
+        summary: "Get(k0)",
+      });
+      add(442, {
+        type: "ClientOp",
+        op_id: 3,
+        client_id: 101,
+        phase: "Return",
+        target_node: 0,
+        summary: 'Value("v1") [STALE — skipped ReadIndex]',
+      });
+
+      // Partition heals later; Node 0 finally sees term 2 and steps down.
+      add(520, { type: "PartitionChange", blocked_links: [] });
+      rpc(540, 1, 0, "AppendEntries", 2, 558, false, "prev=2 entries=2 [i3:t2 noop, i4:t2 v2] commit=4");
+      snap(560, 0, "Follower", 2, 1, 4, 4, [e1, e2, e3, e4], { k0: "v2" });
+      rpc(562, 0, 1, "AppendEntriesReply", 2, 578, false, "term=2 ok=true match=4");
+
+      return {
+        metadata: {
+          seed: 7,
+          profile: "flaky",
+          injected_bug: "stale-leader-read",
+          node_count: 5,
+          duration_ns: 620 * MS,
+          blake3_hash: "demo-fallback-stale-read-not-a-simulation-hash",
+          shrunk: true,
+        },
+        violation: {
+          timestamp_ns: 442 * MS,
+          oracle: "Linearizability",
+          message: 'Client 101 Get(k0) [430ms..442ms] returned "v1", contradicting completed Put(k0=v2) by Client 100 at 365ms',
+        },
+        events,
+      };
+    }
+
+    // =========================================================================
+    // 2. Formatting & Contract Parsing Helpers
+    // =========================================================================
+    function formatNs(ns) {
+      if (ns === null || ns === undefined || Number.isNaN(ns)) return "—";
+      if (ns === 0) return "0.0 ms";
+      const ms = ns / 1e6;
+      if (Math.abs(ms) >= 1000) return `${(ms / 1000).toFixed(3)} s`;
+      if (Math.abs(ms) >= 1) return `${ms.toFixed(ms >= 100 ? 1 : 2)} ms`;
+      return `${(ns / 1e3).toFixed(1)} µs`;
+    }
+
+    function formatRulerTick(ns, stepNs) {
+      const ms = ns / 1e6;
+      if (stepNs >= 1e9) return `${(ms / 1000).toFixed(stepNs % 1e9 === 0 ? 0 : 1)}s`;
+      if (stepNs >= 1e6) return `${ms.toFixed(0)} ms`;
+      if (stepNs >= 1e5) return `${ms.toFixed(1)} ms`;
+      if (stepNs >= 1e4) return `${ms.toFixed(2)} ms`;
+      return `${(ns / 1e3).toFixed(0)} µs`;
+    }
+
+    function formatCommand(cmd) {
+      if (cmd === null || cmd === undefined) return "—";
+      if (typeof cmd === "string") return cmd;
+      if (typeof cmd !== "object") return String(cmd);
+      if ("Put" in cmd && cmd.Put) {
+        return `Put(${cmd.Put.key}=${cmd.Put.value})`;
+      }
+      if ("Get" in cmd && cmd.Get) {
+        if (cmd.Get.key === "") return "Noop (Leader)";
+        return `Get(${cmd.Get.key})`;
+      }
+      if ("Cas" in cmd && cmd.Cas) {
+        const exp = cmd.Cas.expected === null || cmd.Cas.expected === undefined ? "None" : cmd.Cas.expected;
+        return `CAS(${cmd.Cas.key}: ${exp} → ${cmd.Cas.new_value})`;
+      }
+      return JSON.stringify(cmd);
+    }
+
+    function validateTrace(raw) {
+      if (!raw || typeof raw !== "object") {
+        throw new Error("Root JSON value must be an object matching TraceFile.");
+      }
+      if (!raw.metadata || typeof raw.metadata !== "object") {
+        throw new Error("Missing required field `metadata`.");
+      }
+      if (!Array.isArray(raw.events)) {
+        throw new Error("Missing required array field `events`.");
+      }
+      if (raw.violation !== null && raw.violation !== undefined && typeof raw.violation !== "object") {
+        throw new Error("`violation` must be an object or null.");
+      }
+      return raw;
+    }
+
+    function isVoteRpc(rpcName) {
+      return typeof rpcName === "string" && rpcName.includes("Vote");
+    }
+
+    function isReplyRpc(rpcName) {
+      return typeof rpcName === "string" && rpcName.endsWith("Reply");
+    }
+
+    function isInvokePhase(phase) {
+      return typeof phase === "string" && /invoke|start|req|send/i.test(phase);
+    }
+
+    function isFailurePhase(phase) {
+      return typeof phase === "string" && /timeout|fail|drop|err|indet/i.test(phase);
+    }
+
+    function lowerBoundByTime(arr, ts) {
+      let lo = 0;
+      let hi = arr.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (arr[mid].timestamp_ns < ts) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    }
+
+    function upperBoundByTime(arr, ts) {
+      let lo = 0;
+      let hi = arr.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (arr[mid].timestamp_ns <= ts) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    }
+
+    /** Build indexed timeline structures from raw TraceFile JSON. */
+    function compileTrace(raw) {
+      validateTrace(raw);
+      const events = raw.events
+        .filter((e) => e && typeof e === "object" && e.kind && typeof e.kind.type === "string")
+        .map((e, i) => ({
+          idx: i,
+          seq_id: Number(e.seq_id ?? i),
+          timestamp_ns: Number(e.timestamp_ns ?? 0),
+          kind: e.kind,
+        }))
+        .sort((a, b) => (a.timestamp_ns - b.timestamp_ns) || (a.seq_id - b.seq_id));
+
+      // Re-index after sorting
+      events.forEach((e, i) => { e.idx = i; });
+
+      let maxNodeId = Math.max(0, Number(raw.metadata.node_count ?? 1) - 1);
+      let maxTs = Number(raw.metadata.duration_ns ?? 0);
+      if (raw.violation && raw.violation.timestamp_ns != null) {
+        maxTs = Math.max(maxTs, Number(raw.violation.timestamp_ns));
+      }
+
+      const clientIdSet = new Set();
+      const snapshotsByNode = new Map();
+      const crashOpen = new Map();
+      const crashIntervalsByNode = new Map();
+      const partitionSegments = [];
+      let activePart = null;
+      const clientOpSpans = new Map(); // key `${client_id}:${op_id}` -> { invoke, end }
+      const rpcs = [];
+      let maxRpcDurNs = 0;
+
+      for (const ev of events) {
+        maxTs = Math.max(maxTs, ev.timestamp_ns);
+        const k = ev.kind;
+        if (k.type === "RpcSent") {
+          maxNodeId = Math.max(maxNodeId, Number(k.from ?? 0), Number(k.to ?? 0));
+          const del = (k.delivered_ns !== null && k.delivered_ns !== undefined) ? Number(k.delivered_ns) : null;
+          if (del !== null) {
+            maxTs = Math.max(maxTs, del);
+            maxRpcDurNs = Math.max(maxRpcDurNs, Math.max(0, del - ev.timestamp_ns));
+          }
+          rpcs.push(ev);
+        } else if (k.type === "NodeCrash") {
+          const nid = Number(k.node ?? 0);
+          maxNodeId = Math.max(maxNodeId, nid);
+          if (k.crashed) {
+            if (!crashOpen.has(nid)) crashOpen.set(nid, ev.timestamp_ns);
+          } else {
+            if (crashOpen.has(nid)) {
+              const startNs = crashOpen.get(nid);
+              crashOpen.delete(nid);
+              if (!crashIntervalsByNode.has(nid)) crashIntervalsByNode.set(nid, []);
+              crashIntervalsByNode.get(nid).push({ start_ns: startNs, end_ns: ev.timestamp_ns, open: false });
+            }
+          }
+        } else if (k.type === "PartitionChange") {
+          const links = Array.isArray(k.blocked_links)
+            ? k.blocked_links.map((pair) => [Number(pair[0]), Number(pair[1])])
+            : [];
+          for (const [a, b] of links) {
+            maxNodeId = Math.max(maxNodeId, a, b);
+          }
+          if (links.length > 0) {
+            if (!activePart) {
+              activePart = {
+                start_ns: ev.timestamp_ns,
+                end_ns: ev.timestamp_ns,
+                changes: [{ timestamp_ns: ev.timestamp_ns, blocked_links: links, event: ev }],
+              };
+            } else {
+              activePart.changes.push({ timestamp_ns: ev.timestamp_ns, blocked_links: links, event: ev });
+            }
+          } else if (activePart) {
+            activePart.end_ns = ev.timestamp_ns;
+            partitionSegments.push(activePart);
+            activePart = null;
+          }
+        } else if (k.type === "ClientOp") {
+          const nid = Number(k.target_node ?? 0);
+          const cid = Number(k.client_id ?? 0);
+          maxNodeId = Math.max(maxNodeId, nid);
+          clientIdSet.add(cid);
+          const key = `${cid}:${k.op_id}`;
+          if (!clientOpSpans.has(key)) {
+            clientOpSpans.set(key, { client_id: cid, op_id: k.op_id, invoke: null, end: null });
+          }
+          const span = clientOpSpans.get(key);
+          if (isInvokePhase(k.phase)) {
+            span.invoke = ev;
+          } else {
+            span.end = ev;
+          }
+        } else if (k.type === "NodeStateSnapshot" && k.snapshot) {
+          const nid = Number(k.snapshot.id ?? 0);
+          maxNodeId = Math.max(maxNodeId, nid);
+          if (!snapshotsByNode.has(nid)) snapshotsByNode.set(nid, []);
+          snapshotsByNode.get(nid).push({ timestamp_ns: ev.timestamp_ns, seq_id: ev.seq_id, snapshot: k.snapshot, event: ev });
+        }
+      }
+
+      const durationNs = Math.max(maxTs, 1 * MS);
+      if (activePart) {
+        activePart.end_ns = durationNs;
+        partitionSegments.push(activePart);
+      }
+      for (const [nid, startNs] of crashOpen.entries()) {
+        if (!crashIntervalsByNode.has(nid)) crashIntervalsByNode.set(nid, []);
+        crashIntervalsByNode.get(nid).push({ start_ns: startNs, end_ns: durationNs, open: true });
+      }
+
+      const nodeCount = Math.max(1, Number(raw.metadata.node_count ?? 0), maxNodeId + 1);
+      const clientIds = Array.from(clientIdSet).sort((a, b) => a - b);
+      const laneOrder = [];
+      const laneYIndex = new Map();
+      for (let i = 0; i < nodeCount; i++) {
+        laneOrder.push({ type: "node", id: i, label: `Node ${i}` });
+        laneYIndex.set(`n:${i}`, laneOrder.length - 1);
+      }
+      for (const cid of clientIds) {
+        laneOrder.push({ type: "client", id: cid, label: `Client ${cid}` });
+        laneYIndex.set(`c:${cid}`, laneOrder.length - 1);
+      }
+
+      return {
+        metadata: raw.metadata,
+        violation: raw.violation || null,
+        events,
+        nodeCount,
+        clientIds,
+        laneOrder,
+        laneYIndex,
+        durationNs,
+        maxRpcDurNs,
+        snapshotsByNode,
+        crashIntervalsByNode,
+        partitionSegments,
+        clientOpSpans: Array.from(clientOpSpans.values()),
+        rpcs,
+      };
+    }
+
+    function findNearestSnapshot(compiled, nodeId, ts) {
+      const list = compiled.snapshotsByNode.get(nodeId);
+      if (!list || list.length === 0) return null;
+      const ub = upperBoundByTime(list, ts);
+      if (ub === 0) {
+        return { item: list[0], index: 0, list, relation: "after", deltaNs: list[0].timestamp_ns - ts };
+      }
+      const prevIdx = ub - 1;
+      const prev = list[prevIdx];
+      return {
+        item: prev,
+        index: prevIdx,
+        list,
+        relation: prev.timestamp_ns === ts ? "exact" : "at_or_before",
+        deltaNs: ts - prev.timestamp_ns,
+        closerNext: (ub < list.length && (list[ub].timestamp_ns - ts) < (ts - prev.timestamp_ns))
+          ? { index: ub, deltaNs: list[ub].timestamp_ns - ts }
+          : null,
+      };
+    }
+
+    function isNodeCrashedAt(compiled, nodeId, ts) {
+      const intervals = compiled.crashIntervalsByNode.get(nodeId);
+      if (!intervals) return false;
+      for (const iv of intervals) {
+        if (ts >= iv.start_ns && ts <= iv.end_ns) return true;
+      }
+      return false;
+    }
+
+    function getPartitionAt(compiled, ts) {
+      for (const seg of compiled.partitionSegments) {
+        if (ts >= seg.start_ns && ts <= seg.end_ns) {
+          let latest = seg.changes[0];
+          for (const ch of seg.changes) {
+            if (ch.timestamp_ns <= ts) latest = ch;
+            else break;
+          }
+          return { seg, active: latest };
+        }
+      }
+      return null;
+    }
+
+    // =========================================================================
+    // 3. Safe DOM Helper (Zero innerHTML interpolation of trace strings)
+    // =========================================================================
+    function el(tag, attrs, ...children) {
+      const node = document.createElement(tag);
+      if (attrs) {
+        for (const [k, v] of Object.entries(attrs)) {
+          if (v === null || v === undefined || v === false) continue;
+          if (k === "class") node.className = v;
+          else if (k === "style") node.style.cssText = v;
+          else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+          else node.setAttribute(k, v === true ? "" : String(v));
+        }
+      }
+      for (const ch of children.flat(Infinity)) {
+        if (ch === null || ch === undefined || ch === false) continue;
+        node.appendChild(ch instanceof Node ? ch : document.createTextNode(String(ch)));
+      }
+      return node;
+    }
+
+    // =========================================================================
+    // 4. Viewer State & Layout Constants
+    // =========================================================================
+    const LAYOUT = {
+      labelWidth: 108,
+      rulerHeight: 34,
+      partitionLaneHeight: 20,
+      nodeRowHeight: 68,
+      clientDividerGap: 18,
+      clientRowHeight: 54,
+      bottomPad: 28,
+      padLeftPx: 26,
+      padRightPx: 44,
+    };
+
+    const state = {
+      compiled: null,
+      sourceLabel: "Demo Fallback",
+      sourceIsDemo: true,
+      viewStartNs: 0,
+      viewSpanNs: 1000 * MS,
+      scrollY: 0,
+      hoverX: null,
+      hoverY: null,
+      hoverTimeNs: null,
+      hoveredHit: null,
+      selection: null, // { type: 'event'|'lifeline'|'partition', event?, nodeId?, timestamp_ns, partition?, snapshotIdx? }
+      filters: {
+        vote: true,
+        append: true,
+        client: true,
+        dropped: true,
+        partitions: true,
+        snapshots: true,
+        labels: true,
+      },
+      hitTargets: [],
+      canvasWidth: 800,
+      canvasHeight: 500,
+      playing: false,
+      playTimer: null,
+      rafPending: false,
+      hatchPattern: null,
+    };
+
+    // DOM References
+    const dom = {
+      sourceBadge: document.getElementById("sourceBadge"),
+      metaStrip: document.getElementById("metaStrip"),
+      fileInput: document.getElementById("fileInput"),
+      sampleSelect: document.getElementById("sampleSelect"),
+      btnSampleFig8: document.getElementById("btnSampleFig8"),
+      btnSampleStale: document.getElementById("btnSampleStale"),
+      banner: document.getElementById("banner"),
+      bannerOracle: document.getElementById("bannerOracle"),
+      bannerMsg: document.getElementById("bannerMsg"),
+      bannerTime: document.getElementById("bannerTime"),
+      btnJumpViolation: document.getElementById("btnJumpViolation"),
+      noticeBar: document.getElementById("noticeBar"),
+      noticeText: document.getElementById("noticeText"),
+      btnDismissNotice: document.getElementById("btnDismissNotice"),
+      btnZoomOut: document.getElementById("btnZoomOut"),
+      btnZoomIn: document.getElementById("btnZoomIn"),
+      zoomReadout: document.getElementById("zoomReadout"),
+      btnFit: document.getElementById("btnFit"),
+      btnPrevEvent: document.getElementById("btnPrevEvent"),
+      btnNextEvent: document.getElementById("btnNextEvent"),
+      btnPlay: document.getElementById("btnPlay"),
+      filterBar: document.getElementById("filterBar"),
+      cursorClock: document.getElementById("cursorClock"),
+      canvasWrap: document.getElementById("canvasWrap"),
+      canvas: document.getElementById("timelineCanvas"),
+      tooltip: document.getElementById("tooltip"),
+      dropOverlay: document.getElementById("dropOverlay"),
+      minimapWrap: document.getElementById("minimapWrap"),
+      minimap: document.getElementById("minimapCanvas"),
+      inspectorTime: document.getElementById("inspectorTime"),
+      inspectorBody: document.getElementById("inspectorBody"),
+    };
+
+    const ctx = dom.canvas.getContext("2d");
+    const mctx = dom.minimap.getContext("2d");
+
+    function createHatchPattern() {
+      const p = document.createElement("canvas");
+      p.width = 12;
+      p.height = 12;
+      const pc = p.getContext("2d");
+      pc.fillStyle = "rgba(30, 41, 59, 0.20)";
+      pc.fillRect(0, 0, 12, 12);
+      pc.strokeStyle = "rgba(30, 41, 59, 0.42)";
+      pc.lineWidth = 2;
+      pc.beginPath();
+      pc.moveTo(-2, 14);
+      pc.lineTo(14, -2);
+      pc.moveTo(-2, 2);
+      pc.lineTo(2, -2);
+      pc.moveTo(10, 14);
+      pc.lineTo(14, 10);
+      pc.stroke();
+      return ctx.createPattern(p, "repeat");
+    }
+
+    function laneCenterY(laneInfo) {
+      const top = LAYOUT.rulerHeight + LAYOUT.partitionLaneHeight;
+      if (laneInfo.type === "node") {
+        return top + laneInfo.id * LAYOUT.nodeRowHeight + LAYOUT.nodeRowHeight * 0.54 - state.scrollY;
+      }
+      const cIdx = state.compiled.clientIds.indexOf(laneInfo.id);
+      const clientStart = top + state.compiled.nodeCount * LAYOUT.nodeRowHeight + LAYOUT.clientDividerGap;
+      return clientStart + cIdx * LAYOUT.clientRowHeight + LAYOUT.clientRowHeight * 0.52 - state.scrollY;
+    }
+
+    function nodeY(nodeId) {
+      return LAYOUT.rulerHeight + LAYOUT.partitionLaneHeight + nodeId * LAYOUT.nodeRowHeight + LAYOUT.nodeRowHeight * 0.54 - state.scrollY;
+    }
+
+    function clientY(clientId) {
+      const cIdx = state.compiled.clientIds.indexOf(clientId);
+      const clientStart = LAYOUT.rulerHeight + LAYOUT.partitionLaneHeight + state.compiled.nodeCount * LAYOUT.nodeRowHeight + LAYOUT.clientDividerGap;
+      return clientStart + Math.max(0, cIdx) * LAYOUT.clientRowHeight + LAYOUT.clientRowHeight * 0.52 - state.scrollY;
+    }
+
+    function totalContentHeight() {
+      if (!state.compiled) return 400;
+      const clientBlock = state.compiled.clientIds.length > 0
+        ? LAYOUT.clientDividerGap + state.compiled.clientIds.length * LAYOUT.clientRowHeight
+        : 0;
+      return LAYOUT.rulerHeight + LAYOUT.partitionLaneHeight + state.compiled.nodeCount * LAYOUT.nodeRowHeight + clientBlock + LAYOUT.bottomPad;
+    }
+
+    function plotWidth() {
+      return Math.max(120, state.canvasWidth - LAYOUT.labelWidth - LAYOUT.padLeftPx - LAYOUT.padRightPx);
+    }
+
+    function timeToX(ts) {
+      return LAYOUT.labelWidth + LAYOUT.padLeftPx + ((ts - state.viewStartNs) / state.viewSpanNs) * plotWidth();
+    }
+
+    function xToTime(x) {
+      return state.viewStartNs + ((x - LAYOUT.labelWidth - LAYOUT.padLeftPx) / plotWidth()) * state.viewSpanNs;
+    }
+
+    function clampView() {
+      if (!state.compiled) return;
+      const dur = state.compiled.durationNs;
+      const minSpan = Math.max(10_000, dur / 250);
+      const maxSpan = dur * 1.4;
+      state.viewSpanNs = Math.max(minSpan, Math.min(maxSpan, state.viewSpanNs));
+      const minStart = -dur * 0.15;
+      const maxStart = Math.max(minStart, dur - state.viewSpanNs * 0.25);
+      state.viewStartNs = Math.max(minStart, Math.min(maxStart, state.viewStartNs));
+
+      const maxScroll = Math.max(0, totalContentHeight() - state.canvasHeight);
+      state.scrollY = Math.max(0, Math.min(maxScroll, state.scrollY));
+
+      const zoom = dur / state.viewSpanNs;
+      dom.zoomReadout.textContent = `${zoom >= 10 ? zoom.toFixed(0) : zoom.toFixed(1)}×`;
+    }
+
+    function fitView() {
+      if (!state.compiled) return;
+      state.viewStartNs = 0;
+      state.viewSpanNs = state.compiled.durationNs;
+      state.scrollY = 0;
+      clampView();
+      requestDraw();
+    }
+
+    function zoomAt(factor, anchorX) {
+      if (!state.compiled) return;
+      const x = (anchorX !== undefined && anchorX !== null)
+        ? anchorX
+        : LAYOUT.labelWidth + LAYOUT.padLeftPx + plotWidth() * 0.5;
+      const anchorTime = xToTime(x);
+      state.viewSpanNs = state.viewSpanNs / factor;
+      clampView();
+      const newAnchorFrac = (x - LAYOUT.labelWidth - LAYOUT.padLeftPx) / plotWidth();
+      state.viewStartNs = anchorTime - newAnchorFrac * state.viewSpanNs;
+      clampView();
+      requestDraw();
+    }
+
+    function centerOnTime(ts, desiredSpanNs) {
+      if (!state.compiled) return;
+      if (desiredSpanNs) {
+        state.viewSpanNs = desiredSpanNs;
+      }
+      state.viewStartNs = ts - state.viewSpanNs * 0.5;
+      clampView();
+      requestDraw();
+    }
+
+    function jumpToViolation() {
+      if (!state.compiled || !state.compiled.violation) return;
+      const v = state.compiled.violation;
+      const targetSpan = Math.min(state.compiled.durationNs, Math.max(state.compiled.durationNs * 0.35, 180 * MS));
+      centerOnTime(v.timestamp_ns, targetSpan);
+      // Select nearest snapshot on node 0 or last event before violation so sidebar gives immediate context.
+      let nearestEv = null;
+      const ub = upperBoundByTime(state.compiled.events, v.timestamp_ns);
+      if (ub > 0) nearestEv = state.compiled.events[ub - 1];
+      state.selection = {
+        type: "violation",
+        timestamp_ns: v.timestamp_ns,
+        event: nearestEv,
+        nodeId: nearestEv ? extractPrimaryNodeId(nearestEv) : 0,
+      };
+      dom.cursorClock.textContent = `t = ${formatNs(state.selection ? state.selection.timestamp_ns : 0)}`;
+      renderInspector();
+      requestDraw();
+    }
+
+    function extractPrimaryNodeId(ev) {
+      if (!ev || !ev.kind) return 0;
+      const k = ev.kind;
+      if (k.type === "NodeStateSnapshot" && k.snapshot) return Number(k.snapshot.id);
+      if (k.type === "NodeCrash") return Number(k.node);
+      if (k.type === "RpcSent") return Number(k.to ?? k.from ?? 0);
+      if (k.type === "ClientOp") return Number(k.target_node ?? 0);
+      return 0;
+    }
+
+    // =========================================================================
+    // 5. Loading Traces & Updating Header / Banner
+    // =========================================================================
+    function showNotice(msg) {
+      if (!msg) {
+        dom.noticeBar.classList.remove("visible");
+        dom.noticeText.textContent = "";
+        return;
+      }
+      dom.noticeText.textContent = msg;
+      dom.noticeBar.classList.add("visible");
+    }
+
+    function loadCompiledTrace(raw, sourceLabel, isDemo) {
+      stopPlayback();
+      const compiled = compileTrace(raw);
+      state.compiled = compiled;
+      state.sourceLabel = sourceLabel;
+      state.sourceIsDemo = isDemo;
+      state.selection = null;
+      state.hoveredHit = null;
+
+      updateHeader();
+      updateBanner();
+      resizeCanvases();
+      fitView();
+
+      if (compiled.violation) {
+        const ub = upperBoundByTime(compiled.events, compiled.violation.timestamp_ns);
+        const ev = ub > 0 ? compiled.events[ub - 1] : null;
+        state.selection = {
+          type: "violation",
+          timestamp_ns: compiled.violation.timestamp_ns,
+          event: ev,
+          nodeId: ev ? extractPrimaryNodeId(ev) : 0,
+        };
+      } else if (compiled.events.length > 0) {
+        state.selection = {
+          type: "lifeline",
+          nodeId: 0,
+          timestamp_ns: compiled.events[0].timestamp_ns,
+        };
+      }
+      dom.cursorClock.textContent = `t = ${formatNs(state.selection ? state.selection.timestamp_ns : 0)}`;
+      renderInspector();
+      requestDraw();
+    }
+
+    function updateHeader() {
+      const c = state.compiled;
+      const m = c.metadata;
+      dom.sourceBadge.textContent = state.sourceLabel;
+      dom.sourceBadge.className = `tag ${state.sourceIsDemo ? "source-demo" : "source-file"}`;
+
+      const hash = String(m.blake3_hash || "—");
+      const shortHash = hash.length > 14 ? `${hash.slice(0, 12)}…` : hash;
+      const hashChip = el("span", {
+        class: "chip copyable",
+        title: `Full Blake3 hash (click to copy): ${hash}`,
+        onClick: () => {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(hash).then(() => {
+              hashChip.textContent = "";
+              hashChip.append(el("span", { class: "k" }, "hash"), "copied");
+              setTimeout(() => {
+                hashChip.textContent = "";
+                hashChip.append(el("span", { class: "k" }, "hash"), shortHash);
+              }, 1100);
+            }).catch(() => {});
+          }
+        },
+      }, el("span", { class: "k" }, "hash"), shortHash);
+
+      dom.metaStrip.replaceChildren(
+        el("span", { class: "chip" }, el("span", { class: "k" }, "seed"), String(m.seed ?? "—")),
+        el("span", { class: "chip" }, el("span", { class: "k" }, "profile"), String(m.profile ?? "—")),
+        el("span", { class: `chip ${m.injected_bug && m.injected_bug !== "none" ? "bug-active" : ""}` },
+          el("span", { class: "k" }, "bug"), String(m.injected_bug ?? "none")),
+        el("span", { class: "chip" }, el("span", { class: "k" }, "nodes"), String(c.nodeCount)),
+        el("span", { class: "chip" }, el("span", { class: "k" }, "events"), String(c.events.length)),
+        m.shrunk ? el("span", { class: "chip shrunk" }, "shrunk") : null,
+        hashChip,
+      );
+    }
+
+    function updateBanner() {
+      const v = state.compiled.violation;
+      if (v) {
+        dom.banner.className = "banner violation";
+        dom.bannerOracle.textContent = String(v.oracle || "InvariantViolation");
+        dom.bannerMsg.textContent = String(v.message || "Violation detected.");
+        dom.bannerMsg.title = String(v.message || "");
+        dom.bannerTime.textContent = `@ ${formatNs(Number(v.timestamp_ns ?? 0))}`;
+        dom.btnJumpViolation.style.display = "inline-block";
+      } else {
+        dom.banner.className = "banner clean";
+        dom.bannerOracle.textContent = "PASS";
+        dom.bannerMsg.textContent = `No invariant violations across ${state.compiled.events.length} traced events (${formatNs(state.compiled.durationNs)}).`;
+        dom.bannerMsg.title = "";
+        dom.bannerTime.textContent = "";
+        dom.btnJumpViolation.style.display = "none";
+      }
+    }
+
+    function showErrorBanner(errMsg) {
+      dom.banner.className = "banner error";
+      dom.bannerOracle.textContent = "LOAD ERROR";
+      dom.bannerMsg.textContent = errMsg;
+      dom.bannerTime.textContent = "";
+      dom.btnJumpViolation.style.display = "none";
+    }
+
+    async function loadSample(sampleKey, silentFallback = false) {
+      if (sampleKey === "builtin:figure8") {
+        showNotice("Showing built-in Figure 8 fallback demo trace (not an exported chaos-cli run).");
+        loadCompiledTrace(makeBuiltInFigure8Trace(), "Demo Fallback", true);
+        return;
+      }
+      if (sampleKey === "builtin:stale_leader_read") {
+        showNotice("Showing built-in Stale Leader Read fallback demo trace (not an exported chaos-cli run).");
+        loadCompiledTrace(makeBuiltInStaleReadTrace(), "Demo Fallback", true);
+        return;
+      }
+
+      const fallbackFn = sampleKey.includes("stale") ? makeBuiltInStaleReadTrace : makeBuiltInFigure8Trace;
+      const fallbackName = sampleKey.includes("stale") ? "Stale Leader Read" : "Figure 8";
+
+      if (window.location.protocol === "file:") {
+        if (!silentFallback) {
+          showNotice(`Opened via file:// (browser blocks fetch for ${sampleKey}). Showing built-in ${fallbackName} demo fallback — use "Open trace.json" or serve over HTTP to load exported samples.`);
+        } else {
+          showNotice(`Opened via file:// — showing built-in ${fallbackName} demo fallback. Use "Open trace.json" to load any exported trace.`);
+        }
+        loadCompiledTrace(fallbackFn(), "Demo Fallback", true);
+        return;
+      }
+
+      try {
+        const res = await fetch(sampleKey, { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        showNotice("");
+        loadCompiledTrace(json, sampleKey, false);
+      } catch (_err) {
+        showNotice(`${sampleKey} not found yet — showing built-in ${fallbackName} demo fallback. Export real samples via chaos-cli or open a trace JSON file.`);
+        loadCompiledTrace(fallbackFn(), "Demo Fallback", true);
+      }
+    }
+
+    function loadFileObject(file) {
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(String(reader.result));
+          showNotice("");
+          loadCompiledTrace(parsed, file.name, false);
+        } catch (err) {
+          showErrorBanner(`Invalid trace JSON in ${file.name}: ${err.message}`);
+        }
+      };
+      reader.onerror = () => {
+        showErrorBanner(`Could not read file ${file.name}.`);
+      };
+      reader.readAsText(file);
+    }
+
+    // =========================================================================
+    // 6. Canvas Drawing (DPR-scaled, viewport-culled, crisp engineering style)
+    // =========================================================================
+    function resizeCanvases() {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = dom.canvasWrap.getBoundingClientRect();
+      state.canvasWidth = Math.max(200, Math.floor(rect.width));
+      state.canvasHeight = Math.max(160, Math.floor(rect.height));
+      dom.canvas.width = Math.floor(state.canvasWidth * dpr);
+      dom.canvas.height = Math.floor(state.canvasHeight * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      state.hatchPattern = createHatchPattern();
+
+      const mrect = dom.minimapWrap.getBoundingClientRect();
+      const mw = Math.max(100, Math.floor(mrect.width));
+      const mh = Math.max(24, Math.floor(mrect.height));
+      dom.minimap.width = Math.floor(mw * dpr);
+      dom.minimap.height = Math.floor(mh * dpr);
+      mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      clampView();
+    }
+
+    function requestDraw() {
+      if (state.rafPending) return;
+      state.rafPending = true;
+      requestAnimationFrame(() => {
+        state.rafPending = false;
+        drawTimeline();
+        drawMinimap();
+      });
+    }
+
+    function pickTickStep(spanNs, pw) {
+      const targetTicks = Math.max(4, Math.min(14, Math.floor(pw / 95)));
+      const rawStep = spanNs / targetTicks;
+      const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, rawStep))));
+      const norm = rawStep / mag;
+      let mult = 1;
+      if (norm > 5) mult = 10;
+      else if (norm > 2) mult = 5;
+      else if (norm > 1) mult = 2;
+      return mult * mag;
+    }
+
+    function drawArrowHead(x1, y1, x2, y2, size, color, hollow) {
+      const angle = Math.atan2(y2 - y1, x2 - x1);
+      ctx.save();
+      ctx.translate(x2, y2);
+      ctx.rotate(angle);
+      ctx.beginPath();
+      if (hollow) {
+        ctx.moveTo(-size * 1.05, -size * 0.56);
+        ctx.lineTo(0, 0);
+        ctx.lineTo(-size * 1.05, size * 0.56);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.65;
+        ctx.stroke();
+      } else {
+        ctx.moveTo(0, 0);
+        ctx.lineTo(-size * 1.15, -size * 0.52);
+        ctx.lineTo(-size * 0.85, 0);
+        ctx.lineTo(-size * 1.15, size * 0.52);
+        ctx.closePath();
+        ctx.fillStyle = color;
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function drawDropX(x, y, r) {
+      ctx.save();
+      ctx.fillStyle = "#fef2f2";
+      ctx.beginPath();
+      ctx.arc(x, y, r + 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#b91c1c";
+      ctx.lineWidth = 2;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(x - r, y - r);
+      ctx.lineTo(x + r, y + r);
+      ctx.moveTo(x + r, y - r);
+      ctx.lineTo(x - r, y + r);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawTimeline() {
+      const c = state.compiled;
+      if (!c) return;
+      const W = state.canvasWidth;
+      const H = state.canvasHeight;
+      const pw = plotWidth();
+      const plotLeft = LAYOUT.labelWidth;
+      const bodyTop = LAYOUT.rulerHeight;
+      const tMin = xToTime(plotLeft);
+      const tMax = xToTime(W);
+      const hitTargets = [];
+      const deferredLabels = [];
+
+      // Clear background (warm paper)
+      ctx.fillStyle = "#fcfaf6";
+      ctx.fillRect(0, 0, W, H);
+
+      // Clip scrollable plot body
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotLeft, bodyTop, W - plotLeft, H - bodyTop);
+      ctx.clip();
+
+      // Subtle alternating row wash
+      for (let i = 0; i < c.nodeCount; i++) {
+        const cy = nodeY(i);
+        const top = cy - LAYOUT.nodeRowHeight * 0.54;
+        if (i % 2 === 1) {
+          ctx.fillStyle = "rgba(180, 167, 146, 0.065)";
+          ctx.fillRect(plotLeft, top, W - plotLeft, LAYOUT.nodeRowHeight);
+        }
+      }
+
+      // Vertical time gridlines
+      const stepNs = pickTickStep(state.viewSpanNs, pw);
+      const firstTick = Math.ceil(tMin / stepNs) * stepNs;
+      ctx.strokeStyle = "rgba(180, 167, 146, 0.25)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let t = firstTick; t <= tMax; t += stepNs) {
+        const x = Math.round(timeToX(t)) + 0.5;
+        ctx.moveTo(x, bodyTop);
+        ctx.lineTo(x, H);
+      }
+      ctx.stroke();
+
+      // Partition translucent coral bands
+      if (state.filters.partitions) {
+        for (const seg of c.partitionSegments) {
+          if (seg.end_ns < tMin || seg.start_ns > tMax) continue;
+          const x1 = Math.max(plotLeft, timeToX(seg.start_ns));
+          const x2 = Math.min(W, Math.max(x1 + 2, timeToX(seg.end_ns)));
+          ctx.fillStyle = "rgba(225, 86, 65, 0.12)";
+          ctx.fillRect(x1, bodyTop, x2 - x1, H - bodyTop);
+          ctx.strokeStyle = "rgba(198, 63, 44, 0.42)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x1 + 0.5, bodyTop);
+          ctx.lineTo(x1 + 0.5, H);
+          ctx.moveTo(x2 - 0.5, bodyTop);
+          ctx.lineTo(x2 - 0.5, H);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Top partition lane bar (split per PartitionChange update)
+          for (let ci = 0; ci < seg.changes.length; ci++) {
+            const ch = seg.changes[ci];
+            const cEndNs = (ci + 1 < seg.changes.length) ? seg.changes[ci + 1].timestamp_ns : seg.end_ns;
+            const cx1 = Math.max(plotLeft, timeToX(ch.timestamp_ns));
+            const cx2 = Math.min(W, Math.max(cx1 + 2, timeToX(cEndNs)));
+            if (cx2 < plotLeft || cx1 > W) continue;
+            ctx.fillStyle = ci % 2 === 0 ? "rgba(198, 63, 44, 0.82)" : "rgba(180, 48, 32, 0.90)";
+            ctx.fillRect(cx1, bodyTop + 2, cx2 - cx1, LAYOUT.partitionLaneHeight - 4);
+            if (cx2 - cx1 > 44) {
+              ctx.fillStyle = "#fff7f5";
+              ctx.font = "700 9.5px ui-monospace, Menlo, Consolas, monospace";
+              ctx.textBaseline = "middle";
+              ctx.fillText(`PART (${ch.blocked_links.length})`, cx1 + 6, bodyTop + LAYOUT.partitionLaneHeight * 0.5 + 0.5);
+            }
+          }
+          hitTargets.push({
+            kind: "partition",
+            seg,
+            x1,
+            x2,
+            y1: bodyTop,
+            y2: bodyTop + LAYOUT.partitionLaneHeight,
+            priority: 2,
+          });
+        }
+      }
+
+      // Role ribbon along each node lifeline (derived from NodeStateSnapshot segments)
+      for (let i = 0; i < c.nodeCount; i++) {
+        const snaps = c.snapshotsByNode.get(i);
+        if (!snaps || snaps.length === 0) continue;
+        const cy = nodeY(i);
+        const barY = cy - 4;
+        for (let s = 0; s < snaps.length; s++) {
+          const cur = snaps[s];
+          const nextTs = (s + 1 < snaps.length) ? snaps[s + 1].timestamp_ns : c.durationNs;
+          if (nextTs < tMin || cur.timestamp_ns > tMax) continue;
+          const x1 = Math.max(plotLeft, timeToX(cur.timestamp_ns));
+          const x2 = Math.min(W, timeToX(nextTs));
+          const role = cur.snapshot.role;
+          if (role === "Leader") {
+            ctx.fillStyle = "rgba(217, 119, 6, 0.24)";
+            ctx.fillRect(x1, barY, x2 - x1, 8);
+          } else if (role === "Candidate") {
+            ctx.fillStyle = "rgba(14, 165, 233, 0.20)";
+            ctx.fillRect(x1, barY, x2 - x1, 8);
+          }
+        }
+      }
+
+      // Horizontal node lifelines
+      for (let i = 0; i < c.nodeCount; i++) {
+        const cy = Math.round(nodeY(i)) + 0.5;
+        ctx.strokeStyle = "#8a8072";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(plotLeft, cy);
+        ctx.lineTo(W, cy);
+        ctx.stroke();
+
+        // Hatched dark-slate crashed intervals
+        const crashes = c.crashIntervalsByNode.get(i);
+        if (crashes) {
+          for (const iv of crashes) {
+            if (iv.end_ns < tMin || iv.start_ns > tMax) continue;
+            const x1 = Math.max(plotLeft, timeToX(iv.start_ns));
+            const x2 = Math.min(W, Math.max(x1 + 3, timeToX(iv.end_ns)));
+            const bandH = LAYOUT.nodeRowHeight - 16;
+            const bandY = cy - bandH * 0.5;
+            ctx.fillStyle = state.hatchPattern || "rgba(51, 65, 85, 0.32)";
+            ctx.fillRect(x1, bandY, x2 - x1, bandH);
+            ctx.strokeStyle = "#1e293b";
+            ctx.lineWidth = 1.2;
+            ctx.strokeRect(x1 + 0.5, bandY + 0.5, Math.max(1, x2 - x1 - 1), bandH - 1);
+
+            if (x2 - x1 > 58) {
+              ctx.fillStyle = "#1e293b";
+              ctx.fillRect(x1 + 5, bandY + 5, 50, 14);
+              ctx.fillStyle = "#f8fafc";
+              ctx.font = "700 9px ui-monospace, Menlo, Consolas, monospace";
+              ctx.textBaseline = "middle";
+              ctx.fillText("CRASHED", x1 + 10, bandY + 12.5);
+            }
+          }
+        }
+      }
+
+      // Divider between Nodes and Clients
+      if (c.clientIds.length > 0) {
+        const divY = Math.round(bodyTop + LAYOUT.partitionLaneHeight + c.nodeCount * LAYOUT.nodeRowHeight + LAYOUT.clientDividerGap * 0.5 - state.scrollY) + 0.5;
+        ctx.strokeStyle = "#c9beaa";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.moveTo(plotLeft, divY);
+        ctx.lineTo(W, divY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Client lifelines
+        for (const cid of c.clientIds) {
+          const cy = Math.round(clientY(cid)) + 0.5;
+          ctx.strokeStyle = "rgba(67, 56, 202, 0.48)";
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.moveTo(plotLeft, cy);
+          ctx.lineTo(W, cy);
+          ctx.stroke();
+        }
+      }
+
+      // ClientOp in-flight bracket bars on client lifelines
+      if (state.filters.client) {
+        for (const span of c.clientOpSpans) {
+          if (!span.invoke) continue;
+          const endTs = span.end ? span.end.timestamp_ns : c.durationNs;
+          if (endTs < tMin || span.invoke.timestamp_ns > tMax) continue;
+          const x1 = timeToX(span.invoke.timestamp_ns);
+          const x2 = timeToX(endTs);
+          const cy = clientY(span.client_id);
+          const isFailed = span.end && isFailurePhase(span.end.kind.phase);
+          ctx.fillStyle = isFailed ? "rgba(185, 28, 28, 0.16)" : "rgba(67, 56, 202, 0.14)";
+          ctx.fillRect(x1, cy - 6, Math.max(4, x2 - x1), 12);
+          ctx.strokeStyle = isFailed ? "rgba(185, 28, 28, 0.55)" : "rgba(67, 56, 202, 0.55)";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(x1, cy - 6, Math.max(4, x2 - x1), 12);
+        }
+      }
+
+      // Highlight selected event/snapshot time
+      if (state.selection) {
+        const sx = timeToX(state.selection.timestamp_ns);
+        if (sx >= plotLeft && sx <= W) {
+          ctx.strokeStyle = "rgba(28, 34, 40, 0.28)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(Math.round(sx) + 0.5, bodyTop);
+          ctx.lineTo(Math.round(sx) + 0.5, H);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+
+      // Event iteration with viewport culling (pad by maxRpcDurNs + 1ms)
+      const padNs = Math.max(c.maxRpcDurNs, state.viewSpanNs * 0.08);
+      const startIdx = lowerBoundByTime(c.events, tMin - padNs);
+      const endIdx = upperBoundByTime(c.events, tMax + padNs);
+
+      const selectedEventIdx = (state.selection && state.selection.event) ? state.selection.event.idx : -1;
+      const hoveredEventIdx = (state.hoveredHit && state.hoveredHit.event) ? state.hoveredHit.event.idx : -1;
+      const visibleRpcCount = endIdx - startIdx;
+      const allowDenseLabels = state.filters.labels && visibleRpcCount <= 90;
+
+      // Pass A: RPC Arrows
+      for (let idx = startIdx; idx < endIdx; idx++) {
+        const ev = c.events[idx];
+        const k = ev.kind;
+        if (k.type !== "RpcSent") continue;
+
+        const dropped = Boolean(k.dropped) || k.delivered_ns === null || k.delivered_ns === undefined;
+        const isVote = isVoteRpc(k.rpc_name);
+        const isReply = isReplyRpc(k.rpc_name);
+
+        if (dropped && !state.filters.dropped) continue;
+        if (!dropped && isVote && !state.filters.vote) continue;
+        if (!dropped && !isVote && !state.filters.append) continue;
+
+        const fromId = Number(k.from);
+        const toId = Number(k.to);
+        const x1 = timeToX(ev.timestamp_ns);
+        const y1 = nodeY(fromId);
+        const y2 = nodeY(toId);
+        const isSelected = ev.idx === selectedEventIdx;
+        const isHovered = ev.idx === hoveredEventIdx;
+
+        let x2;
+        let endY = y2;
+        if (dropped) {
+          if (k.delivered_ns !== null && k.delivered_ns !== undefined && k.delivered_ns > ev.timestamp_ns) {
+            x2 = timeToX(k.delivered_ns);
+          } else {
+            const stubDx = Math.max(16, Math.min(34, pw * 0.04));
+            x2 = x1 + stubDx;
+            endY = y1 + (y2 - y1) * 0.56;
+          }
+        } else {
+          x2 = timeToX(Number(k.delivered_ns));
+        }
+
+        if (Math.max(x1, x2) < plotLeft - 4 || Math.min(x1, x2) > W + 4) continue;
+
+        let color = isVote
+          ? (isReply ? "#d18426" : "#b86209")
+          : (isReply ? "#0369a1" : "#0f766e");
+        if (dropped) color = "#b91c1c";
+
+        ctx.save();
+        if (isSelected || isHovered) {
+          ctx.strokeStyle = isSelected ? "rgba(28,34,40,0.28)" : "rgba(28,34,40,0.16)";
+          ctx.lineWidth = isSelected ? 7 : 5.5;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, endY);
+          ctx.stroke();
+        }
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isSelected ? 2.6 : (isHovered ? 2.2 : (isReply ? 1.45 : 1.85));
+        if (dropped) ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        if (fromId === toId) {
+          const arcR = 14;
+          ctx.arc(x1, y1 - arcR, arcR, Math.PI * 0.3, Math.PI * 0.7, true);
+        } else {
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, endY);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Origin dot
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(x1, y1, isSelected ? 3.5 : 2.3, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (dropped) {
+          drawDropX(x2, endY, isSelected || isHovered ? 5 : 4.2);
+        } else {
+          drawArrowHead(x1, y1, x2, endY, isSelected ? 9 : 7.5, color, isReply);
+        }
+
+        if (allowDenseLabels && Math.abs(x2 - x1) + Math.abs(endY - y1) > 36) {
+          const shortName = k.rpc_name
+            .replace("RequestVoteReply", "RV✓")
+            .replace("RequestVote", "RV")
+            .replace("AppendEntriesReply", "AE✓")
+            .replace("AppendEntries", "AE");
+          deferredLabels.push({
+            text: `${shortName} t${k.term}`,
+            x: x1 + (x2 - x1) * 0.28 + 3,
+            y: y1 + (endY - y1) * 0.28 - 4,
+            color,
+            font: "600 9.5px ui-monospace, Menlo, Consolas, monospace",
+            align: "left",
+            priority: isSelected ? 9 : 1,
+          });
+        }
+        ctx.restore();
+
+        hitTargets.push({
+          kind: "segment",
+          event: ev,
+          x1,
+          y1,
+          x2,
+          y2: endY,
+          priority: isSelected ? 6 : 5,
+        });
+      }
+
+      // Pass B: ClientOp arrows
+      if (state.filters.client) {
+        for (let idx = startIdx; idx < endIdx; idx++) {
+          const ev = c.events[idx];
+          const k = ev.kind;
+          if (k.type !== "ClientOp") continue;
+          const x1 = timeToX(ev.timestamp_ns);
+          if (x1 < plotLeft - 10 || x1 > W + 10) continue;
+          const cy = clientY(Number(k.client_id));
+          const ny = nodeY(Number(k.target_node));
+          const invoke = isInvokePhase(k.phase);
+          const failed = isFailurePhase(k.phase);
+          const yStart = invoke ? cy : ny;
+          const yEnd = invoke ? ny : cy;
+          const color = failed ? "#b91c1c" : "#4338ca";
+          const isSelected = ev.idx === selectedEventIdx;
+          const isHovered = ev.idx === hoveredEventIdx;
+
+          ctx.save();
+          if (isSelected || isHovered) {
+            ctx.strokeStyle = "rgba(67, 56, 202, 0.24)";
+            ctx.lineWidth = 6.5;
+            ctx.beginPath();
+            ctx.moveTo(x1, yStart);
+            ctx.lineTo(x1, yEnd);
+            ctx.stroke();
+          }
+          ctx.strokeStyle = color;
+          ctx.lineWidth = isSelected ? 2.6 : 1.75;
+          if (failed) ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x1, yStart);
+          ctx.lineTo(x1, yEnd);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          if (failed) {
+            drawDropX(x1, yEnd, 4.5);
+          } else {
+            drawArrowHead(x1, yStart, x1, yEnd, 7.5, color, !invoke);
+          }
+
+          // Diamond marker at client lifeline
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.moveTo(x1, cy - 5);
+          ctx.lineTo(x1 + 5, cy);
+          ctx.lineTo(x1, cy + 5);
+          ctx.lineTo(x1 - 5, cy);
+          ctx.closePath();
+          ctx.fill();
+
+          if (state.filters.labels && visibleRpcCount <= 120) {
+            const labelText = `#${k.op_id} ${k.phase}: ${k.summary}`;
+            const shortText = labelText.length > 34 ? `${labelText.slice(0, 33)}…` : labelText;
+            deferredLabels.push({
+              text: shortText,
+              x: x1 + 7,
+              y: cy + (invoke ? -11 : 18),
+              color,
+              font: "600 9.5px ui-monospace, Menlo, Consolas, monospace",
+              align: "left",
+              priority: isSelected ? 10 : 4,
+              clampRight: true,
+            });
+          }
+          ctx.restore();
+
+          hitTargets.push({
+            kind: "segment",
+            event: ev,
+            x1,
+            y1: yStart,
+            x2: x1,
+            y2: yEnd,
+            priority: 6,
+          });
+        }
+      }
+
+      // Pass C: NodeStateSnapshot & NodeCrash markers
+      for (let idx = startIdx; idx < endIdx; idx++) {
+        const ev = c.events[idx];
+        const k = ev.kind;
+        if (k.type === "NodeStateSnapshot" && state.filters.snapshots && k.snapshot) {
+          const x = timeToX(ev.timestamp_ns);
+          if (x < plotLeft - 8 || x > W + 8) continue;
+          const y = nodeY(Number(k.snapshot.id));
+          const role = k.snapshot.role;
+          const fill = role === "Leader" ? "#d97706" : (role === "Candidate" ? "#0284c7" : "#64748b");
+          const isSelected = ev.idx === selectedEventIdx;
+          const isHovered = ev.idx === hoveredEventIdx;
+          const r = isSelected ? 6.5 : (isHovered ? 5.5 : 4.2);
+
+          ctx.save();
+          ctx.fillStyle = fill;
+          ctx.strokeStyle = isSelected ? "#1c2228" : "#fcfaf6";
+          ctx.lineWidth = isSelected ? 2 : 1.4;
+          ctx.beginPath();
+          ctx.arc(x, y, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          if (state.filters.labels && visibleRpcCount <= 120) {
+            const roleCh = role === "Leader" ? "L" : (role === "Candidate" ? "C" : "F");
+            deferredLabels.push({
+              text: `${roleCh}·t${k.snapshot.current_term}`,
+              x,
+              y: y - 8,
+              color: role === "Leader" ? "#92400e" : "#475569",
+              font: "700 9px ui-monospace, Menlo, Consolas, monospace",
+              align: "center",
+              priority: isSelected ? 10 : 3,
+            });
+          }
+          ctx.restore();
+
+          hitTargets.push({
+            kind: "point",
+            event: ev,
+            x,
+            y,
+            r: 8,
+            priority: 8,
+          });
+        } else if (k.type === "NodeCrash") {
+          const x = timeToX(ev.timestamp_ns);
+          if (x < plotLeft - 8 || x > W + 8) continue;
+          const y = nodeY(Number(k.node));
+          ctx.save();
+          ctx.fillStyle = k.crashed ? "#1e293b" : "#15803d";
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.rect(x - 5, y - 5, 10, 10);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+          hitTargets.push({
+            kind: "point",
+            event: ev,
+            x,
+            y,
+            r: 9,
+            priority: 8,
+          });
+        }
+      }
+
+      // Violation vertical crimson marker across all lifelines
+      if (c.violation) {
+        const vx = timeToX(Number(c.violation.timestamp_ns));
+        if (vx >= plotLeft - 2 && vx <= W + 2) {
+          ctx.save();
+          ctx.strokeStyle = "#b91c1c";
+          ctx.lineWidth = 2.2;
+          ctx.setLineDash([7, 4]);
+          ctx.beginPath();
+          ctx.moveTo(vx, bodyTop);
+          ctx.lineTo(vx, H);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.fillStyle = "#b91c1c";
+          const tagW = 68;
+          ctx.fillRect(Math.min(W - tagW - 2, vx - 2), bodyTop + 2, tagW, 16);
+          ctx.fillStyle = "#fef2f2";
+          ctx.font = "700 9.5px ui-monospace, Menlo, Consolas, monospace";
+          ctx.textBaseline = "middle";
+          ctx.fillText("VIOLATION", Math.min(W - tagW + 3, vx + 3), bodyTop + 10.5);
+          ctx.restore();
+
+          hitTargets.push({
+            kind: "violation",
+            x1: vx - 6,
+            x2: vx + 6,
+            y1: bodyTop,
+            y2: H,
+            priority: 7,
+          });
+        }
+      }
+
+      // Pass D: Collision-avoided labels drawn above arrows for crisp legibility
+      if (deferredLabels.length > 0) {
+        deferredLabels.sort((a, b) => b.priority - a.priority);
+        const placedBoxes = [];
+        ctx.save();
+        ctx.textBaseline = "bottom";
+        for (const lbl of deferredLabels) {
+          ctx.font = lbl.font;
+          const tw = ctx.measureText(lbl.text).width;
+          const boxH = 11.5;
+          let bx = lbl.align === "center" ? lbl.x - tw * 0.5 - 2 : lbl.x - 2;
+          let by = lbl.y - boxH + 1;
+          const bw = tw + 4;
+          if (lbl.clampRight && bx + bw > W - 6) {
+            bx = Math.max(plotLeft + 4, W - bw - 6);
+          }
+          let collides = false;
+          for (const p of placedBoxes) {
+            if (bx < p.x + p.w + 2 && bx + bw + 2 > p.x && by < p.y + p.h + 1 && by + boxH + 1 > p.y) {
+              collides = true;
+              break;
+            }
+          }
+          if (collides && lbl.priority < 9) continue;
+          placedBoxes.push({ x: bx, y: by, w: bw, h: boxH });
+          ctx.fillStyle = "rgba(252, 250, 246, 0.92)";
+          ctx.fillRect(bx, by, bw, boxH);
+          ctx.fillStyle = lbl.color;
+          ctx.textAlign = "left";
+          ctx.fillText(lbl.text, bx + 2, lbl.y + 0.5);
+        }
+        ctx.restore();
+      }
+
+      // Hover virtual time crosshair
+      if (state.hoverX !== null && state.hoverX >= plotLeft) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(28, 34, 40, 0.20)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(state.hoverX) + 0.5, bodyTop);
+        ctx.lineTo(Math.round(state.hoverX) + 0.5, H);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.restore(); // end plot clip
+
+      // Sticky Left Lifeline Label Column
+      ctx.fillStyle = "#f1ece2";
+      ctx.fillRect(0, bodyTop, plotLeft, H - bodyTop);
+      ctx.strokeStyle = "#b4a792";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(plotLeft + 0.5, 0);
+      ctx.lineTo(plotLeft + 0.5, H);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, bodyTop, plotLeft, H - bodyTop);
+      ctx.clip();
+
+      // Partition lane label
+      ctx.fillStyle = "#848e98";
+      ctx.font = "600 9px ui-monospace, Menlo, Consolas, monospace";
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "right";
+      ctx.fillText("PARTITIONS", plotLeft - 10, bodyTop + LAYOUT.partitionLaneHeight * 0.5 + 0.5);
+
+      for (let i = 0; i < c.nodeCount; i++) {
+        const cy = nodeY(i);
+        const refTs = state.selection ? state.selection.timestamp_ns : c.durationNs;
+        const crashed = isNodeCrashedAt(c, i, refTs);
+        const snapInfo = findNearestSnapshot(c, i, refTs);
+        const role = snapInfo ? snapInfo.item.snapshot.role : null;
+        const isSelNode = state.selection && state.selection.nodeId === i && (state.selection.type === "lifeline" || state.selection.type === "violation");
+
+        if (isSelNode) {
+          ctx.fillStyle = "rgba(180, 83, 9, 0.11)";
+          ctx.fillRect(0, cy - LAYOUT.nodeRowHeight * 0.54, plotLeft, LAYOUT.nodeRowHeight);
+        }
+
+        ctx.textAlign = "left";
+        ctx.fillStyle = crashed ? "#334155" : "#1c2228";
+        ctx.font = "700 12px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+        ctx.textBaseline = "middle";
+        ctx.fillText(`Node ${i}`, 12, cy - 8);
+
+        if (crashed) {
+          ctx.fillStyle = "#991b1b";
+          ctx.font = "700 9.5px ui-monospace, Menlo, Consolas, monospace";
+          ctx.fillText("CRASHED", 12, cy + 9);
+        } else if (role) {
+          ctx.fillStyle = role === "Leader" ? "#92400e" : (role === "Candidate" ? "#075985" : "#56606b");
+          ctx.font = "600 9.5px ui-monospace, Menlo, Consolas, monospace";
+          ctx.fillText(`${role[0]} · term ${snapInfo.item.snapshot.current_term}`, 12, cy + 9);
+        }
+
+        // subtle dot on right edge of label column
+        ctx.fillStyle = "#8a8072";
+        ctx.beginPath();
+        ctx.arc(plotLeft, cy, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      for (const cid of c.clientIds) {
+        const cy = clientY(cid);
+        ctx.textAlign = "left";
+        ctx.fillStyle = "#4338ca";
+        ctx.font = "700 11.5px ui-monospace, Menlo, Consolas, monospace";
+        ctx.textBaseline = "middle";
+        ctx.fillText(`Client ${cid}`, 12, cy);
+      }
+      ctx.restore();
+
+      // Sticky Top Time Ruler
+      ctx.fillStyle = "#ece4d6";
+      ctx.fillRect(0, 0, W, bodyTop);
+      ctx.strokeStyle = "#b4a792";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, bodyTop + 0.5);
+      ctx.lineTo(W, bodyTop + 0.5);
+      ctx.stroke();
+
+      ctx.fillStyle = "#56606b";
+      ctx.font = "700 10px ui-monospace, Menlo, Consolas, monospace";
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      ctx.fillText("LIFELINE", 12, bodyTop * 0.5 + 0.5);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotLeft, 0, W - plotLeft, bodyTop);
+      ctx.clip();
+      ctx.textAlign = "center";
+      ctx.font = "600 10.5px ui-monospace, Menlo, Consolas, monospace";
+      for (let t = firstTick; t <= tMax; t += stepNs) {
+        const x = Math.round(timeToX(t)) + 0.5;
+        ctx.strokeStyle = "#8f816d";
+        ctx.beginPath();
+        ctx.moveTo(x, bodyTop - 7);
+        ctx.lineTo(x, bodyTop);
+        ctx.stroke();
+        ctx.fillStyle = "#3f4750";
+        ctx.fillText(formatRulerTick(t, stepNs), x, 14);
+      }
+      ctx.restore();
+
+      // Border between label header & ruler
+      ctx.strokeStyle = "#b4a792";
+      ctx.beginPath();
+      ctx.moveTo(plotLeft + 0.5, 0);
+      ctx.lineTo(plotLeft + 0.5, bodyTop);
+      ctx.stroke();
+
+      // Optional vertical scroll indicator if overflowing
+      const maxScroll = totalContentHeight() - H;
+      if (maxScroll > 2) {
+        const trackH = H - bodyTop;
+        const thumbH = Math.max(24, (H / totalContentHeight()) * trackH);
+        const thumbY = bodyTop + (state.scrollY / maxScroll) * (trackH - thumbH);
+        ctx.fillStyle = "rgba(86, 96, 107, 0.35)";
+        ctx.fillRect(W - 5, thumbY, 4, thumbH);
+      }
+
+      state.hitTargets = hitTargets;
+    }
+
+    function drawMinimap() {
+      const c = state.compiled;
+      if (!c) return;
+      const dpr = window.devicePixelRatio || 1;
+      const W = dom.minimap.width / dpr;
+      const H = dom.minimap.height / dpr;
+      mctx.clearRect(0, 0, W, H);
+      mctx.fillStyle = "#ede6d9";
+      mctx.fillRect(0, 0, W, H);
+
+      const dur = c.durationNs;
+      const mapX = (ts) => (ts / dur) * W;
+
+      // Partition bands
+      for (const seg of c.partitionSegments) {
+        const x1 = mapX(seg.start_ns);
+        const x2 = Math.max(x1 + 1.5, mapX(seg.end_ns));
+        mctx.fillStyle = "rgba(225, 86, 65, 0.32)";
+        mctx.fillRect(x1, 0, x2 - x1, H);
+      }
+
+      // Crash ticks
+      for (let i = 0; i < c.nodeCount; i++) {
+        const crashes = c.crashIntervalsByNode.get(i);
+        if (!crashes) continue;
+        const y = 6 + (i / Math.max(1, c.nodeCount)) * (H - 12);
+        for (const iv of crashes) {
+          const x1 = mapX(iv.start_ns);
+          const x2 = Math.max(x1 + 2, mapX(iv.end_ns));
+          mctx.fillStyle = "#334155";
+          mctx.fillRect(x1, y, x2 - x1, 4);
+        }
+      }
+
+      // Event density ticks
+      for (const ev of c.events) {
+        const x = mapX(ev.timestamp_ns);
+        const k = ev.kind;
+        if (k.type === "RpcSent") {
+          mctx.fillStyle = k.dropped ? "rgba(185,28,28,0.85)" : (isVoteRpc(k.rpc_name) ? "rgba(184,98,9,0.7)" : "rgba(15,118,110,0.65)");
+          mctx.fillRect(x, 8, 1.5, H - 16);
+        } else if (k.type === "ClientOp") {
+          mctx.fillStyle = "rgba(67,56,202,0.85)";
+          mctx.fillRect(x, H - 10, 2, 7);
+        }
+      }
+
+      // Violation tick
+      if (c.violation) {
+        const vx = mapX(Number(c.violation.timestamp_ns));
+        mctx.fillStyle = "#b91c1c";
+        mctx.fillRect(vx - 1, 0, 2.5, H);
+      }
+
+      // Viewport brush
+      const bx1 = Math.max(0, mapX(state.viewStartNs));
+      const bx2 = Math.min(W, mapX(state.viewStartNs + state.viewSpanNs));
+      mctx.fillStyle = "rgba(255, 255, 255, 0.42)";
+      mctx.fillRect(bx1, 0, Math.max(6, bx2 - bx1), H);
+      mctx.strokeStyle = "#1c2228";
+      mctx.lineWidth = 1.5;
+      mctx.strokeRect(bx1 + 0.75, 0.75, Math.max(4.5, bx2 - bx1 - 1.5), H - 1.5);
+    }
+
+    // =========================================================================
+    // 7. Hit Testing & Tooltips
+    // =========================================================================
+    function distPointToSegment(px, py, x1, y1, x2, y2) {
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const lenSq = dx * dx + dy * dy;
+      if (lenSq < 0.001) return Math.hypot(px - x1, py - y1);
+      let t = ((px - x1) * dx + (py - y1) * dy) / lenSq;
+      t = Math.max(0, Math.min(1, t));
+      return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    }
+
+    function hitTest(x, y) {
+      if (x < LAYOUT.labelWidth || y < LAYOUT.rulerHeight) return null;
+      let best = null;
+      let bestScore = Infinity;
+
+      for (const h of state.hitTargets) {
+        let d = Infinity;
+        if (h.kind === "point") {
+          const dist = Math.hypot(x - h.x, y - h.y);
+          if (dist <= h.r) d = dist;
+        } else if (h.kind === "segment") {
+          const dist = distPointToSegment(x, y, h.x1, h.y1, h.x2, h.y2);
+          if (dist <= 7.5) d = dist;
+        } else if (h.kind === "partition" || h.kind === "violation") {
+          if (x >= h.x1 && x <= h.x2 && y >= h.y1 && y <= h.y2) d = 6;
+        }
+        if (d < Infinity) {
+          const score = d - h.priority * 0.4;
+          if (score < bestScore) {
+            bestScore = score;
+            best = h;
+          }
+        }
+      }
+      return best;
+    }
+
+    function hitLifelineNode(y) {
+      if (!state.compiled) return null;
+      let closest = null;
+      let bestDist = LAYOUT.nodeRowHeight * 0.5;
+      for (let i = 0; i < state.compiled.nodeCount; i++) {
+        const d = Math.abs(y - nodeY(i));
+        if (d <= bestDist) {
+          bestDist = d;
+          closest = i;
+        }
+      }
+      return closest;
+    }
+
+    function updateTooltip(x, y, hit) {
+      if (!hit || !state.compiled) {
+        dom.tooltip.style.display = "none";
+        return;
+      }
+      let text = "";
+      if (hit.kind === "violation") {
+        const v = state.compiled.violation;
+        text = `VIOLATION: ${v.oracle}\n@ ${formatNs(v.timestamp_ns)}\n${v.message}`;
+      } else if (hit.kind === "partition") {
+        const active = getPartitionAt(state.compiled, xToTime(x));
+        const links = active ? active.active.blocked_links : hit.seg.changes[0].blocked_links;
+        text = `PARTITION (${links.length} directed links)\n${formatNs(hit.seg.start_ns)} → ${formatNs(hit.seg.end_ns)}\n${links.slice(0, 8).map(([a, b]) => `${a}→${b}`).join(", ")}${links.length > 8 ? "…" : ""}`;
+      } else if (hit.event) {
+        const ev = hit.event;
+        const k = ev.kind;
+        if (k.type === "RpcSent") {
+          const lat = (k.delivered_ns !== null && k.delivered_ns !== undefined)
+            ? `+${formatNs(k.delivered_ns - ev.timestamp_ns)}`
+            : "DROPPED";
+          text = `${k.rpc_name} (term ${k.term})\nNode ${k.from} → Node ${k.to}\n@ ${formatNs(ev.timestamp_ns)} (${lat})\n${k.summary || ""}`;
+        } else if (k.type === "ClientOp") {
+          text = `ClientOp #${k.op_id} [${k.phase}]\nClient ${k.client_id} ↔ Node ${k.target_node}\n@ ${formatNs(ev.timestamp_ns)}\n${k.summary || ""}`;
+        } else if (k.type === "NodeStateSnapshot") {
+          const s = k.snapshot;
+          text = `Snapshot: Node ${s.id} (${s.role})\n@ ${formatNs(ev.timestamp_ns)}\nterm=${s.current_term} voted=${s.voted_for ?? "none"}\ncommit=${s.commit_index} applied=${s.last_applied} log=${s.log_len}`;
+        } else if (k.type === "NodeCrash") {
+          text = `Node ${k.node} ${k.crashed ? "CRASHED" : "RESTARTED"}\n@ ${formatNs(ev.timestamp_ns)}`;
+        }
+      }
+
+      if (!text) {
+        dom.tooltip.style.display = "none";
+        return;
+      }
+      dom.tooltip.textContent = text;
+      dom.tooltip.style.display = "block";
+      const tw = dom.tooltip.offsetWidth;
+      const th = dom.tooltip.offsetHeight;
+      const left = (x + 14 + tw > state.canvasWidth - 6) ? Math.max(6, x - tw - 14) : x + 14;
+      const top = (y + 14 + th > state.canvasHeight - 6) ? Math.max(6, y - th - 14) : y + 14;
+      dom.tooltip.style.left = `${left}px`;
+      dom.tooltip.style.top = `${top}px`;
+    }
+
+    // =========================================================================
+    // 8. Inspector Sidebar Rendering
+    // =========================================================================
+    function buildDetailRow(label, value) {
+      return [
+        el("div", { class: "dk" }, label),
+        el("div", { class: "dv" }, value),
+      ];
+    }
+
+    function renderInspector() {
+      const c = state.compiled;
+      const body = dom.inspectorBody;
+      if (!c) {
+        body.replaceChildren(el("div", { class: "empty-state" }, "No trace loaded."));
+        dom.inspectorTime.textContent = "—";
+        return;
+      }
+
+      const sel = state.selection;
+      if (!sel) {
+        dom.inspectorTime.textContent = "—";
+        body.replaceChildren(el("div", { class: "empty-state" }, "Click any node lifeline, RPC arrow, partition band, or snapshot marker."));
+        return;
+      }
+
+      dom.inspectorTime.textContent = formatNs(sel.timestamp_ns);
+      const cards = [];
+
+      // Quick node switcher pills
+      const nodePills = el("div", { class: "node-jump-pills" },
+        Array.from({ length: c.nodeCount }, (_, nid) => el("button", {
+          class: sel.nodeId === nid ? "active" : "",
+          onClick: () => {
+            state.selection = {
+              type: "lifeline",
+              nodeId: nid,
+              timestamp_ns: sel.timestamp_ns,
+            };
+            renderInspector();
+            requestDraw();
+          },
+        }, `N${nid}`)),
+      );
+      cards.push(nodePills);
+
+      // Selected Event / Violation / Partition Card
+      if (sel.type === "violation" && c.violation) {
+        const v = c.violation;
+        cards.push(el("div", { class: "card", style: "border-color:#dc2626;" },
+          el("div", { class: "card-title", style: "background:#fef2f2;color:#991b1b;border-bottom-color:#fecaca;" },
+            "Violation Report",
+            el("span", { style: "font-family:var(--mono);font-size:10px;" }, formatNs(v.timestamp_ns)),
+          ),
+          el("div", { class: "card-body" },
+            el("div", { class: "detail-list" },
+              buildDetailRow("Oracle", String(v.oracle)),
+              buildDetailRow("Timestamp", `${v.timestamp_ns} ns`),
+              buildDetailRow("Message", String(v.message)),
+            ),
+          ),
+        ));
+      } else if (sel.type === "partition" && sel.partition) {
+        const pInfo = sel.partition;
+        const links = pInfo.active.blocked_links;
+        cards.push(el("div", { class: "card", style: "border-color:#ea580c;" },
+          el("div", { class: "card-title", style: "background:#fff7ed;color:#9a3412;" },
+            "Active Partition",
+            el("span", null, `${links.length} links`),
+          ),
+          el("div", { class: "card-body" },
+            el("div", { class: "detail-list" },
+              buildDetailRow("Interval", `${formatNs(pInfo.seg.start_ns)} → ${formatNs(pInfo.seg.end_ns)}`),
+              buildDetailRow("Changed at", formatNs(pInfo.active.timestamp_ns)),
+            ),
+            el("div", { class: "link-pills" },
+              links.map(([a, b]) => el("span", { class: "link-pill" }, `N${a} ✕→ N${b}`)),
+            ),
+          ),
+        ));
+      }
+
+      if (sel.event) {
+        const ev = sel.event;
+        const k = ev.kind;
+        const rows = [
+          buildDetailRow("Type", k.type),
+          buildDetailRow("seq_id", String(ev.seq_id)),
+          buildDetailRow("time", `${formatNs(ev.timestamp_ns)} (${ev.timestamp_ns} ns)`),
+        ];
+        if (k.type === "RpcSent") {
+          const lat = (k.delivered_ns !== null && k.delivered_ns !== undefined)
+            ? `${formatNs(k.delivered_ns)} (+${formatNs(k.delivered_ns - ev.timestamp_ns)})`
+            : "DROPPED (null)";
+          rows.push(
+            buildDetailRow("RPC", k.rpc_name),
+            buildDetailRow("Route", `Node ${k.from} → Node ${k.to}`),
+            buildDetailRow("Term", String(k.term)),
+            buildDetailRow("Delivered", lat),
+            buildDetailRow("Summary", k.summary || "—"),
+          );
+        } else if (k.type === "ClientOp") {
+          rows.push(
+            buildDetailRow("Op ID", `#${k.op_id}`),
+            buildDetailRow("Client", `Client ${k.client_id}`),
+            buildDetailRow("Target", `Node ${k.target_node}`),
+            buildDetailRow("Phase", k.phase),
+            buildDetailRow("Summary", k.summary || "—"),
+          );
+        } else if (k.type === "NodeCrash") {
+          rows.push(
+            buildDetailRow("Node", `Node ${k.node}`),
+            buildDetailRow("Action", k.crashed ? "CRASHED" : "RESTARTED"),
+          );
+        } else if (k.type === "PartitionChange") {
+          rows.push(
+            buildDetailRow("Blocked", k.blocked_links.length === 0 ? "None (healed)" : k.blocked_links.map(([a, b]) => `${a}→${b}`).join(", ")),
+          );
+        }
+        cards.push(el("div", { class: "card" },
+          el("div", { class: "card-title" },
+            `Event #${ev.idx + 1} / ${c.events.length}`,
+            el("span", { style: "font-family:var(--mono);" }, k.type),
+          ),
+          el("div", { class: "card-body" },
+            el("div", { class: "detail-list" }, rows),
+          ),
+        ));
+      }
+
+      // Nearest NodeStateSnapshot Card
+      const nodeId = Number(sel.nodeId ?? 0);
+      const crashedNow = isNodeCrashedAt(c, nodeId, sel.timestamp_ns);
+      const snapInfo = (sel.event && sel.event.kind.type === "NodeStateSnapshot" && sel.event.kind.snapshot.id === nodeId)
+        ? (() => {
+          const list = c.snapshotsByNode.get(nodeId) || [];
+          const i = list.findIndex((x) => x.event.idx === sel.event.idx);
+          return i >= 0 ? { item: list[i], index: i, list, relation: "exact", deltaNs: 0 } : findNearestSnapshot(c, nodeId, sel.timestamp_ns);
+        })()
+        : findNearestSnapshot(c, nodeId, sel.timestamp_ns);
+
+      if (!snapInfo) {
+        cards.push(el("div", { class: "card" },
+          el("div", { class: "card-title" }, `Node ${nodeId} State`),
+          el("div", { class: "card-body" },
+            el("div", { class: "empty-state" }, `No NodeStateSnapshot recorded for Node ${nodeId}.`),
+          ),
+        ));
+      } else {
+        const s = snapInfo.item.snapshot;
+        const deltaText = snapInfo.relation === "exact"
+          ? `exact @ ${formatNs(snapInfo.item.timestamp_ns)}`
+          : (snapInfo.relation === "after"
+            ? `first snap +${formatNs(snapInfo.deltaNs)} (@ ${formatNs(snapInfo.item.timestamp_ns)})`
+            : `snap @ ${formatNs(snapInfo.item.timestamp_ns)} (Δ −${formatNs(snapInfo.deltaNs)})`);
+
+        const navPrev = el("button", {
+          disabled: snapInfo.index <= 0,
+          onClick: () => {
+            const target = snapInfo.list[snapInfo.index - 1];
+            state.selection = { type: "event", event: target.event, nodeId, timestamp_ns: target.timestamp_ns };
+            centerOnTime(target.timestamp_ns);
+            renderInspector();
+          },
+        }, "◀");
+        const navNext = el("button", {
+          disabled: snapInfo.index >= snapInfo.list.length - 1,
+          onClick: () => {
+            const target = snapInfo.list[snapInfo.index + 1];
+            state.selection = { type: "event", event: target.event, nodeId, timestamp_ns: target.timestamp_ns };
+            centerOnTime(target.timestamp_ns);
+            renderInspector();
+          },
+        }, "▶");
+
+        cards.push(el("div", { class: "card" },
+          el("div", { class: "card-title" },
+            `Node ${s.id} Snapshot`,
+            el("span", { style: "display:flex;gap:4px;align-items:center;" },
+              crashedNow ? el("span", { class: "role-badge role-Crashed" }, "CRASHED") : null,
+              el("span", { class: `role-badge role-${s.role}` }, s.role),
+            ),
+          ),
+          el("div", { class: "card-body" },
+            el("div", { class: "kv-grid" },
+              el("div", { class: "metric" }, el("div", { class: "label" }, "term"), el("div", { class: "val" }, String(s.current_term))),
+              el("div", { class: "metric" }, el("div", { class: "label" }, "voted_for"), el("div", { class: "val" }, s.voted_for === null || s.voted_for === undefined ? "none" : `N${s.voted_for}`)),
+              el("div", { class: "metric" }, el("div", { class: "label" }, "log_len"), el("div", { class: "val" }, String(s.log_len))),
+              el("div", { class: "metric" }, el("div", { class: "label" }, "commit_idx"), el("div", { class: "val" }, String(s.commit_index))),
+              el("div", { class: "metric" }, el("div", { class: "label" }, "applied"), el("div", { class: "val" }, String(s.last_applied))),
+              el("div", { class: "metric" }, el("div", { class: "label" }, "keys"), el("div", { class: "val" }, String(Object.keys(s.kv || {}).length))),
+            ),
+            el("div", { class: "snap-meta" },
+              el("span", null, deltaText),
+              el("div", { class: "snap-nav" }, navPrev, el("span", { style: "padding:1px 3px;" }, `${snapInfo.index + 1}/${snapInfo.list.length}`), navNext),
+            ),
+            snapInfo.closerNext ? el("div", { style: "margin-top:5px;" },
+              el("button", {
+                style: "width:100%;font-size:11px;padding:2px 6px;",
+                onClick: () => {
+                  const target = snapInfo.list[snapInfo.closerNext.index];
+                  state.selection = { type: "event", event: target.event, nodeId, timestamp_ns: target.timestamp_ns };
+                  renderInspector();
+                  requestDraw();
+                },
+              }, `Jump to closer snapshot (+${formatNs(snapInfo.closerNext.deltaNs)})`),
+            ) : null,
+          ),
+        ));
+
+        // Log Tail Table
+        const logTail = Array.isArray(s.log_tail) ? s.log_tail : [];
+        cards.push(el("div", { class: "card" },
+          el("div", { class: "card-title" },
+            `log_tail (${logTail.length}${s.log_len > logTail.length ? ` of ${s.log_len}` : ""})`,
+            el("span", { style: "font-weight:400;text-transform:none;font-size:10px;" }, "● applied ● commit ● open"),
+          ),
+          logTail.length === 0
+            ? el("div", { class: "card-body" }, el("div", { class: "empty-state" }, "Log tail is empty."))
+            : el("table", { class: "data-table" },
+              el("thead", null, el("tr", null, el("th", null, "Idx"), el("th", null, "T"), el("th", null, "Command"), el("th", null, "Req"))),
+              el("tbody", null, logTail.map((entry) => {
+                const isApplied = entry.index <= s.last_applied;
+                const isCommitted = entry.index <= s.commit_index;
+                const dotCls = isApplied ? "applied" : (isCommitted ? "committed" : "uncommitted");
+                const rowCls = isApplied ? "row-applied" : (isCommitted ? "" : "row-uncommitted");
+                return el("tr", { class: rowCls },
+                  el("td", null, el("span", { class: `state-dot ${dotCls}` }), String(entry.index)),
+                  el("td", null, String(entry.term)),
+                  el("td", null, formatCommand(entry.cmd)),
+                  el("td", { style: "color:var(--ink-muted);" }, entry.req_id === 0 ? "sys" : `c${entry.client_id}#${entry.req_id}`),
+                );
+              })),
+            ),
+        ));
+
+        // KV State Table
+        const kvEntries = Object.entries(s.kv || {}).sort((a, b) => a[0].localeCompare(b[0]));
+        cards.push(el("div", { class: "card" },
+          el("div", { class: "card-title" }, `kv state (${kvEntries.length})`),
+          kvEntries.length === 0
+            ? el("div", { class: "card-body" }, el("div", { class: "empty-state" }, "KV store is empty."))
+            : el("table", { class: "data-table" },
+              el("thead", null, el("tr", null, el("th", null, "Key"), el("th", null, "Value"))),
+              el("tbody", null, kvEntries.map(([key, val]) =>
+                el("tr", null, el("td", { style: "font-weight:700;" }, key), el("td", null, String(val))),
+              )),
+            ),
+        ));
+
+        // Raw JSON Payload Inspector
+        const rawObj = sel.event ? sel.event : snapInfo.item.snapshot;
+        cards.push(el("details", { class: "card raw-json" },
+          el("summary", null, "Raw JSON payload"),
+          el("pre", null, JSON.stringify(rawObj, null, 2)),
+        ));
+      }
+
+      body.replaceChildren(...cards);
+    }
+
+    // =========================================================================
+    // 9. Event Stepping & Playback
+    // =========================================================================
+    function stepEvent(delta) {
+      if (!state.compiled || state.compiled.events.length === 0) return;
+      const evs = state.compiled.events;
+      let curIdx = (state.selection && state.selection.event) ? state.selection.event.idx : (delta > 0 ? -1 : evs.length);
+      curIdx = Math.max(0, Math.min(evs.length - 1, curIdx + delta));
+      const ev = evs[curIdx];
+      state.selection = {
+        type: "event",
+        event: ev,
+        nodeId: extractPrimaryNodeId(ev),
+        timestamp_ns: ev.timestamp_ns,
+      };
+      // Ensure selected event stays in view
+      if (ev.timestamp_ns < state.viewStartNs + state.viewSpanNs * 0.05 ||
+          ev.timestamp_ns > state.viewStartNs + state.viewSpanNs * 0.95) {
+        centerOnTime(ev.timestamp_ns);
+      }
+      dom.cursorClock.textContent = `t = ${formatNs(state.selection ? state.selection.timestamp_ns : 0)}`;
+      renderInspector();
+      requestDraw();
+    }
+
+    function stopPlayback() {
+      state.playing = false;
+      if (state.playTimer !== null) {
+        clearInterval(state.playTimer);
+        state.playTimer = null;
+      }
+      dom.btnPlay.textContent = "Play";
+      dom.btnPlay.classList.remove("active");
+    }
+
+    function togglePlayback() {
+      if (state.playing) {
+        stopPlayback();
+        return;
+      }
+      if (!state.compiled || state.compiled.events.length === 0) return;
+      state.playing = true;
+      dom.btnPlay.textContent = "Pause";
+      dom.btnPlay.classList.add("active");
+      state.playTimer = setInterval(() => {
+        const curIdx = (state.selection && state.selection.event) ? state.selection.event.idx : -1;
+        if (curIdx >= state.compiled.events.length - 1) {
+          stopPlayback();
+          return;
+        }
+        stepEvent(1);
+      }, 260);
+    }
+
+    // =========================================================================
+    // 10. Event Listeners (Pan, Zoom, Click, Drag-Drop, Keyboard, Minimap)
+    // =========================================================================
+    let dragState = null;
+
+    dom.canvasWrap.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      dom.canvasWrap.setPointerCapture(e.pointerId);
+      dragState = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        startViewNs: state.viewStartNs,
+        startScrollY: state.scrollY,
+        moved: false,
+      };
+    });
+
+    dom.canvasWrap.addEventListener("pointermove", (e) => {
+      const rect = dom.canvasWrap.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      state.hoverX = x;
+      state.hoverY = y;
+
+      if (dragState && dragState.pointerId === e.pointerId) {
+        const dx = e.clientX - dragState.startX;
+        const dy = e.clientY - dragState.startY;
+        if (!dragState.moved && Math.hypot(dx, dy) > 4) {
+          dragState.moved = true;
+          dom.canvasWrap.classList.add("dragging");
+          dom.tooltip.style.display = "none";
+        }
+        if (dragState.moved) {
+          state.viewStartNs = dragState.startViewNs - (dx / plotWidth()) * state.viewSpanNs;
+          state.scrollY = dragState.startScrollY - dy;
+          clampView();
+          requestDraw();
+          return;
+        }
+      }
+
+      if (state.compiled && x >= LAYOUT.labelWidth) {
+        const t = xToTime(x);
+        state.hoverTimeNs = t;
+        dom.cursorClock.textContent = `t = ${formatNs(Math.max(0, t))}`;
+        const hit = hitTest(x, y);
+        state.hoveredHit = hit;
+        dom.canvasWrap.classList.toggle("pointer", Boolean(hit));
+        updateTooltip(x, y, hit);
+        requestDraw();
+      } else {
+        state.hoveredHit = null;
+        dom.tooltip.style.display = "none";
+        requestDraw();
+      }
+    });
+
+    dom.canvasWrap.addEventListener("pointerup", (e) => {
+      if (!dragState || dragState.pointerId !== e.pointerId) return;
+      const wasClick = !dragState.moved;
+      dom.canvasWrap.releasePointerCapture(e.pointerId);
+      dom.canvasWrap.classList.remove("dragging");
+      dragState = null;
+
+      if (!wasClick || !state.compiled) return;
+      const rect = dom.canvasWrap.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const clickTime = Math.max(0, Math.min(state.compiled.durationNs, xToTime(x)));
+
+      // Click on sticky left node label selects that node
+      if (x < LAYOUT.labelWidth && y >= LAYOUT.rulerHeight) {
+        const nid = hitLifelineNode(y);
+        if (nid !== null) {
+          state.selection = {
+            type: "lifeline",
+            nodeId: nid,
+            timestamp_ns: state.selection ? state.selection.timestamp_ns : state.compiled.durationNs,
+          };
+          renderInspector();
+          requestDraw();
+        }
+        return;
+      }
+
+      const hit = hitTest(x, y);
+      if (hit) {
+        if (hit.kind === "violation") {
+          jumpToViolation();
+          return;
+        }
+        if (hit.kind === "partition") {
+          const pInfo = getPartitionAt(state.compiled, clickTime);
+          const nid = hitLifelineNode(y) ?? 0;
+          state.selection = {
+            type: "partition",
+            partition: pInfo,
+            event: pInfo ? pInfo.active.event : null,
+            nodeId: nid,
+            timestamp_ns: clickTime,
+          };
+          renderInspector();
+          requestDraw();
+          return;
+        }
+        if (hit.event) {
+          state.selection = {
+            type: "event",
+            event: hit.event,
+            nodeId: extractPrimaryNodeId(hit.event),
+            timestamp_ns: hit.event.timestamp_ns,
+          };
+          renderInspector();
+          requestDraw();
+          return;
+        }
+      }
+
+      // Clicked empty space on a node lifeline -> nearest snapshot at clickTime!
+      const nid = hitLifelineNode(y);
+      if (nid !== null && x >= LAYOUT.labelWidth) {
+        state.selection = {
+          type: "lifeline",
+          nodeId: nid,
+          timestamp_ns: clickTime,
+        };
+        renderInspector();
+        requestDraw();
+      }
+    });
+
+    dom.canvasWrap.addEventListener("pointerleave", () => {
+      state.hoverX = null;
+      state.hoverY = null;
+      state.hoveredHit = null;
+      dom.tooltip.style.display = "none";
+      requestDraw();
+    });
+
+    dom.canvasWrap.addEventListener("wheel", (e) => {
+      if (!state.compiled) return;
+      e.preventDefault();
+      const rect = dom.canvasWrap.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.1 && !e.ctrlKey && !e.metaKey) {
+        state.viewStartNs += (e.deltaX / plotWidth()) * state.viewSpanNs;
+        clampView();
+        requestDraw();
+        return;
+      }
+      if (e.shiftKey) {
+        state.scrollY += e.deltaY;
+        clampView();
+        requestDraw();
+        return;
+      }
+      const zoomFactor = e.deltaY < 0 ? 1.24 : (1 / 1.24);
+      zoomAt(zoomFactor, x >= LAYOUT.labelWidth ? x : undefined);
+    }, { passive: false });
+
+    // Minimap scrub/drag
+    let miniDragging = false;
+    function scrubMinimap(clientX) {
+      if (!state.compiled) return;
+      const rect = dom.minimapWrap.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+      centerOnTime(frac * state.compiled.durationNs);
+    }
+    dom.minimapWrap.addEventListener("pointerdown", (e) => {
+      miniDragging = true;
+      dom.minimapWrap.setPointerCapture(e.pointerId);
+      scrubMinimap(e.clientX);
+    });
+    dom.minimapWrap.addEventListener("pointermove", (e) => {
+      if (miniDragging) scrubMinimap(e.clientX);
+    });
+    dom.minimapWrap.addEventListener("pointerup", (e) => {
+      if (!miniDragging) return;
+      miniDragging = false;
+      dom.minimapWrap.releasePointerCapture(e.pointerId);
+    });
+
+    // Toolbar & filter buttons
+    dom.fileInput.addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (file) loadFileObject(file);
+      e.target.value = "";
+    });
+
+    dom.sampleSelect.addEventListener("change", () => {
+      loadSample(dom.sampleSelect.value, false);
+    });
+    dom.btnSampleFig8.addEventListener("click", () => {
+      dom.sampleSelect.value = "samples/figure8.json";
+      loadSample("samples/figure8.json", false);
+    });
+    dom.btnSampleStale.addEventListener("click", () => {
+      dom.sampleSelect.value = "samples/stale_leader_read.json";
+      loadSample("samples/stale_leader_read.json", false);
+    });
+
+    dom.btnJumpViolation.addEventListener("click", jumpToViolation);
+    dom.btnDismissNotice.addEventListener("click", () => {
+      showNotice("");
+      resizeCanvases();
+      requestDraw();
+    });
+    dom.btnZoomIn.addEventListener("click", () => zoomAt(1.4));
+    dom.btnZoomOut.addEventListener("click", () => zoomAt(1 / 1.4));
+    dom.btnFit.addEventListener("click", fitView);
+    dom.btnPrevEvent.addEventListener("click", () => stepEvent(-1));
+    dom.btnNextEvent.addEventListener("click", () => stepEvent(1));
+    dom.btnPlay.addEventListener("click", togglePlayback);
+
+    dom.filterBar.addEventListener("click", (e) => {
+      const chip = e.target.closest(".filter-chip");
+      if (!chip) return;
+      const key = chip.getAttribute("data-filter");
+      if (!key || !(key in state.filters)) return;
+      state.filters[key] = !state.filters[key];
+      chip.classList.toggle("off", !state.filters[key]);
+      requestDraw();
+    });
+
+    // Drag & Drop JSON anywhere on window
+    let dragDepth = 0;
+    window.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      dragDepth++;
+      dom.dropOverlay.classList.add("visible");
+    });
+    window.addEventListener("dragover", (e) => {
+      e.preventDefault();
+    });
+    window.addEventListener("dragleave", () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) dom.dropOverlay.classList.remove("visible");
+    });
+    window.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      dom.dropOverlay.classList.remove("visible");
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) loadFileObject(file);
+    });
+
+    // Keyboard shortcuts
+    window.addEventListener("keydown", (e) => {
+      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA")) return;
+      if (e.key === "+" || e.key === "=") { zoomAt(1.3); }
+      else if (e.key === "-") { zoomAt(1 / 1.3); }
+      else if (e.key === "0") { fitView(); }
+      else if (e.key === "v" || e.key === "V") { jumpToViolation(); }
+      else if (e.key === "[") { stepEvent(-1); }
+      else if (e.key === "]") { stepEvent(1); }
+      else if (e.key === "ArrowLeft") { state.viewStartNs -= state.viewSpanNs * 0.14; clampView(); requestDraw(); }
+      else if (e.key === "ArrowRight") { state.viewStartNs += state.viewSpanNs * 0.14; clampView(); requestDraw(); }
+      else if (e.key === " ") { e.preventDefault(); togglePlayback(); }
+    });
+
+    window.addEventListener("resize", () => {
+      resizeCanvases();
+      requestDraw();
+    });
+
+    // Expose tiny read-only debug hook for automated verification without polluting UX
+    window.__chaosSimViewer = {
+      loadTraceObject: (obj, name = "injected.json") => {
+        showNotice("");
+        loadCompiledTrace(obj, name, false);
+      },
+      getStats: () => state.compiled ? ({
+        source: state.sourceLabel,
+        isDemo: state.sourceIsDemo,
+        nodes: state.compiled.nodeCount,
+        clients: state.compiled.clientIds.length,
+        events: state.compiled.events.length,
+        partitions: state.compiled.partitionSegments.length,
+        rpcs: state.compiled.rpcs.length,
+        hasViolation: Boolean(state.compiled.violation),
+        hitTargets: state.hitTargets.length,
+      }) : null,
+      jumpToViolation,
+      fitView,
+    };
+
+    // Boot: attempt real samples/figure8.json over HTTP, fallback cleanly on file:// or 404
+    resizeCanvases();
+    loadSample("samples/figure8.json", true);
+  })();
+  </script>
+</body>
+</html>

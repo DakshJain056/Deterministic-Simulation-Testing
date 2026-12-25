@@ -122,3 +122,15 @@
 - **Verification Output:**
   - `./scripts/gate_ticket.sh`: exit `0` (`oracle`: 8 passed in `1.25s`, `raft-core`: 17 passed, `sim-kernel` unit: 10 passed in `0.94s`, `phase2_cluster`: 1 passed in `68.69s`, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
 - **Notes for Next Ticket (`T08`):** `OracleObserver` plugs directly into `sim_kernel::run_simulation_with_observer`. `T08` owns `crates/oracle/src/linearizability.rs` and should consume `SimOutcome::history` (`OpRecord`s, ignoring `complete_ns: None` writes unless required by reads per `GOTCHA-002`).
+
+## Handover — T12: Zero-Build Interactive Lamport Space-Time Trace Viewer
+- **Date / Model Used:** 2026-12-25 / Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `viewer/index.html` — self-contained HTML5 Canvas Lamport Space-Time viewer implementing `specs/contracts.md` Section 4 (file picker + drag-drop, sample dropdown + quick-load buttons for `samples/figure8.json` and `samples/stale_leader_read.json`, honest `Demo Fallback` built-in traces, pan/zoom + minimap + virtual ms ruler, color-coded RPC/ClientOp arrows + dashed crimson `X` drops, coral partition bands + hatched dark-slate crash intervals, Pass-D collision-avoided labels, crimson violation banner + `Jump to Violation`, and right-hand nearest-`NodeStateSnapshot` inspector with `log_tail`, `kv`, and raw JSON)
+- **Decisions & Gotchas Logged:** `ADR-012`, `GOTCHA-007`
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`oracle`: 8 passed in `1.32s`, `raft-core`: 17 passed, `sim-kernel` unit: 10 passed in `0.82s`, `phase2_cluster`: 1 passed in `78.77s`, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
+  - `node --check` on extracted inline JS: exit `0`; Node contract-schema/logic check passed against `specs/contracts.md` sample + both built-in fallback traces + empty clean trace (0 external URLs, 0 `innerHTML` calls).
+  - Live browser test via `python3 -m http.server 18765` + browser subagent: zero JS console errors, verified initial Figure 8 view, `Jump to Violation` (`1.0×` → `2.9×`), node pill `N1`, switching to `Built-in: Stale Read Demo` (`Linearizability`), zoom `+`×2 / `Fit`, `Event ▶` stepping (`t = 520.0 ms`, `formatNs(0)` → `0.0 ms`), clean Pass-D label layout, and zero `[object ...]` strings. Only failed HTTP request was the expected `404` on not-yet-exported `samples/figure8.json` (handled gracefully by fallback notice).
+- **Notes for Next Ticket (`T08` / `T13`):** `chaos-cli` export (`T10`) is still `TODO`, so real `viewer/samples/figure8.json` and `viewer/samples/stale_leader_read.json` remain to be exported in `T13` (no edits needed in `viewer/index.html` once exported).
