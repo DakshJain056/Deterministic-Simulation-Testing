@@ -231,3 +231,17 @@
   - `./target/debug/chaos-cli verify examples/sample_valid_kv.jsonl --model kv`: `PASS: verified 5 ops across 1 keys in 0.04 ms`, `EXIT=0`
   - `./target/debug/chaos-cli verify examples/sample_buggy_lock.jsonl --model lock --shrink --html /tmp/lock_report.html --json-out /tmp/lock_shrunk.json`: `Shrunk failing history: 5 ops -> 2 ops`, ASCII timeline for `lock:orders` (`op=7` `Acquire(worker-B)` + `op=8` `Acquire(worker-C)`), `9.1K` HTML (`lock:orders` present 8×), `node` inline JS + embedded JSON parse check `OK`, `EXIT=1`
 - **Notes for Next Ticket (`T16`):** Option 2 (`T14`–`T15`) is complete and verified end-to-end. `T16` starts Option 3 (`crates/chaos-proxy`). `chaos-cli verify` accepts `kv|register|lock|counter|queue` and exits `0`/`1`/`2` cleanly for `T17` and `T20`.
+
+## Handover — T16: Protocol-Agnostic Localhost TCP Chaos Proxy Crate
+- **Date / Model Used:** 2026-12-25 / Gemini Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `Cargo.toml` — added `"crates/chaos-proxy"` workspace member and `toml = "0.8"` workspace dependency
+  - `crates/chaos-proxy/Cargo.toml` — crate manifest (`tokio`, `serde`, `toml`, `rand`, `rand_chacha`, `thiserror`)
+  - `crates/chaos-proxy/src/config.rs` — `ProxyConfig`, `RunConfig`, `NodeSpec`, `ChaosSpec`, `WorkloadSpec`, `ConfigError`, validation (`from_file`/`from_toml_str`), and 3 unit tests
+  - `crates/chaos-proxy/src/proxy.rs` — `FaultState`, `ProxyMesh`, `ProxyError`, single-task bidirectional TCP relay with `watch` policy-epoch preemption, `ChaCha8Rng` drop/delay injection, `SO_LINGER(0)` TCP RST, `register_peer_addr`, `shutdown`/`stop`/`Drop` cleanup, and 3 async integration tests
+  - `crates/chaos-proxy/src/lib.rs` — module exports and public re-exports
+- **Decisions & Gotchas Logged:** `ADR-019`, `GOTCHA-016`
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` — Sans-IO OK; Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`); `79` tests passed, `0` failed (`chaos-cli`: 9 in `0.29s`, `chaos-proxy`: 6 in `0.06s`, `oracle`: 30 in `3.46s`, `raft-core`: 19 in `0.00s`, `real-runtime`: 4 in `0.01s`, `sim-kernel` unit: 10 in `0.66s`, `phase2_cluster`: 1 in `22.07s`)
+- **Notes for Next Ticket (`T17`):** `ProxyMesh::start(&cfg.nodes, &cfg.chaos, cfg.run.seed)` binds every `proxy_addr` -> `listen_addr` and exposes sync mutators `isolate_node`, `unisolate_node`, `block_link`, `unblock_link`, `set_blackhole`, `heal_all`, and `shutdown` (plus `Drop` and `stop().await`). `T17` adds `ProcessNemesis` with RAII child-process cleanup on `Drop` + `SIGINT` and wires `chaos-cli proxy-test`.

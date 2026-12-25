@@ -20,7 +20,7 @@
 | `T13` | Final | All / `README.md` | Hydrogen | DONE | 10k seeds (`0/0/0`), 5/5 mutation table (`run_mutations.sh 500`), shrunk samples verified in viewer, final `README.md` (59 tests passed) |
 | `T14` | V2 Opt-2 | `oracle` | Hydrogen | DONE | 5 sequential models (`Kv` pre-swap `Cas`, `Register`, re-entrant `Lock`, `Counter`, `Queue`) + NDJSON parser + `ddmin` history shrinker (`sample_buggy_lock.jsonl`: `5 -> 2` ops; 70 workspace tests passed) |
 | `T15` | V2 Opt-2 | `chaos-cli` | Helium | DONE | `chaos-cli verify` exit codes `0`/`1`/`2` + ASCII timeline + offline HTML report (`sample_valid_kv`: `0`, `sample_buggy_lock`: `1`, `5 -> 2` ops; 73 workspace tests passed) |
-| `T16` | V2 Opt-3 | `chaos-proxy` | Hydrogen | TODO | Protocol-agnostic Tokio TCP chaos proxy (asymmetric partitions/drops) |
+| `T16` | V2 Opt-3 | `chaos-proxy` | Hydrogen | DONE | Protocol-agnostic Tokio TCP chaos proxy (`config.rs`, `proxy.rs`, active-stream RST preemption, asymmetric links, blackhole, drop/delay; 6 async/unit tests, 79 workspace tests passed) |
 | `T17` | V2 Opt-3 | `chaos-proxy`, `chaos-cli` | Hydrogen | TODO | Process SIGKILL nemesis + `chaos-cli proxy-test` end-to-end runner |
 | `T18` | V2 Opt-4 | `chaos-wasm` | Hydrogen | TODO | Sans-IO `wasm-bindgen` bridge compiling cleanly to `wasm32` |
 | `T19` | V2 Opt-4 | `viewer` | Helium | TODO | Dual-mode Live WASM Chaos Lab + Universal Trace/History Inspector |

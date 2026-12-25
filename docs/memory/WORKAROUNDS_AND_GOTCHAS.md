@@ -120,3 +120,10 @@
 - **Root Cause:** Cargo only injects `CARGO_BIN_EXE_<name>` for integration test targets under `tests/`, and `ExitCode` intentionally keeps its platform exit representation opaque.
 - **Fix / Workaround:** Returned `u8` from `execute_verify(...)`, wrapped it with `ExitCode::from(...)` in `run_verify(...)`, verified flag parsing via `Cli::try_parse_from(...)` in `verify_cmd::tests`, and separately smoke-tested the compiled `target/debug/chaos-cli` binary end-to-end.
 - **Rule for Future Agents:** **Keep CLI handler logic returning `u8` (or a small enum) when unit-testing inside `src/` without adding `tests/*.rs`, and only use `CARGO_BIN_EXE_*` inside `tests/` integration targets.**
+
+## GOTCHA-016: `tokio::net::TcpStream::set_linger` Is Deprecated While `std`'s `tcp_linger` Is Unstable
+- **Ticket / Files:** T16 (`crates/chaos-proxy/src/proxy.rs`)
+- **Symptom:** Calling `stream.set_linger(Some(Duration::ZERO))` failed Clippy `-D warnings` with `use of deprecated method tokio::net::TcpStream::set_linger`; switching to `stream.into_std()?.set_linger(...)` failed with `error[E0658]: use of unstable library feature tcp_linger`.
+- **Root Cause:** Tokio deprecated `set_linger` because non-zero linger timeouts block the async worker thread on drop, while `std::net::TcpStream::set_linger` remains nightly-only (issue #88494).
+- **Fix / Workaround:** Scoped `#[allow(deprecated)]` strictly to `reset_stream(stream: TcpStream)` calling `stream.set_linger(Some(Duration::ZERO))`, which sends an immediate TCP RST without blocking or adding a `socket2` dependency.
+- **Rule for Future Agents:** **Use a tightly scoped `#[allow(deprecated)]` helper when setting `Duration::ZERO` linger on `tokio::net::TcpStream` rather than attempting `std::net::TcpStream::set_linger`.**
