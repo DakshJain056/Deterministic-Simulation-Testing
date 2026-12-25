@@ -18,3 +18,10 @@
 | `T11` | Phase 5 | `real-runtime` | Hydrogen | DONE | Localhost Tokio TCP + `sync_all` runtime; 66.0 ops/sec, 2 SIGKILLs, 196.5 ms avg failover, 148.3x DST baseline ratio (4 tests) |
 | `T12` | Phase 5 | `viewer` | Helium | DONE | Zero-build HTML5 Canvas Lamport viewer (node + live browser verified, 0 JS errors; samples pending `T13`) |
 | `T13` | Final | All / `README.md` | Hydrogen | DONE | 10k seeds (`0/0/0`), 5/5 mutation table (`run_mutations.sh 500`), shrunk samples verified in viewer, final `README.md` (59 tests passed) |
+| `T14` | V2 Opt-2 | `oracle` | Hydrogen | TODO | 5 sequential models + NDJSON parser + history shrinker |
+| `T15` | V2 Opt-2 | `chaos-cli` | Helium | TODO | `chaos-cli verify` CI gate + ASCII timeline + standalone HTML report |
+| `T16` | V2 Opt-3 | `chaos-proxy` | Hydrogen | TODO | Protocol-agnostic Tokio TCP chaos proxy (asymmetric partitions/drops) |
+| `T17` | V2 Opt-3 | `chaos-proxy`, `chaos-cli` | Hydrogen | TODO | Process SIGKILL nemesis + `chaos-cli proxy-test` end-to-end runner |
+| `T18` | V2 Opt-4 | `chaos-wasm` | Hydrogen | TODO | Sans-IO `wasm-bindgen` bridge compiling cleanly to `wasm32` |
+| `T19` | V2 Opt-4 | `viewer` | Helium | TODO | Dual-mode Live WASM Chaos Lab + Universal Trace/History Inspector |
+| `T20` | V2 Final | `.github`, `README.md` | Hydrogen | TODO | GitHub Actions CI + Pages WASM deploy + Tool-Positioned README |

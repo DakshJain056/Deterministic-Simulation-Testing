@@ -1,0 +1,38 @@
+# Sample Localhost Chaos Proxy configuration ("Mini-Jepsen")
+[run]
+duration_secs = 12
+seed = 42
+model = "kv"
+shrink = true
+html_report = "proxy-report.html"
+ops_log = "proxy-ops.jsonl"
+
+[chaos]
+drop_prob = 0.05
+min_delay_ms = 5
+max_delay_ms = 35
+partition_interval_secs = 4
+crash_interval_secs = 5
+heal_window_secs = 4
+
+# Replace `cmd` and `args` with ANY clustered server binary (Go, Python, Rust, Java, etc.)
+[[nodes]]
+id = 0
+listen_addr = "127.0.0.1:19100"
+proxy_addr  = "127.0.0.1:19000"
+cmd = "target/release/real-runtime"
+args = ["node", "--id", "0"]
+
+[[nodes]]
+id = 1
+listen_addr = "127.0.0.1:19101"
+proxy_addr  = "127.0.0.1:19001"
+cmd = "target/release/real-runtime"
+args = ["node", "--id", "1"]
+
+[[nodes]]
+id = 2
+listen_addr = "127.0.0.1:19102"
+proxy_addr  = "127.0.0.1:19002"
+cmd = "target/release/real-runtime"
+args = ["node", "--id", "2"]

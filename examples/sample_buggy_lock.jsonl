@@ -1,0 +1,9 @@
+{"op_id": 1, "client_id": 1, "key": "lock:billing", "invoke_ns": 100, "complete_ns": 200, "op": {"type": "Acquire", "owner": "c1"}, "result": {"type": "Bool", "ok": true}}
+{"op_id": 2, "client_id": 1, "key": "lock:billing", "invoke_ns": 250, "complete_ns": 350, "op": {"type": "Release", "owner": "c1"}, "result": {"type": "Bool", "ok": true}}
+{"op_id": 3, "client_id": 2, "key": "lock:billing", "invoke_ns": 400, "complete_ns": 500, "op": {"type": "Acquire", "owner": "c2"}, "result": {"type": "Bool", "ok": true}}
+{"op_id": 4, "client_id": 10, "key": "lock:orders", "invoke_ns": 100, "complete_ns": 200, "op": {"type": "Acquire", "owner": "worker-A"}, "result": {"type": "Bool", "ok": true}}
+{"op_id": 5, "client_id": 11, "key": "lock:orders", "invoke_ns": 210, "complete_ns": 290, "op": {"type": "Acquire", "owner": "worker-B"}, "result": {"type": "Bool", "ok": false}}
+{"op_id": 6, "client_id": 10, "key": "lock:orders", "invoke_ns": 300, "complete_ns": 400, "op": {"type": "Release", "owner": "worker-A"}, "result": {"type": "Bool", "ok": true}}
+{"op_id": 7, "client_id": 11, "key": "lock:orders", "invoke_ns": 500, "complete_ns": 650, "op": {"type": "Acquire", "owner": "worker-B"}, "result": {"type": "Bool", "ok": true}}
+{"op_id": 8, "client_id": 12, "key": "lock:orders", "invoke_ns": 700, "complete_ns": 850, "op": {"type": "Acquire", "owner": "worker-C"}, "result": {"type": "Bool", "ok": true}}
+{"op_id": 9, "client_id": 3, "key": "lock:emails", "invoke_ns": 900, "complete_ns": 950, "op": {"type": "Acquire", "owner": "c3"}, "result": {"type": "Bool", "ok": true}}

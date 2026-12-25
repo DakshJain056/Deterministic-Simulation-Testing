@@ -1,0 +1,5 @@
+{"op_id": 1, "client_id": 1, "key": "k0", "invoke_ns": 100, "complete_ns": 250, "op": {"type": "Put", "value": "v1"}, "result": {"type": "Ok"}}
+{"op_id": 2, "client_id": 2, "key": "k0", "invoke_ns": 150, "complete_ns": 300, "op": {"type": "Get"}, "result": {"type": "Value", "value": "v1"}}
+{"op_id": 3, "client_id": 3, "key": "k0", "invoke_ns": 320, "complete_ns": null, "op": {"type": "Put", "value": "v2"}, "result": null}
+{"op_id": 4, "client_id": 1, "key": "k0", "invoke_ns": 400, "complete_ns": 500, "op": {"type": "Cas", "expected": "v2", "new_value": "v3"}, "result": {"type": "CasResult", "swapped": true, "current": "v2"}}
+{"op_id": 5, "client_id": 2, "key": "k0", "invoke_ns": 550, "complete_ns": 620, "op": {"type": "Get"}, "result": {"type": "Value", "value": "v3"}}
