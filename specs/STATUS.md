@@ -11,7 +11,7 @@
 | `T04` | Phase 2 | `raft-core` | Hydrogen | DONE | Log replication, fast-backtrack, strict commit, Bugs 1, 4 & 5 (15 tests) |
 | `T05` | Phase 2 | `raft-core` / `sim-kernel` | Hydrogen | DONE | KV SM + `ReadIndex` + Bug 2 + 10k-op failover gate (17 + 8 + 1 passed) |
 | `T06` | Phase 3 | `sim-kernel` | Helium | DONE | 5 profiles + fault masking + heal window + `ClientWorkload` (17 + 10 + 1 passed) |
-| `T07` | Phase 4 | `oracle` | Helium | TODO | White-box invariants after every event + Blake3 + JSON trace |
+| `T07` | Phase 4 | `oracle` | Helium | DONE | White-box invariants + `TraceRecorder` + `OracleObserver` (8 + 17 + 10 + 1 passed) |
 | `T08` | Phase 4 | `oracle` | Hydrogen | TODO | Per-key Wing & Gong linearizability checker + counterexamples |
 | `T09` | Phase 4 | `oracle` | Hydrogen | TODO | Delta-debugging failure minimizer (`--shrink`) |
 | `T10` | Phase 5 | `chaos-cli` | Helium | TODO | `rayon` parallel fuzz, single-seed replay, mutation benchmarks |

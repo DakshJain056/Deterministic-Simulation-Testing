@@ -110,3 +110,15 @@
 - **Verification Output:**
   - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 17 passed, `sim-kernel` unit: 10 passed in `1.22s`, `phase2_cluster`: 1 passed in `80.88s`, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
 - **Notes for Next Ticket (`T07`):** Implement `WhiteBoxOracle` and `TraceRecorder` in `crates/oracle`, hooking them into `sim_kernel::SimObserver` via `run_simulation_with_observer`. `SimOutcome::scheduled_faults` exposes every `fault_id` for `T09`.
+
+## Handover — T07: Continuous White-Box Raft Invariants & Trace Recorder
+- **Date / Model Used:** 2026-12-25 / Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/oracle/src/raft_invariants.rs` — `NodeView`, `WhiteBoxOracle` (`ElectionSafety`, `LeaderAppendOnly`, `LogMatching`, `StateMachineSafety` including Bug 5 gap-apply check), and 5 synthetic unit tests
+  - `crates/oracle/src/trace.rs` — `TraceRecorder` (rolling `Blake3`, snapshot deduplication + periodic fallback, optional `max_events` cap, `TraceFile` JSON builder), `OracleObserver`, `describe_rpc`, and 3 tests (schema/hash, clean `Apocalypse` dual-replay, `unordered-commit` detection)
+  - `crates/oracle/src/lib.rs` — exported `raft_invariants`, `trace`, and public types
+- **Decisions & Gotchas Logged:** `ADR-011`, `GOTCHA-006`
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`oracle`: 8 passed in `1.25s`, `raft-core`: 17 passed, `sim-kernel` unit: 10 passed in `0.94s`, `phase2_cluster`: 1 passed in `68.69s`, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
+- **Notes for Next Ticket (`T08`):** `OracleObserver` plugs directly into `sim_kernel::run_simulation_with_observer`. `T08` owns `crates/oracle/src/linearizability.rs` and should consume `SimOutcome::history` (`OpRecord`s, ignoring `complete_ns: None` writes unless required by reads per `GOTCHA-002`).

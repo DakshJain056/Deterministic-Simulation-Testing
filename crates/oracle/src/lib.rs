@@ -1,1 +1,7 @@
 //! White-box Raft invariants, Wing & Gong linearizability verifier, trace recorder, and delta shrinker.
+
+pub mod raft_invariants;
+pub mod trace;
+
+pub use raft_invariants::{NodeView, WhiteBoxOracle};
+pub use trace::{describe_rpc, OracleObserver, TraceRecorder};

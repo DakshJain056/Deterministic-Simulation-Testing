@@ -49,3 +49,10 @@
 - **Root Cause:** `EventQueue` retains stale `TimerFired` events across `CrashNode` / `RestartNode`, and `RaftNode::new` resets its internal `next_timer_id` counter to `1`.
 - **Fix / Workaround:** Track a monotonic `node_epoch: Vec<u64>` in `SimRunner`, increment it on every `CrashNode`, stamp `TimerFired` payloads with `timer_epoch: Some(epoch)`, and drop mismatches before calling `RaftNode::step`.
 - **Rule for Future Agents:** **Whenever recreating a `RaftNode` on restart inside a simulator, gate queued `TimerFired` events by a monotonic crash/restart epoch (not `timer_id` alone).**
+
+## GOTCHA-006: `ship_ticket.sh` Sweeps Untracked Files via `git add -A` & Sandbox Blocks SSH
+- **Ticket / Files:** T06 (`scripts/ship_ticket.sh`)
+- **Symptom:** Running `./scripts/ship_ticket.sh` inside the default sandbox passed `gate_ticket.sh` and committed `viewer/index.html` (owned by a parallel agent) via `git add -A`, then failed on `git pull --rebase origin main` with `Bad owner or permissions on /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf`.
+- **Root Cause:** `scripts/ship_ticket.sh` stages everything with `git add -A`, and SSH remotes are blocked by sandbox isolation.
+- **Fix / Workaround:** Soft-reset the unpushed commit (`git reset --soft HEAD~1`), unstage foreign files (`git restore --staged viewer/index.html`), commit only ticket-owned files, and run only `git pull --rebase origin main` and `git push -u origin main` outside the sandbox.
+- **Rule for Future Agents:** **Check `git status` before shipping when parallel agents share the workspace; never sweep unrelated untracked files into your ticket commit, and only elevate `git pull`/`git push` for network/SSH.**
