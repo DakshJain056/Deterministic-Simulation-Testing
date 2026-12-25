@@ -6,7 +6,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `T00` | Phase 0 | `raft-core` | Helium | DONE | Shared contracts + serde round-trip tests (4 passed, 0 warnings) |
 | `T01` | Phase 1 | `sim-kernel` | Helium | DONE | Discrete-event heap + ChaCha8Rng + 50k Ping-Pong Blake3 gate (2 passed) |
-| `T02` | Phase 1 | `sim-kernel` | Helium | TODO | Directed asymmetric network + durable/volatile disk |
+| `T02` | Phase 1 | `sim-kernel` | Helium | DONE | Directed asymmetric network + durable/volatile disk (8 tests in `sim-kernel`) |
 | `T03` | Phase 2 | `raft-core` | Hydrogen | TODO | Raft state, election, persist-before-reply, 2 bug flags |
 | `T04` | Phase 2 | `raft-core` | Hydrogen | TODO | Log replication, fast-backtrack, strict commit, 2 bug flags |
 | `T05` | Phase 2 | `raft-core` | Hydrogen | TODO | KV state machine (`Put`/`Get`/`CAS`) + `ReadIndex` + 10k-op test |

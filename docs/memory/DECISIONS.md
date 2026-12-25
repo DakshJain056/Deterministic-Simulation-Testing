@@ -55,3 +55,11 @@
 - **Decision:** Implement `PartialEq`, `Eq`, `PartialOrd`, and `Ord` manually on `SimEvent<P>` comparing strictly `(self.timestamp_ns, self.seq_id)`. Advance timestamps via `self.now_ns.saturating_add(delay_ns)` and assert monotonicity on `pop_next`.
 - **Alternatives Considered:** `#[derive(Ord)]` on `SimEvent<P>`. Rejected because `RaftRpc`/`LogEntry` contain types that shouldn't require artificial `Ord` impls, and monotonic `seq_id` already defines a unique total order.
 - **Consequences / Notes for Later Agents:** Never reuse a `seq_id` or compare `SimEvent` instances from different `EventQueue` instances; callers explicitly feed canonical bytes into `record_hash_bytes` to update the Blake3 digest.
+
+## ADR-006: Directed Link Partitions, Jittered Reordering & Single-Slot `pending` Disk Buffer
+- **Date / Ticket:** 2026-12-25 / T02
+- **Status:** Accepted
+- **Context:** Raft safety bugs (especially `missing-fsync-vote` and split-brain quorums) depend on asymmetric reachability, out-of-order/duplicated RPCs, and losing un-`fsync`'d writes on crash without disturbing previously durable state.
+- **Decision:** Model `VirtualNetwork::blocked_links` as `BTreeSet<(NodeId, NodeId)>` (never undirected pairs), clamp probabilities to `[0.0, 1.0]`, add `[max, 4*max]` jitter on reordered packets, and sample duplicate delays independently. In `VirtualDisk::fsync()`, use `self.pending.take()` so repeated `fsync()` calls with no pending write leave `durable` intact.
+- **Alternatives Considered:** Undirected partition sets (cannot express one-way asymmetric links) and unconditionally overwriting `self.durable = self.pending.take()` (would wipe durable state on a spurious `fsync()`).
+- **Consequences / Notes for Later Agents:** `partition_isolate` and `partition_split` insert both directions explicitly, while `block_directed` inserts only `(from, to)`. `VirtualDisk::persist` replaces `pending` cleanly as a full `PersistentState` snapshot matching `Effect::Persist`.

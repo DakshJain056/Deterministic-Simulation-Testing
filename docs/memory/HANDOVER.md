@@ -52,3 +52,15 @@
 - **Verification Output:**
   - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 4 passed, `sim-kernel`: 2 passed, 0 failed; 1 benign `clippy.toml:13` warning on `rand::rng` module in `rand 0.8`, 0 code warnings)
 - **Notes for Next Ticket (`T02`):** `EventQueue::rng()` returns `&mut ChaCha8Rng`; use `EventQueue::schedule(delay_ns, payload)` for monotonic `seq_id` and saturating timestamp advancement. `finish_hash()` is non-destructive (`&self`).
+
+## Handover — T02: Virtual Network & Durable/Volatile Virtual Disk
+- **Date / Model Used:** 2026-12-25 / Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/sim-kernel/src/network.rs` — `NetworkConfig`, `VirtualNetwork` with directed asymmetric partitions, drop/dup/reorder/blackhole routing, and 3 unit tests
+  - `crates/sim-kernel/src/disk.rs` — `VirtualDisk` separating volatile `pending` from `fsync`'d `durable` state, and 3 unit tests
+  - `crates/sim-kernel/src/lib.rs` — exported `disk` and `network` modules and re-exported `VirtualDisk`, `NetworkConfig`, `VirtualNetwork`
+- **Decisions & Gotchas Logged:** `ADR-006` (None for new gotchas; `GOTCHA-003` benign `clippy.toml:13` warning still applies)
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 4 passed, `sim-kernel`: 8 passed, 0 failed; 1 benign `clippy.toml:13` warning on `rand::rng`, 0 code warnings)
+- **Notes for Next Ticket (`T03`):** Phase 1 (`sim-kernel` primitives) is complete. `VirtualDisk::persist()` writes only to `pending`, so emitting `Effect::Persist` without `Effect::Fsync` (for `missing_fsync_vote`) will lose `voted_for` on `crash()`. `VirtualNetwork::blocked_links_vec()` yields deterministic sorted links matching `TraceEventKind::PartitionChange`.
