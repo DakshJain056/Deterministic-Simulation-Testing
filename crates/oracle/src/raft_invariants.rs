@@ -83,6 +83,7 @@ impl WhiteBoxOracle {
 
         for node in nodes {
             if crashed.contains(&node.id) {
+                self.invalidate_node(node.id);
                 continue;
             }
             let ver = node.log.version();
@@ -254,26 +255,48 @@ impl WhiteBoxOracle {
         let Some(mismatch_pos) = first_mismatch else {
             return Ok(());
         };
-        // Any later index sharing the same term proves prefixes diverged prior to it.
-        for pos in (mismatch_pos + 1)..shared_len {
-            if a.log[pos].term == b.log[pos].term {
+        // Raft Log Matching: if two logs share `(index, term)` at `pos`, all entries `..=pos`
+        // (including `pos` itself) must be identical.
+        for pos in mismatch_pos..shared_len {
+            if a.log[pos].index == b.log[pos].index && a.log[pos].term == b.log[pos].term {
                 let matching_idx = a.log[pos].index;
                 let mismatch_idx = a.log[mismatch_pos].index;
-                return Err(ViolationReport {
-                    timestamp_ns,
-                    oracle: "LogMatching".into(),
-                    message: format!(
-                        "Nodes {} and {} share term {} at index {} but diverge at index {} (term={} {:?} vs term={} {:?})",
+                let message = if pos == mismatch_pos {
+                    format!(
+                        "Nodes {} and {} share term {} at index {} with conflicting entries (req={} client={} {:?} vs req={} client={} {:?})",
+                        a.id,
+                        b.id,
+                        a.log[pos].term,
+                        matching_idx,
+                        a.log[pos].req_id,
+                        a.log[pos].client_id,
+                        a.log[pos].cmd,
+                        b.log[pos].req_id,
+                        b.log[pos].client_id,
+                        b.log[pos].cmd
+                    )
+                } else {
+                    format!(
+                        "Nodes {} and {} share term {} at index {} but diverge at index {} (term={} req={} client={} {:?} vs term={} req={} client={} {:?})",
                         a.id,
                         b.id,
                         a.log[pos].term,
                         matching_idx,
                         mismatch_idx,
                         a.log[mismatch_pos].term,
+                        a.log[mismatch_pos].req_id,
+                        a.log[mismatch_pos].client_id,
                         a.log[mismatch_pos].cmd,
                         b.log[mismatch_pos].term,
+                        b.log[mismatch_pos].req_id,
+                        b.log[mismatch_pos].client_id,
                         b.log[mismatch_pos].cmd
-                    ),
+                    )
+                };
+                return Err(ViolationReport {
+                    timestamp_ns,
+                    oracle: "LogMatching".into(),
+                    message,
                 });
             }
         }
@@ -473,8 +496,10 @@ mod tests {
     #[test]
     fn log_matching_catches_divergent_prefix_under_shared_term() {
         let mut oracle = WhiteBoxOracle::new();
-        let log_a = vec![entry(1, 1, "k0", "v1"), entry(2, 2, "k0", "v2")];
-        let log_b = vec![entry(1, 1, "k0", "DIFFERENT"), entry(2, 2, "k0", "v2")];
+        // Divergent terms at index 1 (1 vs 2) would be a legal fork alone,
+        // so sharing term 3 at index 2 is what violates Log Matching.
+        let log_a = vec![entry(1, 1, "k0", "v1"), entry(2, 3, "k0", "v2")];
+        let log_b = vec![entry(1, 2, "k0", "DIFFERENT"), entry(2, 3, "k0", "v2")];
         let views = [
             NodeView {
                 id: 0,
@@ -526,5 +551,336 @@ mod tests {
         let err_gap = oracle_gap.check_views(40, &gap_view).unwrap_err();
         assert_eq!(err_gap.oracle, "StateMachineSafety");
         assert!(err_gap.message.contains("beyond its log length"));
+    }
+
+    fn raft_node_with_log(id: NodeId, log: Vec<LogEntry>) -> RaftNode {
+        use raft_core::{BugConfig, PersistentState};
+        let peers = [0, 1]
+            .into_iter()
+            .filter(|&peer| peer != id)
+            .collect();
+        RaftNode::new(
+            id,
+            peers,
+            PersistentState {
+                current_term: log.last().map_or(0, |e| e.term),
+                voted_for: None,
+                log,
+            },
+            BugConfig::default(),
+            42,
+        )
+    }
+
+    #[test]
+    fn log_matching_catches_one_entry_same_term_mismatch_before_apply() {
+        let log_a = vec![entry(1, 1, "k0", "v1")];
+        let log_b = vec![entry(1, 1, "k0", "v2")];
+
+        let mut oracle = WhiteBoxOracle::new();
+        let views = [
+            NodeView {
+                id: 0,
+                role: Role::Follower,
+                current_term: 1,
+                last_applied: 0,
+                log: &log_a,
+            },
+            NodeView {
+                id: 1,
+                role: Role::Follower,
+                current_term: 1,
+                last_applied: 0,
+                log: &log_b,
+            },
+        ];
+        let err = oracle.check_views(10, &views).unwrap_err();
+        assert_eq!(err.oracle, "LogMatching");
+        assert!(err.message.contains("index 1"));
+        assert!(err.message.contains("term 1"));
+
+        // Repeat through version-cached live check_step before any apply.
+        let mut live_oracle = WhiteBoxOracle::new();
+        let nodes = [raft_node_with_log(0, log_a), raft_node_with_log(1, log_b)];
+        let crashed = BTreeSet::new();
+        let err_live = live_oracle.check_step(10, &nodes, &crashed).unwrap_err();
+        assert_eq!(err_live.oracle, "LogMatching");
+        assert!(err_live.message.contains("index 1"));
+    }
+
+    #[test]
+    fn log_matching_catches_same_term_mismatch_on_non_cmd_fields() {
+        let mut entry_b = entry(1, 1, "k0", "v1");
+        entry_b.req_id = 99;
+        let log_a = vec![entry(1, 1, "k0", "v1")];
+        let log_b = vec![entry_b];
+
+        let mut oracle = WhiteBoxOracle::new();
+        let views = [
+            NodeView {
+                id: 0,
+                role: Role::Follower,
+                current_term: 1,
+                last_applied: 0,
+                log: &log_a,
+            },
+            NodeView {
+                id: 1,
+                role: Role::Follower,
+                current_term: 1,
+                last_applied: 0,
+                log: &log_b,
+            },
+        ];
+        let err = oracle.check_views(15, &views).unwrap_err();
+        assert_eq!(err.oracle, "LogMatching");
+        assert!(err.message.contains("index 1"));
+        assert!(err.message.contains("req=1"));
+        assert!(err.message.contains("req=99"));
+
+        let mut entry_c = entry(1, 1, "k0", "v1");
+        entry_c.client_id = 7;
+        let nodes = [
+            raft_node_with_log(0, log_a),
+            raft_node_with_log(1, vec![entry_c]),
+        ];
+        let mut live_oracle = WhiteBoxOracle::new();
+        let err_client = live_oracle
+            .check_step(16, &nodes, &BTreeSet::new())
+            .unwrap_err();
+        assert_eq!(err_client.oracle, "LogMatching");
+        assert!(err_client.message.contains("client=1"));
+        assert!(err_client.message.contains("client=7"));
+    }
+
+    #[test]
+    fn log_matching_catches_tail_mismatch_in_views_and_cached_live_steps() {
+        let prefix = vec![entry(1, 1, "k0", "v1"), entry(2, 1, "k1", "v2")];
+        let mut log_a = prefix.clone();
+        log_a.push(entry(3, 2, "k0", "alpha"));
+        let mut log_b = prefix.clone();
+        log_b.push(entry(3, 2, "k0", "beta"));
+
+        let mut oracle = WhiteBoxOracle::new();
+        let views = [
+            NodeView {
+                id: 0,
+                role: Role::Follower,
+                current_term: 2,
+                last_applied: 0,
+                log: &log_a,
+            },
+            NodeView {
+                id: 1,
+                role: Role::Follower,
+                current_term: 2,
+                last_applied: 0,
+                log: &log_b,
+            },
+        ];
+        let err = oracle.check_views(20, &views).unwrap_err();
+        assert_eq!(err.oracle, "LogMatching");
+        assert!(err.message.contains("index 3"));
+        assert!(err.message.contains("term 2"));
+
+        // Start from a passing cached prefix, then push conflicting tail entries.
+        let mut live_oracle = WhiteBoxOracle::new();
+        let mut nodes = [
+            raft_node_with_log(0, prefix.clone()),
+            raft_node_with_log(1, prefix),
+        ];
+        let crashed = BTreeSet::new();
+        assert!(live_oracle.check_step(10, &nodes, &crashed).is_ok());
+
+        nodes[0].log.push(entry(3, 2, "k0", "alpha"));
+        nodes[1].log.push(entry(3, 2, "k0", "beta"));
+        let err_live = live_oracle.check_step(25, &nodes, &crashed).unwrap_err();
+        assert_eq!(err_live.oracle, "LogMatching");
+        assert!(err_live.message.contains("index 3"));
+    }
+
+    #[test]
+    fn log_matching_catches_equal_term_after_earlier_fork_and_mismatch_before_diff_term_suffix() {
+        // Earlier different-term fork at index 2, then shared term 4 at index 3.
+        let log_a = vec![
+            entry(1, 1, "k0", "v1"),
+            entry(2, 2, "k0", "fork-a"),
+            entry(3, 4, "k0", "after-fork"),
+        ];
+        let log_b = vec![
+            entry(1, 1, "k0", "v1"),
+            entry(2, 3, "k0", "fork-b"),
+            entry(3, 4, "k0", "after-fork"),
+        ];
+        let mut oracle = WhiteBoxOracle::new();
+        let views = [
+            NodeView {
+                id: 0,
+                role: Role::Follower,
+                current_term: 4,
+                last_applied: 0,
+                log: &log_a,
+            },
+            NodeView {
+                id: 1,
+                role: Role::Follower,
+                current_term: 4,
+                last_applied: 0,
+                log: &log_b,
+            },
+        ];
+        let err = oracle.check_views(30, &views).unwrap_err();
+        assert_eq!(err.oracle, "LogMatching");
+        assert!(err.message.contains("index 3"));
+        assert!(err.message.contains("index 2"));
+
+        // Equal-term mismatch at index 2 followed by differing-term suffixes at index 3.
+        let log_c = vec![
+            entry(1, 1, "k0", "v1"),
+            entry(2, 2, "k0", "same-term-a"),
+            entry(3, 3, "k0", "suffix-c"),
+        ];
+        let log_d = vec![
+            entry(1, 1, "k0", "v1"),
+            entry(2, 2, "k0", "same-term-b"),
+            entry(3, 4, "k0", "suffix-d"),
+        ];
+        let views_cd = [
+            NodeView {
+                id: 0,
+                role: Role::Follower,
+                current_term: 4,
+                last_applied: 0,
+                log: &log_c,
+            },
+            NodeView {
+                id: 1,
+                role: Role::Follower,
+                current_term: 4,
+                last_applied: 0,
+                log: &log_d,
+            },
+        ];
+        let err_cd = oracle.check_views(35, &views_cd).unwrap_err();
+        assert_eq!(err_cd.oracle, "LogMatching");
+        assert!(err_cd.message.contains("index 2"));
+        assert!(err_cd.message.contains("term 2"));
+    }
+
+    #[test]
+    fn log_matching_catches_conflicting_restart_with_same_log_version() {
+        let log_a = vec![entry(1, 1, "k0", "v1")];
+        let log_b = vec![entry(1, 1, "k0", "restarted-conflict")];
+
+        // Case 1: caller explicitly invalidates the crashed node before restart.
+        let mut oracle_explicit = WhiteBoxOracle::new();
+        let mut nodes = [
+            raft_node_with_log(0, log_a.clone()),
+            raft_node_with_log(1, log_a.clone()),
+        ];
+        assert!(oracle_explicit
+            .check_step(10, &nodes, &BTreeSet::new())
+            .is_ok());
+
+        oracle_explicit.invalidate_node(1);
+        nodes[1] = raft_node_with_log(1, log_b.clone());
+        assert_eq!(nodes[1].log.version(), 0);
+        let err = oracle_explicit
+            .check_step(20, &nodes, &BTreeSet::new())
+            .unwrap_err();
+        assert_eq!(err.oracle, "LogMatching");
+        assert!(err.message.contains("index 1"));
+
+        // Case 2: direct check_step observes node 1 in `crashed` without an external invalidate call.
+        let mut oracle_implicit = WhiteBoxOracle::new();
+        let mut nodes2 = [
+            raft_node_with_log(0, log_a.clone()),
+            raft_node_with_log(1, log_a),
+        ];
+        assert!(oracle_implicit
+            .check_step(10, &nodes2, &BTreeSet::new())
+            .is_ok());
+
+        let mut crashed = BTreeSet::new();
+        crashed.insert(1);
+        assert!(oracle_implicit.check_step(15, &nodes2, &crashed).is_ok());
+
+        nodes2[1] = raft_node_with_log(1, log_b);
+        assert_eq!(nodes2[1].log.version(), 0);
+        let err2 = oracle_implicit
+            .check_step(20, &nodes2, &BTreeSet::new())
+            .unwrap_err();
+        assert_eq!(err2.oracle, "LogMatching");
+        assert!(err2.message.contains("index 1"));
+    }
+
+    #[test]
+    fn log_matching_allows_legitimate_different_term_suffixes_and_prefixes() {
+        let log_a = vec![
+            entry(1, 1, "k0", "v1"),
+            entry(2, 2, "k0", "old-a2"),
+            entry(3, 2, "k0", "old-a3"),
+        ];
+        let log_b = vec![
+            entry(1, 1, "k0", "v1"),
+            entry(2, 3, "k0", "new-b2"),
+            entry(3, 4, "k0", "new-b3"),
+        ];
+        let mut oracle = WhiteBoxOracle::new();
+        let views = [
+            NodeView {
+                id: 0,
+                role: Role::Follower,
+                current_term: 2,
+                last_applied: 1,
+                log: &log_a,
+            },
+            NodeView {
+                id: 1,
+                role: Role::Follower,
+                current_term: 4,
+                last_applied: 1,
+                log: &log_b,
+            },
+        ];
+        assert!(oracle.check_views(40, &views).is_ok());
+
+        let nodes = [raft_node_with_log(0, log_a), raft_node_with_log(1, log_b)];
+        assert!(oracle.check_step(45, &nodes, &BTreeSet::new()).is_ok());
+
+        // Strict matching prefix is also legal.
+        let shorter = vec![entry(1, 1, "k0", "v1")];
+        let prefix_nodes = [
+            raft_node_with_log(0, shorter),
+            raft_node_with_log(1, vec![entry(1, 1, "k0", "v1"), entry(2, 3, "k0", "tail")]),
+        ];
+        let mut prefix_oracle = WhiteBoxOracle::new();
+        assert!(prefix_oracle
+            .check_step(50, &prefix_nodes, &BTreeSet::new())
+            .is_ok());
+    }
+
+    #[test]
+    fn log_matching_requires_equal_index_and_term() {
+        let log_a = vec![entry(1, 1, "k0", "a")];
+        let log_b = vec![entry(2, 1, "k0", "b")];
+        let views = [
+            NodeView {
+                id: 0,
+                role: Role::Follower,
+                current_term: 1,
+                last_applied: 0,
+                log: &log_a,
+            },
+            NodeView {
+                id: 1,
+                role: Role::Follower,
+                current_term: 1,
+                last_applied: 0,
+                log: &log_b,
+            },
+        ];
+        let oracle = WhiteBoxOracle::new();
+        assert!(oracle.check_log_matching(55, &views).is_ok());
     }
 }

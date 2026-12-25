@@ -35,3 +35,4 @@
 | T23 | DONE | Sol | 0 | P0 | T22 | [Fail closed on unsuccessful proxy sessions](tickets/T23.md) |
 | T24 | DONE | Sol | 0 | P0 | T22 | [Separate proof, input failure and exhausted search](tickets/T24.md) |
 | T25 | DONE | Sol | 0 | P0 | T24 | [Harden history admission and timestamp bounds](tickets/T25.md) |
+| T26 | DONE | Luna | 0 | P0 | T21 | [Repair Log Matching at the first mismatch](tickets/T26.md) |
