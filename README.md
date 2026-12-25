@@ -4,7 +4,7 @@
 
 > **One Rust binary (`chaos-cli`) + one zero-build browser lab to catch concurrency and consensus bugs before production.** Built in the lineage of FoundationDB and TigerBeetle (`VOPR`).
 
-**Live Interactive Browser Lab:** [dakshjain056.github.io/Deterministic-Simulation-Testing](https://dakshjain056.github.io/Deterministic-Simulation-Testing/) *(runs `raft-core` + `sim-kernel` + `oracle` compiled to WebAssembly right in your browser, plus a universal trace & NDJSON history inspector)*
+**Live Interactive Browser Lab:** [dakshjain056.github.io/Deterministic-Simulation-Testing](https://dakshjain056.github.io/chaos-sim/) *(runs `raft-core` + `sim-kernel` + `oracle` compiled to WebAssembly right in your browser, plus a universal trace & NDJSON history inspector)*
 
 ---
 
