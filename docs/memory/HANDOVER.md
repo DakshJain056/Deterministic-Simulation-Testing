@@ -206,3 +206,15 @@
   - `cargo run --release -p real-runtime -- bench-cluster --duration-secs 15`: exit `0` — `1006` ops in `15.00 s` (`67.1 ops/sec`, `p50=1.61 ms`, `p99=5.44 ms`, `2` SIGKILLs, `avg failover=183.7 ms`, converged=`true`); in-process DST baseline `1013` ops in `0.1488 s` (`6810 ops/sec`, `101.5x` throughput, `100.8x` real-time)
   - Viewer verification (`http://127.0.0.1:18766/index.html` + `browser` subagent): `samples/figure8.json` and `samples/stale_leader_read.json` both loaded natively (no Demo Fallback badge), `0` console errors/warnings, `0` failed HTTP requests, clean inspector rendering
 - **Notes for Next Ticket:** All tickets `T00`–`T13` are complete. Note `clippy.toml:13` (`GOTCHA-003`) remains benign while on `rand 0.8`.
+
+## Handover — T14: Language-Agnostic Sequential Models & History Shrinker
+- **Date / Model Used:** 2026-12-25 / Gemini Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/oracle/src/generic_models.rs` — `ModelKind`, `GenericOp`, `GenericResult`, `HistoryOp`, `GenericLinearizabilityResult`, `parse_jsonl_history`, `format_history_op`, 5 sequential models (`Kv` with pre-swap `Cas`, `Register`, re-entrant `Lock`, checked `i64` `Counter`, FIFO `Queue`), per-key `BTreeMap`/`BTreeSet` Wing & Gong verifier with `GOTCHA-002` indeterminate handling & sound pruning, and 9 unit/integration tests
+  - `crates/oracle/src/history_shrinker.rs` — `HistoryShrinkResult`, `shrink_history`, `shrink_history_with_config` reusing `shrinker::ddmin` (skips `BudgetExceeded`), plus 2 tests (`sample_buggy_lock.jsonl` shrinks `5 -> 2` ops on `lock:orders`: `[op 7, op 8]`; `sample_valid_kv.jsonl` returns `None`)
+  - `crates/oracle/src/lib.rs` — exported `generic_models`, `history_shrinker`, and public re-exports
+- **Decisions & Gotchas Logged:** `ADR-017`, `GOTCHA-014`
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` — Sans-IO OK; Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`); `70` tests passed, `0` failed (`chaos-cli`: 6 in `0.30s`, `oracle`: 30 in `4.05s`, `raft-core`: 19 in `0.00s`, `real-runtime`: 4 in `0.01s`, `sim-kernel` unit: 10 in `0.73s`, `phase2_cluster`: 1 in `32.86s`)
+- **Notes for Next Ticket (`T15`):** `oracle` exports `parse_jsonl_history`, `check_generic_linearizability`, `shrink_history`, `format_history_op`, `ModelKind`, `HistoryOp`, `GenericLinearizabilityResult`, and `HistoryShrinkResult`. Remember V2 `Kv` uses pre-swap `CasResult::current` (`ADR-017`/`GOTCHA-014`). Note `ship_ticket.sh` runs `gate_ticket.sh` again, then commits and pushes.

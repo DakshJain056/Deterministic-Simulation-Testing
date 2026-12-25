@@ -1,0 +1,1453 @@
+//! Language-agnostic sequential reference models, NDJSON history parser, and per-key
+//! Wing & Gong linearizability verifier (`specs/contracts_v2.md` Section 1).
+//!
+//! Uses strictly deterministic `BTreeMap`/`BTreeSet` containers (`ADR-001`) and handles
+//! indeterminate (`complete_ns: None`, `result: None`) mutating operations per `GOTCHA-002`.
+//!
+//! Note on `Kv` / `CasResult::current`: matches `examples/sample_valid_kv.jsonl` and standard
+//! `compareAndExchange` semantics by returning the **pre-swap** state on `swapped: true`
+//! (contrasting with V1 `raft-core`/`SingleKeyModel`, which remains unchanged per `ADR-013`).
+
+use crate::linearizability::LinearizabilityConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Supported sequential reference models for generic NDJSON histories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelKind {
+    Kv,
+    Register,
+    Lock,
+    Counter,
+    Queue,
+}
+
+impl ModelKind {
+    /// Returns the kebab-case CLI name matching `specs/contracts_v2.md`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelKind::Kv => "kv",
+            ModelKind::Register => "register",
+            ModelKind::Lock => "lock",
+            ModelKind::Counter => "counter",
+            ModelKind::Queue => "queue",
+        }
+    }
+
+    /// Parses a kebab-case model name from CLI flags or config files.
+    pub fn from_cli_name(name: &str) -> Result<Self, String> {
+        match name {
+            "kv" => Ok(ModelKind::Kv),
+            "register" => Ok(ModelKind::Register),
+            "lock" => Ok(ModelKind::Lock),
+            "counter" => Ok(ModelKind::Counter),
+            "queue" => Ok(ModelKind::Queue),
+            other => Err(format!(
+                "Unknown model '{other}' (expected one of: kv, register, lock, counter, queue)"
+            )),
+        }
+    }
+}
+
+/// Language-agnostic operation variants (`specs/contracts_v2.md` Section 1).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum GenericOp {
+    // KV / Register
+    Put {
+        value: String,
+    },
+    Get,
+    Delete,
+    Cas {
+        expected: Option<String>,
+        new_value: String,
+    },
+    // Distributed Lock
+    Acquire {
+        owner: String,
+    },
+    Release {
+        owner: String,
+    },
+    CurrentOwner,
+    // Monotonic / General Counter
+    Inc {
+        delta: i64,
+    },
+    ReadCounter,
+    // FIFO Queue
+    Enqueue {
+        item: String,
+    },
+    Dequeue,
+}
+
+/// Language-agnostic operation outcomes (`specs/contracts_v2.md` Section 1).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum GenericResult {
+    Ok,
+    Value {
+        value: Option<String>,
+    },
+    CasResult {
+        swapped: bool,
+        current: Option<String>,
+    },
+    Bool {
+        ok: bool,
+    },
+    Owner {
+        owner: Option<String>,
+    },
+    Int {
+        value: i64,
+    },
+    Item {
+        item: Option<String>,
+    },
+}
+
+/// One invocation/completion record from an `.jsonl` history file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryOp {
+    pub op_id: u64,
+    pub client_id: u64,
+    pub key: String,
+    pub invoke_ns: u64,
+    /// `None` (JSON `null`) = indeterminate / timed-out operation.
+    pub complete_ns: Option<u64>,
+    pub op: GenericOp,
+    pub result: Option<GenericResult>,
+}
+
+/// Result of verifying a generic NDJSON history against a [`ModelKind`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GenericLinearizabilityResult {
+    Valid,
+    Violation {
+        key: String,
+        message: String,
+        involved_ops: Vec<HistoryOp>,
+    },
+}
+
+/// Parses an NDJSON history string, skipping blank lines and reporting 1-based line numbers on error.
+pub fn parse_jsonl_history(input: &str) -> Result<Vec<HistoryOp>, String> {
+    let mut ops = Vec::new();
+    for (idx, line) in input.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let op: HistoryOp = serde_json::from_str(trimmed)
+            .map_err(|err| format!("Line {}: failed to parse HistoryOp JSON: {err}", idx + 1))?;
+        ops.push(op);
+    }
+    Ok(ops)
+}
+
+/// Verifies `history` against `model` using [`LinearizabilityConfig::default`].
+pub fn check_generic_linearizability(
+    history: &[HistoryOp],
+    model: ModelKind,
+) -> GenericLinearizabilityResult {
+    check_generic_linearizability_with_config(history, model, &LinearizabilityConfig::default())
+}
+
+/// Partitions `history` by `key` via `BTreeMap` and checks each key independently.
+pub fn check_generic_linearizability_with_config(
+    history: &[HistoryOp],
+    model: ModelKind,
+    config: &LinearizabilityConfig,
+) -> GenericLinearizabilityResult {
+    let mut by_key: BTreeMap<String, Vec<HistoryOp>> = BTreeMap::new();
+    for op in history {
+        by_key.entry(op.key.clone()).or_default().push(op.clone());
+    }
+
+    for (key, ops) in by_key {
+        match check_key_status(&key, &ops, model, config.max_nodes) {
+            KeyCheckStatus::Valid => {}
+            KeyCheckStatus::Malformed(message)
+            | KeyCheckStatus::NotLinearizable(message)
+            | KeyCheckStatus::BudgetExceeded(message) => {
+                return GenericLinearizabilityResult::Violation {
+                    key,
+                    message,
+                    involved_ops: ops,
+                };
+            }
+        }
+    }
+
+    GenericLinearizabilityResult::Valid
+}
+
+/// Formats a single [`HistoryOp`] concisely for violation diagnostics and timelines.
+pub fn format_history_op(op: &HistoryOp) -> String {
+    let op_str = match &op.op {
+        GenericOp::Put { value } => format!("Put({value})"),
+        GenericOp::Get => "Get".to_string(),
+        GenericOp::Delete => "Delete".to_string(),
+        GenericOp::Cas {
+            expected,
+            new_value,
+        } => {
+            let exp = expected.as_deref().unwrap_or("None");
+            format!("Cas({exp}->{new_value})")
+        }
+        GenericOp::Acquire { owner } => format!("Acquire({owner})"),
+        GenericOp::Release { owner } => format!("Release({owner})"),
+        GenericOp::CurrentOwner => "CurrentOwner".to_string(),
+        GenericOp::Inc { delta } => format!("Inc({delta:+})"),
+        GenericOp::ReadCounter => "ReadCounter".to_string(),
+        GenericOp::Enqueue { item } => format!("Enqueue({item})"),
+        GenericOp::Dequeue => "Dequeue".to_string(),
+    };
+    let end = match op.complete_ns {
+        Some(t) => t.to_string(),
+        None => "?".to_string(),
+    };
+    let res_str = match &op.result {
+        Some(GenericResult::Ok) => "Ok".to_string(),
+        Some(GenericResult::Value { value }) => format!("Value({value:?})"),
+        Some(GenericResult::CasResult { swapped, current }) => {
+            format!("CasResult(swapped={swapped}, current={current:?})")
+        }
+        Some(GenericResult::Bool { ok }) => format!("Bool({ok})"),
+        Some(GenericResult::Owner { owner }) => format!("Owner({owner:?})"),
+        Some(GenericResult::Int { value }) => format!("Int({value})"),
+        Some(GenericResult::Item { item }) => format!("Item({item:?})"),
+        None => "Indeterminate".to_string(),
+    };
+    format!(
+        "op={} c={} [{}..={}] {} => {}",
+        op.op_id, op.client_id, op.invoke_ns, end, op_str, res_str
+    )
+}
+
+pub(crate) enum KeyCheckStatus {
+    Valid,
+    Malformed(String),
+    NotLinearizable(String),
+    BudgetExceeded(String),
+}
+
+impl KeyCheckStatus {
+    pub(crate) fn is_definite_failure(&self) -> bool {
+        matches!(
+            self,
+            KeyCheckStatus::Malformed(_) | KeyCheckStatus::NotLinearizable(_)
+        )
+    }
+
+    pub(crate) fn failure_message(&self) -> Option<&str> {
+        match self {
+            KeyCheckStatus::Valid => None,
+            KeyCheckStatus::Malformed(msg)
+            | KeyCheckStatus::NotLinearizable(msg)
+            | KeyCheckStatus::BudgetExceeded(msg) => Some(msg.as_str()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ModelState {
+    OptString(Option<String>),
+    Counter(i64),
+    Queue(VecDeque<String>),
+}
+
+impl ModelState {
+    fn initial(model: ModelKind) -> Self {
+        match model {
+            ModelKind::Kv | ModelKind::Register | ModelKind::Lock => ModelState::OptString(None),
+            ModelKind::Counter => ModelState::Counter(0),
+            ModelKind::Queue => ModelState::Queue(VecDeque::new()),
+        }
+    }
+}
+
+/// Applies `op` to `state` under `model`, returning `Some((next_state, result))` if valid.
+///
+/// Returns `None` when `op` is unsupported by `model` or overflows `i64` in [`ModelKind::Counter`].
+fn apply_model(
+    model: ModelKind,
+    state: &ModelState,
+    op: &GenericOp,
+) -> Option<(ModelState, GenericResult)> {
+    match (model, state, op) {
+        (ModelKind::Kv, ModelState::OptString(_), GenericOp::Put { value }) => {
+            Some((ModelState::OptString(Some(value.clone())), GenericResult::Ok))
+        }
+        (ModelKind::Kv, ModelState::OptString(cur), GenericOp::Get) => Some((
+            ModelState::OptString(cur.clone()),
+            GenericResult::Value { value: cur.clone() },
+        )),
+        (ModelKind::Kv, ModelState::OptString(_), GenericOp::Delete) => {
+            Some((ModelState::OptString(None), GenericResult::Ok))
+        }
+        (
+            ModelKind::Kv,
+            ModelState::OptString(cur),
+            GenericOp::Cas {
+                expected,
+                new_value,
+            },
+        ) => {
+            // Standard pre-swap `compareAndExchange`: `current` reports the state observed before swap.
+            if cur == expected {
+                Some((
+                    ModelState::OptString(Some(new_value.clone())),
+                    GenericResult::CasResult {
+                        swapped: true,
+                        current: cur.clone(),
+                    },
+                ))
+            } else {
+                Some((
+                    ModelState::OptString(cur.clone()),
+                    GenericResult::CasResult {
+                        swapped: false,
+                        current: cur.clone(),
+                    },
+                ))
+            }
+        }
+        (ModelKind::Register, ModelState::OptString(_), GenericOp::Put { value }) => {
+            Some((ModelState::OptString(Some(value.clone())), GenericResult::Ok))
+        }
+        (ModelKind::Register, ModelState::OptString(cur), GenericOp::Get) => Some((
+            ModelState::OptString(cur.clone()),
+            GenericResult::Value { value: cur.clone() },
+        )),
+        (ModelKind::Lock, ModelState::OptString(cur), GenericOp::Acquire { owner }) => {
+            // Re-entrant lock: succeeds when unlocked or already held by the same owner.
+            if cur.is_none() || cur.as_deref() == Some(owner.as_str()) {
+                Some((
+                    ModelState::OptString(Some(owner.clone())),
+                    GenericResult::Bool { ok: true },
+                ))
+            } else {
+                Some((
+                    ModelState::OptString(cur.clone()),
+                    GenericResult::Bool { ok: false },
+                ))
+            }
+        }
+        (ModelKind::Lock, ModelState::OptString(cur), GenericOp::Release { owner }) => {
+            if cur.as_deref() == Some(owner.as_str()) {
+                Some((
+                    ModelState::OptString(None),
+                    GenericResult::Bool { ok: true },
+                ))
+            } else {
+                Some((
+                    ModelState::OptString(cur.clone()),
+                    GenericResult::Bool { ok: false },
+                ))
+            }
+        }
+        (ModelKind::Lock, ModelState::OptString(cur), GenericOp::CurrentOwner) => Some((
+            ModelState::OptString(cur.clone()),
+            GenericResult::Owner { owner: cur.clone() },
+        )),
+        (ModelKind::Counter, ModelState::Counter(cur), GenericOp::Inc { delta }) => {
+            let next = cur.checked_add(*delta)?;
+            Some((ModelState::Counter(next), GenericResult::Int { value: next }))
+        }
+        (ModelKind::Counter, ModelState::Counter(cur), GenericOp::ReadCounter) => {
+            Some((ModelState::Counter(*cur), GenericResult::Int { value: *cur }))
+        }
+        (ModelKind::Queue, ModelState::Queue(q), GenericOp::Enqueue { item }) => {
+            let mut next = q.clone();
+            next.push_back(item.clone());
+            Some((ModelState::Queue(next), GenericResult::Ok))
+        }
+        (ModelKind::Queue, ModelState::Queue(q), GenericOp::Dequeue) => {
+            let mut next = q.clone();
+            let item = next.pop_front();
+            Some((ModelState::Queue(next), GenericResult::Item { item }))
+        }
+        _ => None,
+    }
+}
+
+fn is_op_supported(model: ModelKind, op: &GenericOp) -> bool {
+    matches!(
+        (model, op),
+        (
+            ModelKind::Kv,
+            GenericOp::Put { .. } | GenericOp::Get | GenericOp::Delete | GenericOp::Cas { .. }
+        ) | (ModelKind::Register, GenericOp::Put { .. } | GenericOp::Get)
+            | (
+                ModelKind::Lock,
+                GenericOp::Acquire { .. } | GenericOp::Release { .. } | GenericOp::CurrentOwner
+            )
+            | (
+                ModelKind::Counter,
+                GenericOp::Inc { .. } | GenericOp::ReadCounter
+            )
+            | (
+                ModelKind::Queue,
+                GenericOp::Enqueue { .. } | GenericOp::Dequeue
+            )
+    )
+}
+
+fn is_mutating_op(op: &GenericOp) -> bool {
+    !matches!(
+        op,
+        GenericOp::Get | GenericOp::CurrentOwner | GenericOp::ReadCounter
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchOutcome {
+    Linearizable,
+    NotLinearizable,
+    BudgetExceeded,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedOp<'a> {
+    record: &'a HistoryOp,
+    is_complete: bool,
+}
+
+struct SearchCtx<'a> {
+    model: ModelKind,
+    ops: &'a [PreparedOp<'a>],
+    complete_indices: &'a [usize],
+    visited: BTreeSet<(Vec<u64>, ModelState)>,
+    expanded: usize,
+    max_nodes: usize,
+}
+
+impl<'a> SearchCtx<'a> {
+    fn dfs(&mut self, mask: &mut [u64], state: &ModelState) -> SearchOutcome {
+        let mut min_complete = u64::MAX;
+        for &idx in self.complete_indices {
+            if !bit_is_set(mask, idx) {
+                let done = self.ops[idx].record.complete_ns.unwrap_or(u64::MAX);
+                if done < min_complete {
+                    min_complete = done;
+                }
+            }
+        }
+        if min_complete == u64::MAX {
+            return SearchOutcome::Linearizable;
+        }
+
+        if self.expanded >= self.max_nodes {
+            return SearchOutcome::BudgetExceeded;
+        }
+        if !self.visited.insert((mask.to_vec(), state.clone())) {
+            return SearchOutcome::NotLinearizable;
+        }
+        self.expanded += 1;
+
+        let mut hit_budget = false;
+
+        for (idx, op) in self.ops.iter().enumerate() {
+            if bit_is_set(mask, idx) {
+                continue;
+            }
+            // Strict real-time order: cannot linearize an op invoked after any remaining
+            // completed op already returned.
+            if op.record.invoke_ns > min_complete {
+                continue;
+            }
+
+            let Some((next_state, model_result)) = apply_model(self.model, state, &op.record.op)
+            else {
+                continue;
+            };
+
+            if op.is_complete {
+                if op.record.result.as_ref() != Some(&model_result) {
+                    continue;
+                }
+            } else if &next_state == state {
+                // An indeterminate op that leaves state unchanged is identical to omitting it.
+                continue;
+            }
+
+            set_bit(mask, idx);
+            match self.dfs(mask, &next_state) {
+                SearchOutcome::Linearizable => return SearchOutcome::Linearizable,
+                SearchOutcome::BudgetExceeded => hit_budget = true,
+                SearchOutcome::NotLinearizable => {}
+            }
+            clear_bit(mask, idx);
+        }
+
+        if hit_budget {
+            SearchOutcome::BudgetExceeded
+        } else {
+            SearchOutcome::NotLinearizable
+        }
+    }
+}
+
+pub(crate) fn check_key_status(
+    key: &str,
+    raw_ops: &[HistoryOp],
+    model: ModelKind,
+    max_nodes: usize,
+) -> KeyCheckStatus {
+    for op in raw_ops {
+        if !is_op_supported(model, &op.op) {
+            return KeyCheckStatus::Malformed(format!(
+                "Key '{key}': operation {} is not supported by model '{}'",
+                format_history_op(op),
+                model.as_str()
+            ));
+        }
+        if let Some(end) = op.complete_ns {
+            if end < op.invoke_ns {
+                return KeyCheckStatus::Malformed(format!(
+                    "Key '{key}': operation {} has complete_ns < invoke_ns",
+                    format_history_op(op)
+                ));
+            }
+            if op.result.is_none() {
+                return KeyCheckStatus::Malformed(format!(
+                    "Key '{key}': completed op {} has missing result",
+                    format_history_op(op)
+                ));
+            }
+        }
+    }
+
+    let mut relevant: Vec<HistoryOp> = raw_ops
+        .iter()
+        .filter(|op| should_include_op(op))
+        .cloned()
+        .collect();
+    relevant.sort_by_key(|op| (op.complete_ns.unwrap_or(u64::MAX), op.invoke_ns, op.op_id));
+
+    match verify_prepared_ops(&relevant, model, max_nodes) {
+        SearchOutcome::Linearizable => KeyCheckStatus::Valid,
+        SearchOutcome::BudgetExceeded => KeyCheckStatus::BudgetExceeded(format!(
+            "Key '{key}': search budget ({max_nodes} states) exceeded across {} ops",
+            relevant.len()
+        )),
+        SearchOutcome::NotLinearizable => {
+            let details: Vec<String> = relevant.iter().map(format_history_op).collect();
+            KeyCheckStatus::NotLinearizable(format!(
+                "Key '{key}': no valid '{}' linearization for {} ops: [{}]",
+                model.as_str(),
+                relevant.len(),
+                details.join("; ")
+            ))
+        }
+    }
+}
+
+fn should_include_op(op: &HistoryOp) -> bool {
+    match (&op.complete_ns, &op.result) {
+        (Some(_), Some(_)) => true,
+        // Indeterminate mutating ops (`GOTCHA-002`) may commit or be dropped; incomplete reads have no effect.
+        (None, None) => is_mutating_op(&op.op),
+        (None, Some(_)) | (Some(_), None) => false,
+    }
+}
+
+/// Computes values observed by completed operations (plus backwards-chained indeterminate `Cas`
+/// inputs) so unobservable indeterminate `Put`/`Cas`/`Enqueue` ops can be soundly pruned.
+fn referenced_values(ops: &[HistoryOp], model: ModelKind) -> Option<BTreeSet<String>> {
+    match model {
+        ModelKind::Kv | ModelKind::Register => {
+            let mut values = BTreeSet::new();
+            for op in ops {
+                if op.complete_ns.is_none() {
+                    continue;
+                }
+                match &op.result {
+                    Some(GenericResult::Value { value: Some(v) }) => {
+                        values.insert(v.clone());
+                    }
+                    Some(GenericResult::CasResult {
+                        swapped,
+                        current: Some(v),
+                    }) => {
+                        values.insert(v.clone());
+                        if *swapped {
+                            if let GenericOp::Cas {
+                                expected: Some(exp),
+                                ..
+                            } = &op.op
+                            {
+                                values.insert(exp.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if model == ModelKind::Kv {
+                loop {
+                    let mut changed = false;
+                    for op in ops {
+                        if op.complete_ns.is_some() {
+                            continue;
+                        }
+                        if let GenericOp::Cas {
+                            expected: Some(exp),
+                            new_value,
+                        } = &op.op
+                        {
+                            if values.contains(new_value) && values.insert(exp.clone()) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+            Some(values)
+        }
+        ModelKind::Queue => {
+            let mut items = BTreeSet::new();
+            for op in ops {
+                if op.complete_ns.is_some() {
+                    if let Some(GenericResult::Item { item: Some(it) }) = &op.result {
+                        items.insert(it.clone());
+                    }
+                }
+            }
+            Some(items)
+        }
+        // Lock owner strings can block subsequent acquires even if never echoed, and Counter has no value tags.
+        ModelKind::Lock | ModelKind::Counter => None,
+    }
+}
+
+fn verify_prepared_ops(ops: &[HistoryOp], model: ModelKind, max_nodes: usize) -> SearchOutcome {
+    let ref_vals = referenced_values(ops, model);
+    let mut prepared = Vec::with_capacity(ops.len());
+    let mut complete_indices = Vec::new();
+
+    for op in ops {
+        let is_complete = op.complete_ns.is_some();
+        if !is_complete {
+            if let Some(ref refs) = ref_vals {
+                let prunable_value = match &op.op {
+                    GenericOp::Put { value } => Some(value.as_str()),
+                    GenericOp::Cas { new_value, .. } => Some(new_value.as_str()),
+                    GenericOp::Enqueue { item } => Some(item.as_str()),
+                    // Never prune indeterminate `Delete` or `Dequeue`, as they alter state without introducing a value.
+                    _ => None,
+                };
+                if let Some(v) = prunable_value {
+                    if !refs.contains(v) {
+                        continue;
+                    }
+                }
+            }
+        }
+        let idx = prepared.len();
+        if is_complete {
+            complete_indices.push(idx);
+        }
+        prepared.push(PreparedOp {
+            record: op,
+            is_complete,
+        });
+    }
+
+    if complete_indices.is_empty() {
+        return SearchOutcome::Linearizable;
+    }
+
+    let words = prepared.len().div_ceil(64);
+    let mut mask = vec![0u64; words];
+    let mut ctx = SearchCtx {
+        model,
+        ops: &prepared,
+        complete_indices: &complete_indices,
+        visited: BTreeSet::new(),
+        expanded: 0,
+        max_nodes: max_nodes.max(1),
+    };
+    ctx.dfs(&mut mask, &ModelState::initial(model))
+}
+
+#[inline]
+fn bit_is_set(mask: &[u64], idx: usize) -> bool {
+    (mask[idx / 64] & (1u64 << (idx % 64))) != 0
+}
+
+#[inline]
+fn set_bit(mask: &mut [u64], idx: usize) {
+    mask[idx / 64] |= 1u64 << (idx % 64);
+}
+
+#[inline]
+fn clear_bit(mask: &mut [u64], idx: usize) {
+    mask[idx / 64] &= !(1u64 << (idx % 64));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+        op: GenericOp,
+        result: Option<GenericResult>,
+    ) -> HistoryOp {
+        HistoryOp {
+            op_id,
+            client_id,
+            key: key.to_string(),
+            invoke_ns,
+            complete_ns,
+            op,
+            result,
+        }
+    }
+
+    #[test]
+    fn parse_jsonl_skips_blanks_and_reports_line_numbers() {
+        let valid = r#"
+{"op_id":1,"client_id":10,"key":"k0","invoke_ns":100,"complete_ns":200,"op":{"type":"Put","value":"a"},"result":{"type":"Ok"}}
+
+{"op_id":2,"client_id":11,"key":"k0","invoke_ns":210,"complete_ns":null,"op":{"type":"Delete"},"result":null}
+"#;
+        let ops = parse_jsonl_history(valid).expect("valid jsonl should parse");
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].op_id, 1);
+        assert_eq!(ops[1].complete_ns, None);
+
+        let bad = "   \n{\"op_id\":1,\"client_id\":1,\"key\":\"k\",\"invoke_ns\":0,\"complete_ns\":1,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":null}}\n{not json}";
+        let err = parse_jsonl_history(bad).expect_err("bad line 3 must fail");
+        assert!(err.contains("Line 3"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn model_kind_cli_names_round_trip() {
+        for kind in [
+            ModelKind::Kv,
+            ModelKind::Register,
+            ModelKind::Lock,
+            ModelKind::Counter,
+            ModelKind::Queue,
+        ] {
+            assert_eq!(ModelKind::from_cli_name(kind.as_str()), Ok(kind));
+        }
+        assert!(ModelKind::from_cli_name("set").is_err());
+    }
+
+    #[test]
+    fn kv_valid_violation_delete_and_indeterminate_cases() {
+        // Valid concurrent Put/Get/Cas/Delete with pre-swap CasResult::current.
+        let valid = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                Some(50),
+                GenericOp::Put {
+                    value: "v1".into(),
+                },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k0",
+                20,
+                Some(60),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("v1".into()),
+                }),
+            ),
+            mk_op(
+                3,
+                3,
+                "k0",
+                70,
+                None,
+                GenericOp::Put {
+                    value: "v2".into(),
+                },
+                None,
+            ),
+            mk_op(
+                4,
+                4,
+                "k0",
+                80,
+                Some(120),
+                GenericOp::Cas {
+                    expected: Some("v2".into()),
+                    new_value: "v3".into(),
+                },
+                Some(GenericResult::CasResult {
+                    swapped: true,
+                    current: Some("v2".into()),
+                }),
+            ),
+            mk_op(
+                5,
+                5,
+                "k0",
+                130,
+                Some(150),
+                GenericOp::Delete,
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                6,
+                6,
+                "k0",
+                160,
+                Some(190),
+                GenericOp::Get,
+                Some(GenericResult::Value { value: None }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&valid, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+
+        // Chained indeterminate CAS + 20 unobserved timeouts scale cleanly without blowup.
+        let mut chain = vec![mk_op(
+            1,
+            1,
+            "k0",
+            0,
+            Some(10),
+            GenericOp::Put {
+                value: "init".into(),
+            },
+            Some(GenericResult::Ok),
+        )];
+        for i in 0..20u64 {
+            chain.push(mk_op(
+                10 + i,
+                1,
+                "k0",
+                15 + i,
+                None,
+                GenericOp::Put {
+                    value: format!("dead{i}"),
+                },
+                None,
+            ));
+        }
+        chain.push(mk_op(
+            40,
+            2,
+            "k0",
+            40,
+            None,
+            GenericOp::Cas {
+                expected: Some("init".into()),
+                new_value: "mid".into(),
+            },
+            None,
+        ));
+        chain.push(mk_op(
+            41,
+            3,
+            "k0",
+            45,
+            None,
+            GenericOp::Cas {
+                expected: Some("mid".into()),
+                new_value: "end".into(),
+            },
+            None,
+        ));
+        chain.push(mk_op(
+            42,
+            4,
+            "k0",
+            80,
+            Some(90),
+            GenericOp::Get,
+            Some(GenericResult::Value {
+                value: Some("end".into()),
+            }),
+        ));
+        assert_eq!(
+            check_generic_linearizability(&chain, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+
+        // Indeterminate Delete explains subsequent None read.
+        let indet_delete = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                Some(10),
+                GenericOp::Put {
+                    value: "a".into(),
+                },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(2, 2, "k0", 20, None, GenericOp::Delete, None),
+            mk_op(
+                3,
+                3,
+                "k0",
+                50,
+                Some(60),
+                GenericOp::Get,
+                Some(GenericResult::Value { value: None }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&indet_delete, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+
+        // Reading a deleted value without a new write violates linearizability.
+        let stale_after_delete = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                Some(10),
+                GenericOp::Put {
+                    value: "a".into(),
+                },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k0",
+                20,
+                Some(30),
+                GenericOp::Delete,
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                3,
+                3,
+                "k0",
+                40,
+                Some(50),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("a".into()),
+                }),
+            ),
+        ];
+        assert!(matches!(
+            check_generic_linearizability(&stale_after_delete, ModelKind::Kv),
+            GenericLinearizabilityResult::Violation { key, .. } if key == "k0"
+        ));
+
+        // Indeterminate Put invoked strictly after a read cannot justify the read.
+        let future_put = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                10,
+                Some(20),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("x".into()),
+                }),
+            ),
+            mk_op(
+                2,
+                2,
+                "k0",
+                50,
+                None,
+                GenericOp::Put {
+                    value: "x".into(),
+                },
+                None,
+            ),
+        ];
+        assert!(matches!(
+            check_generic_linearizability(&future_put, ModelKind::Kv),
+            GenericLinearizabilityResult::Violation { .. }
+        ));
+    }
+
+    #[test]
+    fn register_concurrent_violation_timeout_and_unsupported_op() {
+        let valid = vec![
+            mk_op(
+                1,
+                1,
+                "r",
+                0,
+                Some(40),
+                GenericOp::Put {
+                    value: "a".into(),
+                },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "r",
+                10,
+                None,
+                GenericOp::Put {
+                    value: "b".into(),
+                },
+                None,
+            ),
+            mk_op(
+                3,
+                3,
+                "r",
+                50,
+                Some(60),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("b".into()),
+                }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&valid, ModelKind::Register),
+            GenericLinearizabilityResult::Valid
+        );
+
+        let stale = vec![
+            mk_op(
+                1,
+                1,
+                "r",
+                0,
+                Some(10),
+                GenericOp::Put {
+                    value: "a".into(),
+                },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "r",
+                20,
+                Some(30),
+                GenericOp::Put {
+                    value: "b".into(),
+                },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                3,
+                3,
+                "r",
+                40,
+                Some(50),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("a".into()),
+                }),
+            ),
+        ];
+        assert!(matches!(
+            check_generic_linearizability(&stale, ModelKind::Register),
+            GenericLinearizabilityResult::Violation { .. }
+        ));
+
+        let unsupported = vec![mk_op(
+            1,
+            1,
+            "r",
+            0,
+            Some(10),
+            GenericOp::Delete,
+            Some(GenericResult::Ok),
+        )];
+        assert!(matches!(
+            check_generic_linearizability(&unsupported, ModelKind::Register),
+            GenericLinearizabilityResult::Violation { message, .. } if message.contains("not supported")
+        ));
+    }
+
+    #[test]
+    fn lock_reentrancy_timeout_and_mutual_exclusion_violation() {
+        let valid = vec![
+            mk_op(
+                1,
+                1,
+                "l",
+                0,
+                Some(20),
+                GenericOp::Acquire {
+                    owner: "A".into(),
+                },
+                Some(GenericResult::Bool { ok: true }),
+            ),
+            // Re-entrant acquire by same owner succeeds.
+            mk_op(
+                2,
+                1,
+                "l",
+                25,
+                Some(35),
+                GenericOp::Acquire {
+                    owner: "A".into(),
+                },
+                Some(GenericResult::Bool { ok: true }),
+            ),
+            mk_op(
+                3,
+                2,
+                "l",
+                40,
+                Some(50),
+                GenericOp::Acquire {
+                    owner: "B".into(),
+                },
+                Some(GenericResult::Bool { ok: false }),
+            ),
+            mk_op(
+                4,
+                3,
+                "l",
+                55,
+                Some(65),
+                GenericOp::CurrentOwner,
+                Some(GenericResult::Owner {
+                    owner: Some("A".into()),
+                }),
+            ),
+            // Timed-out release explains B's subsequent acquire.
+            mk_op(
+                5,
+                1,
+                "l",
+                70,
+                None,
+                GenericOp::Release {
+                    owner: "A".into(),
+                },
+                None,
+            ),
+            mk_op(
+                6,
+                2,
+                "l",
+                80,
+                Some(100),
+                GenericOp::Acquire {
+                    owner: "B".into(),
+                },
+                Some(GenericResult::Bool { ok: true }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&valid, ModelKind::Lock),
+            GenericLinearizabilityResult::Valid
+        );
+
+        // Timed-out ghost Acquire can legitimately cause B's Acquire to fail.
+        let ghost_acquire = vec![
+            mk_op(
+                1,
+                9,
+                "l",
+                0,
+                None,
+                GenericOp::Acquire {
+                    owner: "ghost".into(),
+                },
+                None,
+            ),
+            mk_op(
+                2,
+                2,
+                "l",
+                20,
+                Some(40),
+                GenericOp::Acquire {
+                    owner: "B".into(),
+                },
+                Some(GenericResult::Bool { ok: false }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&ghost_acquire, ModelKind::Lock),
+            GenericLinearizabilityResult::Valid
+        );
+
+        let double_acquire = vec![
+            mk_op(
+                1,
+                1,
+                "l",
+                0,
+                Some(20),
+                GenericOp::Acquire {
+                    owner: "A".into(),
+                },
+                Some(GenericResult::Bool { ok: true }),
+            ),
+            mk_op(
+                2,
+                2,
+                "l",
+                30,
+                Some(50),
+                GenericOp::Acquire {
+                    owner: "B".into(),
+                },
+                Some(GenericResult::Bool { ok: true }),
+            ),
+        ];
+        assert!(matches!(
+            check_generic_linearizability(&double_acquire, ModelKind::Lock),
+            GenericLinearizabilityResult::Violation { .. }
+        ));
+    }
+
+    #[test]
+    fn counter_concurrent_timeout_and_violation() {
+        let valid = vec![
+            mk_op(
+                1,
+                1,
+                "cnt",
+                0,
+                Some(50),
+                GenericOp::Inc { delta: 5 },
+                Some(GenericResult::Int { value: 5 }),
+            ),
+            mk_op(
+                2,
+                2,
+                "cnt",
+                10,
+                Some(60),
+                GenericOp::Inc { delta: -2 },
+                Some(GenericResult::Int { value: 3 }),
+            ),
+            // Indeterminate Inc(+10) observed by ReadCounter(13).
+            mk_op(
+                3,
+                3,
+                "cnt",
+                65,
+                None,
+                GenericOp::Inc { delta: 10 },
+                None,
+            ),
+            mk_op(
+                4,
+                4,
+                "cnt",
+                70,
+                Some(90),
+                GenericOp::ReadCounter,
+                Some(GenericResult::Int { value: 13 }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&valid, ModelKind::Counter),
+            GenericLinearizabilityResult::Valid
+        );
+
+        // Lost update: two concurrent +1 ops both return 1.
+        let lost_update = vec![
+            mk_op(
+                1,
+                1,
+                "cnt",
+                0,
+                Some(50),
+                GenericOp::Inc { delta: 1 },
+                Some(GenericResult::Int { value: 1 }),
+            ),
+            mk_op(
+                2,
+                2,
+                "cnt",
+                10,
+                Some(60),
+                GenericOp::Inc { delta: 1 },
+                Some(GenericResult::Int { value: 1 }),
+            ),
+        ];
+        assert!(matches!(
+            check_generic_linearizability(&lost_update, ModelKind::Counter),
+            GenericLinearizabilityResult::Violation { .. }
+        ));
+    }
+
+    #[test]
+    fn queue_fifo_timeout_and_ordering_violation() {
+        let valid = vec![
+            mk_op(
+                1,
+                1,
+                "q",
+                0,
+                Some(30),
+                GenericOp::Enqueue { item: "a".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "q",
+                10,
+                Some(40),
+                GenericOp::Enqueue { item: "b".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                3,
+                3,
+                "q",
+                45,
+                None,
+                GenericOp::Enqueue { item: "c".into() },
+                None,
+            ),
+            // Indeterminate dequeue consumes "a", leaving "b" for op 5.
+            mk_op(4, 4, "q", 50, None, GenericOp::Dequeue, None),
+            mk_op(
+                5,
+                5,
+                "q",
+                60,
+                Some(70),
+                GenericOp::Dequeue,
+                Some(GenericResult::Item {
+                    item: Some("b".into()),
+                }),
+            ),
+            mk_op(
+                6,
+                6,
+                "q",
+                80,
+                Some(90),
+                GenericOp::Dequeue,
+                Some(GenericResult::Item {
+                    item: Some("c".into()),
+                }),
+            ),
+            mk_op(
+                7,
+                7,
+                "q",
+                95,
+                Some(100),
+                GenericOp::Dequeue,
+                Some(GenericResult::Item { item: None }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&valid, ModelKind::Queue),
+            GenericLinearizabilityResult::Valid
+        );
+
+        // Strictly ordered Enqueue("a") then Enqueue("b") cannot dequeue "b" first.
+        let fifo_break = vec![
+            mk_op(
+                1,
+                1,
+                "q",
+                0,
+                Some(10),
+                GenericOp::Enqueue { item: "a".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                1,
+                "q",
+                20,
+                Some(30),
+                GenericOp::Enqueue { item: "b".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                3,
+                2,
+                "q",
+                40,
+                Some(50),
+                GenericOp::Dequeue,
+                Some(GenericResult::Item {
+                    item: Some("b".into()),
+                }),
+            ),
+        ];
+        assert!(matches!(
+            check_generic_linearizability(&fifo_break, ModelKind::Queue),
+            GenericLinearizabilityResult::Violation { .. }
+        ));
+    }
+
+    #[test]
+    fn malformed_records_and_reversed_timestamps_are_flagged() {
+        let missing_res = vec![mk_op(1, 1, "k", 0, Some(10), GenericOp::Get, None)];
+        assert!(matches!(
+            check_generic_linearizability(&missing_res, ModelKind::Kv),
+            GenericLinearizabilityResult::Violation { message, .. } if message.contains("missing result")
+        ));
+
+        let backwards = vec![mk_op(
+            1,
+            1,
+            "k",
+            50,
+            Some(10),
+            GenericOp::Get,
+            Some(GenericResult::Value { value: None }),
+        )];
+        assert!(matches!(
+            check_generic_linearizability(&backwards, ModelKind::Kv),
+            GenericLinearizabilityResult::Violation { message, .. } if message.contains("complete_ns < invoke_ns")
+        ));
+    }
+
+    #[test]
+    fn sample_valid_kv_and_sample_buggy_lock_files() {
+        let valid_raw = include_str!("../../../examples/sample_valid_kv.jsonl");
+        let valid_ops = parse_jsonl_history(valid_raw).expect("sample_valid_kv.jsonl must parse");
+        assert_eq!(
+            check_generic_linearizability(&valid_ops, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+
+        let buggy_raw = include_str!("../../../examples/sample_buggy_lock.jsonl");
+        let buggy_ops =
+            parse_jsonl_history(buggy_raw).expect("sample_buggy_lock.jsonl must parse");
+        match check_generic_linearizability(&buggy_ops, ModelKind::Lock) {
+            GenericLinearizabilityResult::Violation {
+                key, involved_ops, ..
+            } => {
+                assert_eq!(key, "lock:orders");
+                assert_eq!(involved_ops.len(), 5);
+            }
+            GenericLinearizabilityResult::Valid => {
+                panic!("sample_buggy_lock.jsonl must fail Lock linearizability");
+            }
+        }
+    }
+}

@@ -106,3 +106,10 @@
 - **Root Cause:** Random `CrashNode` windows (`800..=3200 ms`, spaced `0.9..2.6 s` apart) almost never crash a voter immediately after an un-`fsync`'d vote and reboot it while the same term is still active (elections last `150..300 ms`).
 - **Fix / Workaround:** Added a bug-agnostic `DirtyReboot` power-loss fault (50% chance, `40..=150 ms` reboot, capped at `< 2` crashed) after `NodeInput` in `CrashRecovery`/`Apocalypse` whenever `disk.has_pending()` is true. Clean Raft always fsyncs before returning from `step()`, so clean runs never fire or consume RNG; `missing-fsync-vote` now catches `6/500` (`5` `StateMachineSafety`, `1` `ElectionSafety`, `seed=25`).
 - **Rule for Future Agents:** **Model power-loss faults around un-`fsync`'d page-cache writes (`disk.has_pending()`), never by branching on `BugConfig`, and use sub-election-timeout reboot windows to catch double-vote bugs.**
+
+## GOTCHA-014: V1 Post-Swap vs V2 Pre-Swap `CasResult::current` Divergence
+- **Ticket / Files:** T14 (`crates/oracle/src/generic_models.rs`, `examples/sample_valid_kv.jsonl`)
+- **Symptom:** Copying V1 `SingleKeyModel::apply` (`ADR-013`) into V2 `generic_models::Kv` would reject `examples/sample_valid_kv.jsonl` line 4 (`Cas(expected="v2", new_value="v3") => CasResult { swapped: true, current: "v2" }`).
+- **Root Cause:** V1 `raft-core` implemented post-swap `current: Some(new_value)` (`GOTCHA-008`), whereas V2's external NDJSON contract/example uses standard pre-swap `compareAndExchange` (`current: expected`).
+- **Fix / Workaround:** Kept V1 `SingleKeyModel` / `raft-core` untouched so `T00`–`T13` stay green, and implemented pre-swap `current: cur.clone()` in V2 `generic_models::Kv` (documented in `ADR-017`).
+- **Rule for Future Agents:** **Never unify V1 `linearizability::SingleKeyModel` (post-swap `CAS`) with V2 `generic_models::Kv` (pre-swap `CAS`); document which convention any external client adapter logs.**
