@@ -3,7 +3,7 @@
 //! Reuses [`crate::shrinker::ddmin`] to reduce a violating key's operation log to a
 //! 1-minimal subset that still deterministically fails linearizability under the same model.
 
-use crate::generic_models::{check_key_status, HistoryOp, ModelKind};
+use crate::generic_models::{check_key_status, validate_generic_history, HistoryOp, ModelKind};
 use crate::linearizability::LinearizabilityConfig;
 use crate::shrinker::ddmin;
 use std::collections::BTreeMap;
@@ -24,18 +24,24 @@ pub struct HistoryShrinkResult {
 }
 
 /// Finds the first violating key in `ops` (in deterministic `BTreeMap` order) and shrinks it
-/// using [`LinearizabilityConfig::default`]. Returns `None` if no definite failure exists.
+/// using [`LinearizabilityConfig::default`]. Returns `None` if input is invalid, inconclusive,
+/// or valid.
 pub fn shrink_history(ops: &[HistoryOp], model: ModelKind) -> Option<HistoryShrinkResult> {
     shrink_history_with_config(ops, model, &LinearizabilityConfig::default())
 }
 
-/// Finds the first violating key in `ops` and shrinks its operations via Zeller `ddmin`
-/// while holding `model` and `config.max_nodes` constant.
+/// Validates the entire history, then finds the first conclusively violating key in `ops` and
+/// shrinks its operations via Zeller `ddmin` while holding `model` and `config.max_nodes` constant.
+/// Neither invalid nor budget-exhausted histories are shrunk.
 pub fn shrink_history_with_config(
     ops: &[HistoryOp],
     model: ModelKind,
     config: &LinearizabilityConfig,
 ) -> Option<HistoryShrinkResult> {
+    if validate_generic_history(ops, model).is_err() {
+        return None;
+    }
+
     let mut by_key: BTreeMap<String, Vec<HistoryOp>> = BTreeMap::new();
     for op in ops {
         by_key.entry(op.key.clone()).or_default().push(op.clone());
@@ -43,7 +49,7 @@ pub fn shrink_history_with_config(
 
     for (key, key_ops) in by_key {
         let status = check_key_status(&key, &key_ops, model, config.max_nodes);
-        if !status.is_definite_failure() {
+        if !status.is_linearizability_violation() {
             continue;
         }
 
@@ -51,7 +57,7 @@ pub fn shrink_history_with_config(
         let indices: Vec<usize> = (0..original_op_count).collect();
         let minimal_indices = ddmin(&indices, |keep| {
             let subset: Vec<HistoryOp> = keep.iter().map(|&idx| key_ops[idx].clone()).collect();
-            check_key_status(&key, &subset, model, config.max_nodes).is_definite_failure()
+            check_key_status(&key, &subset, model, config.max_nodes).is_linearizability_violation()
         });
 
         let minimal_ops: Vec<HistoryOp> = minimal_indices
@@ -59,10 +65,7 @@ pub fn shrink_history_with_config(
             .map(|idx| key_ops[idx].clone())
             .collect();
         let final_status = check_key_status(&key, &minimal_ops, model, config.max_nodes);
-        let message = final_status
-            .failure_message()
-            .unwrap_or("Linearizability violation")
-            .to_string();
+        let message = final_status.violation_message()?.to_string();
 
         return Some(HistoryShrinkResult {
             key,
@@ -178,5 +181,55 @@ mod tests {
             check_generic_linearizability(&shrunk.minimal_ops, ModelKind::Kv),
             GenericLinearizabilityResult::Violation { .. }
         ));
+    }
+
+    #[test]
+    fn refuses_to_shrink_invalid_or_budget_exhausted_histories() {
+        let valid_raw = include_str!("../../../examples/sample_valid_kv.jsonl");
+        let valid_ops = parse_jsonl_history(valid_raw).expect("sample_valid_kv.jsonl must parse");
+        assert_eq!(
+            shrink_history_with_config(
+                &valid_ops,
+                ModelKind::Kv,
+                &LinearizabilityConfig { max_nodes: 1 },
+            ),
+            None
+        );
+
+        let reversed = vec![HistoryOp {
+            op_id: 1,
+            client_id: 1,
+            key: "k0".into(),
+            invoke_ns: 50,
+            complete_ns: Some(10),
+            op: GenericOp::Get,
+            result: Some(GenericResult::Value { value: None }),
+        }];
+        assert_eq!(shrink_history(&reversed, ModelKind::Kv), None);
+
+        // Even when key 'a' violates, a reversed interval on key 'b' blocks shrinking.
+        let viol_plus_invalid = vec![
+            HistoryOp {
+                op_id: 1,
+                client_id: 1,
+                key: "a".into(),
+                invoke_ns: 10,
+                complete_ns: Some(20),
+                op: GenericOp::Get,
+                result: Some(GenericResult::Value {
+                    value: Some("ghost".into()),
+                }),
+            },
+            HistoryOp {
+                op_id: 2,
+                client_id: 2,
+                key: "b".into(),
+                invoke_ns: 50,
+                complete_ns: Some(10),
+                op: GenericOp::Get,
+                result: Some(GenericResult::Value { value: None }),
+            },
+        ];
+        assert_eq!(shrink_history(&viol_plus_invalid, ModelKind::Kv), None);
     }
 }

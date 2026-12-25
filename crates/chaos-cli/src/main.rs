@@ -5,7 +5,9 @@ mod verify_cmd;
 
 use clap::{Parser, Subcommand};
 use oracle::{
-    bug_label, check_linearizability, run_with_oracles, shrink, OracleObserver, TraceRecorder,
+    bug_label, check_linearizability, run_with_oracles, shrink, CheckCoverage, InconclusiveSearch,
+    InvalidHistoryError, LinearizabilityOutcome, OracleObserver, RunOracleOutcome, ShrinkError,
+    TraceRecorder,
 };
 use raft_core::{BugConfig, KvCommand, NodeId, RaftNode, Role, TraceFile, ViolationReport};
 use rayon::prelude::*;
@@ -216,15 +218,23 @@ impl SimObserver for MetricsObserver {
 }
 
 #[derive(Debug, Clone)]
-enum ViolationKind {
+enum SeedOracleOutcome {
+    Pass,
     Safety(ViolationReport),
-    Linearizability(ViolationReport),
+    Linearizability {
+        report: ViolationReport,
+        coverage: CheckCoverage,
+        inconclusive_keys: Vec<String>,
+    },
+    InvalidHistory(InvalidHistoryError),
+    Inconclusive(InconclusiveSearch),
 }
 
-impl ViolationKind {
-    fn report(&self) -> &ViolationReport {
+impl SeedOracleOutcome {
+    fn violation_report(&self) -> Option<&ViolationReport> {
         match self {
-            Self::Safety(r) | Self::Linearizability(r) => r,
+            Self::Safety(r) | Self::Linearizability { report: r, .. } => Some(r),
+            Self::Pass | Self::InvalidHistory(_) | Self::Inconclusive(_) => None,
         }
     }
 }
@@ -238,7 +248,7 @@ struct SeedRunResult {
     total_ops: u64,
     write_latencies_ns: Vec<u64>,
     failover_times_ns: Vec<u64>,
-    violation: Option<ViolationKind>,
+    oracle_outcome: SeedOracleOutcome,
     liveness_error: Option<String>,
     wall_ms: f64,
 }
@@ -257,8 +267,13 @@ struct FuzzSummary {
     failover_count: usize,
     safety_violations: u64,
     linearizability_violations: u64,
+    invalid_histories: u64,
+    inconclusive_seeds: u64,
+    partial_coverage_seeds: u64,
     liveness_violations: u64,
-    first_violation: Option<(u64, ViolationKind)>,
+    first_violation: Option<(u64, SeedOracleOutcome)>,
+    first_invalid: Option<(u64, InvalidHistoryError)>,
+    first_inconclusive: Option<(u64, InconclusiveSearch)>,
     first_liveness: Option<(u64, String)>,
 }
 
@@ -267,6 +282,9 @@ struct BugBenchmarkRow {
     bug_name: String,
     detected: u64,
     total_seeds: u64,
+    invalid_seeds: u64,
+    inconclusive_seeds: u64,
+    partial_coverage_seeds: u64,
     median_ttd_virtual_ms: Option<f64>,
     median_ttd_wall_ms: Option<f64>,
     triggering_oracle: String,
@@ -404,37 +422,73 @@ fn run_fuzz(
         "Violations: safety={} | linearizability={} | liveness={}",
         summary.safety_violations, summary.linearizability_violations, summary.liveness_violations
     );
+    println!(
+        "Non-conclusive: invalid={} | inconclusive={} | partial_coverage={}",
+        summary.invalid_histories, summary.inconclusive_seeds, summary.partial_coverage_seeds
+    );
+
+    let bug_flag = if bugs == BugConfig::default() {
+        String::new()
+    } else {
+        format!(" --inject-bug {}", bug_label(&bugs))
+    };
 
     if let Some((fail_seed, kind)) = &summary.first_violation {
-        let report = kind.report();
-        let bug_flag = if bugs == BugConfig::default() {
-            String::new()
-        } else {
-            format!(" --inject-bug {}", bug_label(&bugs))
-        };
-        println!(
-            "FIRST VIOLATION: seed={} oracle={} t={:.1}ms msg=\"{}\"",
-            fail_seed,
-            report.oracle,
-            report.timestamp_ns as f64 / 1_000_000.0,
-            report.message
+        if let Some(report) = kind.violation_report() {
+            println!(
+                "FIRST VIOLATION: seed={} oracle={} t={:.1}ms msg=\"{}\"",
+                fail_seed,
+                report.oracle,
+                report.timestamp_ns as f64 / 1_000_000.0,
+                report.message
+            );
+            if let SeedOracleOutcome::Linearizability {
+                coverage: CheckCoverage::Partial,
+                inconclusive_keys,
+                ..
+            } = kind
+            {
+                if !inconclusive_keys.is_empty() {
+                    println!(
+                        "Partial coverage on seed={fail_seed}; inconclusive key(s): {}",
+                        inconclusive_keys.join(", ")
+                    );
+                }
+            }
+            println!(
+                "Reproduce: chaos-cli replay --seed {} --profile {} --sim-duration {}{}",
+                fail_seed,
+                profile.as_str(),
+                duration_str,
+                bug_flag
+            );
+        }
+    }
+
+    if let Some((bad_seed, err)) = &summary.first_invalid {
+        eprintln!(
+            "FIRST INVALID HISTORY: seed={} key='{}' op={} msg=\"{}\"",
+            bad_seed, err.key, err.op_id, err.message
         );
-        println!(
-            "Reproduce: chaos-cli replay --seed {} --profile {} --sim-duration {}{}",
-            fail_seed,
-            profile.as_str(),
-            duration_str,
-            bug_flag
-        );
+        return Ok(ExitCode::from(2));
+    }
+
+    if summary.first_violation.is_some() {
         return Ok(ExitCode::FAILURE);
     }
 
+    if let Some((inc_seed, inc)) = &summary.first_inconclusive {
+        println!(
+            "FIRST INCONCLUSIVE: seed={} key='{}' coverage={} msg=\"{}\"",
+            inc_seed,
+            inc.key,
+            inc.coverage.as_str(),
+            inc.message
+        );
+        return Ok(ExitCode::from(3));
+    }
+
     if let Some((fail_seed, msg)) = &summary.first_liveness {
-        let bug_flag = if bugs == BugConfig::default() {
-            String::new()
-        } else {
-            format!(" --inject-bug {}", bug_label(&bugs))
-        };
         println!("FIRST LIVENESS FAILURE: seed={fail_seed} msg=\"{msg}\"");
         println!(
             "Reproduce: chaos-cli replay --seed {} --profile {} --sim-duration {}{}",
@@ -465,7 +519,26 @@ fn run_replay(
     cfg.duration_ns = duration_ns;
 
     if do_shrink {
-        let result = shrink(&cfg)?;
+        let result = match shrink(&cfg) {
+            Ok(res) => res,
+            Err(ShrinkError::InvalidHistory(err)) => {
+                eprintln!(
+                    "error: invalid client history (key='{}', op={}): {}",
+                    err.key, err.op_id, err.message
+                );
+                return Ok(ExitCode::from(2));
+            }
+            Err(ShrinkError::Inconclusive(inc)) => {
+                eprintln!(
+                    "inconclusive: linearizability search incomplete (key='{}', coverage={}): {}",
+                    inc.key,
+                    inc.coverage.as_str(),
+                    inc.message
+                );
+                return Ok(ExitCode::from(3));
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         let hash = result.trace_file.metadata.blake3_hash.clone();
         if let Some(path) = export_path {
             write_trace_json(path, &result.trace_file)?;
@@ -503,8 +576,9 @@ fn run_replay(
     }
 
     let keep_full_trace = export_path.is_some();
-    let (outcome, recorder, violation) = run_with_oracles(&cfg, keep_full_trace);
+    let (outcome, recorder, oracle_outcome) = run_with_oracles(&cfg, keep_full_trace);
     let trace_hash = recorder.blake3_hash();
+    let violation = oracle_outcome.violation_report().cloned();
 
     if let Some(path) = export_path {
         let trace_file = recorder.build_trace_file(
@@ -536,18 +610,49 @@ fn run_replay(
     );
     println!("Blake3 (trace):  {trace_hash}");
     println!("Blake3 (kernel): {}", outcome.blake3_hash);
-    if let Some(v) = &violation {
-        println!(
-            "Violation: oracle={} t={:.1}ms msg=\"{}\"",
-            v.oracle,
-            v.timestamp_ns as f64 / 1_000_000.0,
-            v.message
-        );
-    } else if let Some(msg) = &outcome.liveness_error {
-        println!("Liveness error: {msg}");
-    } else {
-        println!("Result: PASS (no safety, linearizability, or liveness violations)");
-    }
+    let exit_code = match &oracle_outcome {
+        RunOracleOutcome::Violation {
+            report: v,
+            coverage,
+            inconclusive_keys,
+        } => {
+            println!(
+                "Violation: oracle={} t={:.1}ms coverage={} msg=\"{}\"",
+                v.oracle,
+                v.timestamp_ns as f64 / 1_000_000.0,
+                coverage.as_str(),
+                v.message
+            );
+            if !inconclusive_keys.is_empty() {
+                println!("Inconclusive keys: {}", inconclusive_keys.join(", "));
+            }
+            ExitCode::SUCCESS
+        }
+        RunOracleOutcome::InvalidHistory(err) => {
+            eprintln!(
+                "Invalid history: key='{}' op={} msg=\"{}\"",
+                err.key, err.op_id, err.message
+            );
+            ExitCode::from(2)
+        }
+        RunOracleOutcome::Inconclusive(inc) => {
+            println!(
+                "Inconclusive: key='{}' coverage={} msg=\"{}\"",
+                inc.key,
+                inc.coverage.as_str(),
+                inc.message
+            );
+            ExitCode::from(3)
+        }
+        RunOracleOutcome::Pass => {
+            if let Some(msg) = &outcome.liveness_error {
+                println!("Liveness error: {msg}");
+            } else {
+                println!("Result: PASS (no safety, linearizability, or liveness violations)");
+            }
+            ExitCode::SUCCESS
+        }
+    };
     if let Some(path) = export_path {
         println!(
             "Exported {} events to {}",
@@ -556,7 +661,7 @@ fn run_replay(
         );
     }
 
-    Ok(ExitCode::SUCCESS)
+    Ok(exit_code)
 }
 
 fn run_benchmark_mutations(
@@ -599,6 +704,16 @@ fn run_benchmark_mutations(
     println!();
     print!("{}", format_mutation_table(&rows));
 
+    let total_invalid: u64 = rows.iter().map(|r| r.invalid_seeds).sum();
+    let total_inconclusive: u64 = rows.iter().map(|r| r.inconclusive_seeds).sum();
+    let total_partial: u64 = rows.iter().map(|r| r.partial_coverage_seeds).sum();
+    if total_invalid > 0 || total_inconclusive > 0 || total_partial > 0 {
+        println!();
+        println!(
+            "Non-conclusive (excluded from mutation kills): invalid={total_invalid} | inconclusive={total_inconclusive} | partial_coverage={total_partial}"
+        );
+    }
+
     let mut repros = Vec::new();
     for row in &rows {
         if let Some(seed) = row.first_seed {
@@ -620,6 +735,9 @@ fn run_benchmark_mutations(
         }
     }
 
+    if total_invalid > 0 {
+        return Ok(ExitCode::from(2));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -635,12 +753,24 @@ fn execute_seed_with_metrics(
     let timer = WallTimer::start();
     let mut observer = MetricsObserver::new(0);
     let outcome = run_simulation_with_observer(&cfg, &mut observer);
-    let violation = if let Some(report) = outcome.violation {
-        Some(ViolationKind::Safety(report))
+    let oracle_outcome = if let Some(report) = outcome.violation {
+        SeedOracleOutcome::Safety(report)
     } else {
-        check_linearizability(&outcome.history)
-            .err()
-            .map(ViolationKind::Linearizability)
+        match check_linearizability(&outcome.history) {
+            LinearizabilityOutcome::Valid => SeedOracleOutcome::Pass,
+            LinearizabilityOutcome::Violation {
+                report,
+                coverage,
+                inconclusive_keys,
+                ..
+            } => SeedOracleOutcome::Linearizability {
+                report,
+                coverage,
+                inconclusive_keys,
+            },
+            LinearizabilityOutcome::Invalid(err) => SeedOracleOutcome::InvalidHistory(err),
+            LinearizabilityOutcome::Inconclusive(inc) => SeedOracleOutcome::Inconclusive(inc),
+        }
     };
     let wall_ms = timer.elapsed_ms_f64();
 
@@ -663,7 +793,7 @@ fn execute_seed_with_metrics(
         total_ops: outcome.history.len() as u64,
         write_latencies_ns,
         failover_times_ns: observer.failover_times_ns,
-        violation,
+        oracle_outcome,
         liveness_error: outcome.liveness_error,
         wall_ms,
     }
@@ -678,8 +808,13 @@ fn aggregate_fuzz_results(results: &[SeedRunResult], wall_secs: f64) -> FuzzSumm
     let mut all_failovers = Vec::new();
     let mut safety_violations = 0u64;
     let mut linearizability_violations = 0u64;
+    let mut invalid_histories = 0u64;
+    let mut inconclusive_seeds = 0u64;
+    let mut partial_coverage_seeds = 0u64;
     let mut liveness_violations = 0u64;
-    let mut first_violation: Option<(u64, ViolationKind)> = None;
+    let mut first_violation: Option<(u64, SeedOracleOutcome)> = None;
+    let mut first_invalid: Option<(u64, InvalidHistoryError)> = None;
+    let mut first_inconclusive: Option<(u64, InconclusiveSearch)> = None;
     let mut first_liveness: Option<(u64, String)> = None;
 
     for r in results {
@@ -690,24 +825,59 @@ fn aggregate_fuzz_results(results: &[SeedRunResult], wall_secs: f64) -> FuzzSumm
         all_write_latencies.extend_from_slice(&r.write_latencies_ns);
         all_failovers.extend_from_slice(&r.failover_times_ns);
 
-        if let Some(kind) = &r.violation {
-            match kind {
-                ViolationKind::Safety(_) => safety_violations += 1,
-                ViolationKind::Linearizability(_) => linearizability_violations += 1,
+        match &r.oracle_outcome {
+            SeedOracleOutcome::Safety(_) => {
+                safety_violations += 1;
+                if first_violation
+                    .as_ref()
+                    .is_none_or(|(best_seed, _)| r.seed < *best_seed)
+                {
+                    first_violation = Some((r.seed, r.oracle_outcome.clone()));
+                }
             }
-            if first_violation
-                .as_ref()
-                .is_none_or(|(best_seed, _)| r.seed < *best_seed)
-            {
-                first_violation = Some((r.seed, kind.clone()));
+            SeedOracleOutcome::Linearizability { coverage, .. } => {
+                linearizability_violations += 1;
+                if *coverage == CheckCoverage::Partial {
+                    partial_coverage_seeds += 1;
+                }
+                if first_violation
+                    .as_ref()
+                    .is_none_or(|(best_seed, _)| r.seed < *best_seed)
+                {
+                    first_violation = Some((r.seed, r.oracle_outcome.clone()));
+                }
             }
-        } else if let Some(msg) = &r.liveness_error {
-            liveness_violations += 1;
-            if first_liveness
-                .as_ref()
-                .is_none_or(|(best_seed, _)| r.seed < *best_seed)
-            {
-                first_liveness = Some((r.seed, msg.clone()));
+            SeedOracleOutcome::InvalidHistory(err) => {
+                invalid_histories += 1;
+                if first_invalid
+                    .as_ref()
+                    .is_none_or(|(best_seed, _)| r.seed < *best_seed)
+                {
+                    first_invalid = Some((r.seed, err.clone()));
+                }
+            }
+            SeedOracleOutcome::Inconclusive(inc) => {
+                inconclusive_seeds += 1;
+                if inc.coverage == CheckCoverage::Partial {
+                    partial_coverage_seeds += 1;
+                }
+                if first_inconclusive
+                    .as_ref()
+                    .is_none_or(|(best_seed, _)| r.seed < *best_seed)
+                {
+                    first_inconclusive = Some((r.seed, inc.clone()));
+                }
+            }
+            SeedOracleOutcome::Pass => {
+                if let Some(msg) = &r.liveness_error {
+                    liveness_violations += 1;
+                    if first_liveness
+                        .as_ref()
+                        .is_none_or(|(best_seed, _)| r.seed < *best_seed)
+                    {
+                        first_liveness = Some((r.seed, msg.clone()));
+                    }
+                }
             }
         }
     }
@@ -739,8 +909,13 @@ fn aggregate_fuzz_results(results: &[SeedRunResult], wall_secs: f64) -> FuzzSumm
         failover_count,
         safety_violations,
         linearizability_violations,
+        invalid_histories,
+        inconclusive_seeds,
+        partial_coverage_seeds,
         liveness_violations,
         first_violation,
+        first_invalid,
+        first_inconclusive,
         first_liveness,
     }
 }
@@ -750,16 +925,43 @@ fn summarize_bug_row(bug_name: &str, total_seeds: u64, results: &[SeedRunResult]
     let mut wall_ttd_ms = Vec::new();
     let mut oracle_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut first_seed: Option<u64> = None;
+    let mut invalid_seeds = 0u64;
+    let mut inconclusive_seeds = 0u64;
+    let mut partial_coverage_seeds = 0u64;
 
     for r in results {
-        if let Some(kind) = &r.violation {
-            let report = kind.report();
-            virtual_ttd_ms.push(report.timestamp_ns as f64 / 1_000_000.0);
-            wall_ttd_ms.push(r.wall_ms);
-            *oracle_counts.entry(report.oracle.clone()).or_insert(0) += 1;
-            if first_seed.is_none_or(|best| r.seed < best) {
-                first_seed = Some(r.seed);
+        match &r.oracle_outcome {
+            SeedOracleOutcome::Safety(report) => {
+                virtual_ttd_ms.push(report.timestamp_ns as f64 / 1_000_000.0);
+                wall_ttd_ms.push(r.wall_ms);
+                *oracle_counts.entry(report.oracle.clone()).or_insert(0) += 1;
+                if first_seed.is_none_or(|best| r.seed < best) {
+                    first_seed = Some(r.seed);
+                }
             }
+            SeedOracleOutcome::Linearizability {
+                report, coverage, ..
+            } => {
+                virtual_ttd_ms.push(report.timestamp_ns as f64 / 1_000_000.0);
+                wall_ttd_ms.push(r.wall_ms);
+                *oracle_counts.entry(report.oracle.clone()).or_insert(0) += 1;
+                if *coverage == CheckCoverage::Partial {
+                    partial_coverage_seeds += 1;
+                }
+                if first_seed.is_none_or(|best| r.seed < best) {
+                    first_seed = Some(r.seed);
+                }
+            }
+            SeedOracleOutcome::InvalidHistory(_) => {
+                invalid_seeds += 1;
+            }
+            SeedOracleOutcome::Inconclusive(inc) => {
+                inconclusive_seeds += 1;
+                if inc.coverage == CheckCoverage::Partial {
+                    partial_coverage_seeds += 1;
+                }
+            }
+            SeedOracleOutcome::Pass => {}
         }
     }
 
@@ -770,6 +972,9 @@ fn summarize_bug_row(bug_name: &str, total_seeds: u64, results: &[SeedRunResult]
         bug_name: bug_name.to_string(),
         detected,
         total_seeds,
+        invalid_seeds,
+        inconclusive_seeds,
+        partial_coverage_seeds,
         median_ttd_virtual_ms: median_f64(&mut virtual_ttd_ms),
         median_ttd_wall_ms: median_f64(&mut wall_ttd_ms),
         triggering_oracle,
@@ -994,7 +1199,11 @@ mod tests {
                 total_ops: 22,
                 write_latencies_ns: vec![5_000_000, 15_000_000],
                 failover_times_ns: vec![200_000_000],
-                violation: Some(ViolationKind::Linearizability(lin)),
+                oracle_outcome: SeedOracleOutcome::Linearizability {
+                    report: lin,
+                    coverage: CheckCoverage::Partial,
+                    inconclusive_keys: vec!["k1".into()],
+                },
                 liveness_error: None,
                 wall_ms: 12.0,
             },
@@ -1006,7 +1215,7 @@ mod tests {
                 total_ops: 12,
                 write_latencies_ns: vec![10_000_000],
                 failover_times_ns: vec![400_000_000],
-                violation: Some(ViolationKind::Safety(safety)),
+                oracle_outcome: SeedOracleOutcome::Safety(safety),
                 liveness_error: None,
                 wall_ms: 8.0,
             },
@@ -1018,24 +1227,79 @@ mod tests {
                 total_ops: 15,
                 write_latencies_ns: vec![],
                 failover_times_ns: vec![],
-                violation: None,
+                oracle_outcome: SeedOracleOutcome::Pass,
                 liveness_error: Some("no leader".into()),
                 wall_ms: 5.0,
+            },
+            SeedRunResult {
+                seed: 7,
+                duration_ns: 10_000_000_000,
+                events_processed: 50,
+                completed_ops: 5,
+                total_ops: 6,
+                write_latencies_ns: vec![],
+                failover_times_ns: vec![],
+                oracle_outcome: SeedOracleOutcome::InvalidHistory(InvalidHistoryError {
+                    key: "k0".into(),
+                    op_id: 9,
+                    message: "reversed".into(),
+                }),
+                liveness_error: None,
+                wall_ms: 3.0,
+            },
+            SeedRunResult {
+                seed: 8,
+                duration_ns: 10_000_000_000,
+                events_processed: 50,
+                completed_ops: 5,
+                total_ops: 6,
+                write_latencies_ns: vec![],
+                failover_times_ns: vec![],
+                oracle_outcome: SeedOracleOutcome::Inconclusive(InconclusiveSearch {
+                    key: "k2".into(),
+                    timestamp_ns: 100,
+                    message: "budget exhausted".into(),
+                    coverage: CheckCoverage::Unknown,
+                    inconclusive_keys: vec!["k2".into()],
+                    checks: Vec::new(),
+                }),
+                liveness_error: None,
+                wall_ms: 4.0,
             },
         ];
 
         let summary = aggregate_fuzz_results(&results, 2.0);
         assert_eq!(summary.safety_violations, 1);
         assert_eq!(summary.linearizability_violations, 1);
+        assert_eq!(summary.invalid_histories, 1);
+        assert_eq!(summary.inconclusive_seeds, 1);
+        assert_eq!(summary.partial_coverage_seeds, 1);
         assert_eq!(summary.liveness_violations, 1);
         assert_eq!(summary.first_violation.as_ref().unwrap().0, 2);
         assert_eq!(
-            summary.first_violation.as_ref().unwrap().1.report().oracle,
+            summary
+                .first_violation
+                .as_ref()
+                .unwrap()
+                .1
+                .violation_report()
+                .unwrap()
+                .oracle,
             "StateMachineSafety"
         );
+        assert_eq!(summary.first_invalid.as_ref().unwrap().0, 7);
+        assert_eq!(summary.first_inconclusive.as_ref().unwrap().0, 8);
         assert_eq!(summary.first_liveness.as_ref().unwrap().0, 0);
         assert_eq!(summary.mean_failover_ms, Some(300.0));
         assert_eq!(summary.p50_commit_ms, Some(10.0));
+
+        // Mutation kills must ONLY count conclusive Safety/Linearizability violations (never invalid/inconclusive).
+        let row = summarize_bug_row("stale-leader-read", results.len() as u64, &results);
+        assert_eq!(row.detected, 2);
+        assert_eq!(row.invalid_seeds, 1);
+        assert_eq!(row.inconclusive_seeds, 1);
+        assert_eq!(row.partial_coverage_seeds, 1);
+        assert_eq!(row.first_seed, Some(2));
     }
 
     #[test]
@@ -1044,10 +1308,10 @@ mod tests {
             duration_ns: 12_000_000_000,
             ..SimConfig::new(7, ChaosProfile::Clean, BugConfig::default())
         };
-        let (out_a, rec_a, viol_a) = run_with_oracles(&cfg, true);
-        let (_out_b, rec_b, viol_b) = run_with_oracles(&cfg, false);
-        assert!(viol_a.is_none());
-        assert!(viol_b.is_none());
+        let (out_a, rec_a, oracle_a) = run_with_oracles(&cfg, true);
+        let (_out_b, rec_b, oracle_b) = run_with_oracles(&cfg, false);
+        assert_eq!(oracle_a, RunOracleOutcome::Pass);
+        assert_eq!(oracle_b, RunOracleOutcome::Pass);
         assert_eq!(rec_a.blake3_hash(), rec_b.blake3_hash());
 
         let trace = rec_a.build_trace_file(
@@ -1057,7 +1321,7 @@ mod tests {
             cfg.node_count as usize,
             out_a.duration_ns,
             false,
-            viol_a,
+            oracle_a.violation_report().cloned(),
         );
         let json = TraceRecorder::to_json_pretty(&trace).unwrap();
         let decoded: TraceFile = serde_json::from_str(&json).unwrap();
@@ -1075,6 +1339,9 @@ mod tests {
                 bug_name: "figure8".into(),
                 detected: 18,
                 total_seeds: 20,
+                invalid_seeds: 0,
+                inconclusive_seeds: 0,
+                partial_coverage_seeds: 0,
                 median_ttd_virtual_ms: Some(4125.5),
                 median_ttd_wall_ms: Some(32.1),
                 triggering_oracle: "StateMachineSafety".into(),
@@ -1084,6 +1351,9 @@ mod tests {
                 bug_name: "missing-fsync-vote".into(),
                 detected: 0,
                 total_seeds: 20,
+                invalid_seeds: 0,
+                inconclusive_seeds: 0,
+                partial_coverage_seeds: 0,
                 median_ttd_virtual_ms: None,
                 median_ttd_wall_ms: None,
                 triggering_oracle: "—".into(),

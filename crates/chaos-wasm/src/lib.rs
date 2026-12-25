@@ -2,7 +2,9 @@
 //! to `viewer/index.html` via `#[wasm_bindgen]`.
 
 use oracle::{
-    bug_label, check_linearizability, run_with_oracles, shrink, OracleObserver, TraceRecorder,
+    bug_label, check_linearizability_with_config, run_with_oracles_and_config, shrink_with_config,
+    InconclusiveSearch, InvalidHistoryError, LinearizabilityConfig, LinearizabilityOutcome,
+    OracleObserver, RunOracleOutcome, ShrinkConfig, ShrinkError, TraceRecorder,
 };
 use raft_core::{
     BugConfig, Effect, Input, NodeId, RaftNode, Role, TraceFile, ViolationReport,
@@ -64,6 +66,75 @@ impl WasmChaosLab {
         cfg.client_timeout_ns = DEFAULT_CLIENT_TIMEOUT_NS;
         cfg
     }
+
+    fn run_duration_ms_with_lin_config(
+        &self,
+        duration_ms: u64,
+        lin_config: &LinearizabilityConfig,
+    ) -> String {
+        let cfg = self.make_sim_config(duration_ms);
+        let (outcome, recorder, oracle_outcome) =
+            run_with_oracles_and_config(&cfg, true, lin_config);
+        match oracle_outcome {
+            RunOracleOutcome::Pass => {
+                let trace_file = recorder.build_trace_file(
+                    cfg.seed,
+                    cfg.profile.as_str(),
+                    &self.bug_name,
+                    cfg.node_count as usize,
+                    outcome.duration_ns,
+                    false,
+                    None,
+                );
+                serialize_trace_file(&trace_file)
+            }
+            RunOracleOutcome::Violation { report, .. } => {
+                let trace_file = recorder.build_trace_file(
+                    cfg.seed,
+                    cfg.profile.as_str(),
+                    &self.bug_name,
+                    cfg.node_count as usize,
+                    outcome.duration_ns,
+                    false,
+                    Some(report),
+                );
+                serialize_trace_file(&trace_file)
+            }
+            RunOracleOutcome::InvalidHistory(err) => serialize_invalid_history(&err),
+            RunOracleOutcome::Inconclusive(inc) => serialize_inconclusive(&inc),
+        }
+    }
+
+    fn step_ms_with_lin_config(
+        &mut self,
+        delta_ms: u64,
+        lin_config: &LinearizabilityConfig,
+    ) -> String {
+        self.interactive.step_ms_with_lin_config(delta_ms, lin_config)
+    }
+
+    fn shrink_and_export_with_lin_config(
+        &self,
+        duration_ms: u64,
+        lin_config: &LinearizabilityConfig,
+    ) -> String {
+        let cfg = self.make_sim_config(duration_ms);
+        let shrink_cfg = ShrinkConfig {
+            linearizability: *lin_config,
+            ..ShrinkConfig::default()
+        };
+        match shrink_with_config(&cfg, &shrink_cfg) {
+            Ok(result) => serialize_trace_file(&result.trace_file),
+            Err(ShrinkError::NoViolation(msg)) => {
+                serde_json::json!({ "outcome": "no_violation", "error": msg }).to_string()
+            }
+            Err(ShrinkError::InvalidHistory(err)) => serialize_invalid_history(&err),
+            Err(ShrinkError::Inconclusive(inc)) => serialize_inconclusive(&inc),
+            Err(ShrinkError::Internal(msg)) => {
+                serde_json::json!({ "outcome": "internal_error", "error": msg }).to_string()
+            }
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -74,28 +145,19 @@ impl WasmChaosLab {
         Self::try_new(seed, profile, injected_bug).map_err(|err| JsValue::from_str(&err))
     }
 
-    /// Runs a full batch simulation matching `chaos-cli` verbatim and returns `TraceFile` JSON.
+    /// Runs a full batch simulation matching `chaos-cli` verbatim and returns `TraceFile` JSON
+    /// (or a structured `{"outcome":"invalid_input"|"inconclusive","error":"..."}` JSON object).
     pub fn run_duration_ms(&mut self, duration_ms: u64) -> String {
-        let cfg = self.make_sim_config(duration_ms);
-        let (outcome, recorder, violation) = run_with_oracles(&cfg, true);
-        let trace_file = recorder.build_trace_file(
-            cfg.seed,
-            cfg.profile.as_str(),
-            &self.bug_name,
-            cfg.node_count as usize,
-            outcome.duration_ns,
-            false,
-            violation,
-        );
-        serialize_trace_file(&trace_file)
+        self.run_duration_ms_with_lin_config(duration_ms, &LinearizabilityConfig::default())
     }
 
-    /// Advances the interactive cluster by `delta_ms` virtual milliseconds and returns `TraceFile` JSON.
+    /// Advances the interactive cluster by `delta_ms` virtual milliseconds and returns `TraceFile` JSON
+    /// (or a structured `{"outcome":"invalid_input"|"inconclusive","error":"..."}` JSON object).
     ///
-    /// If an invariant or linearizability violation has already latched, returns the frozen trace.
+    /// If an invariant, linearizability violation, invalid history, or inconclusive check has
+    /// already latched, returns the frozen result without advancing simulation state.
     pub fn step_ms(&mut self, delta_ms: u64) -> String {
-        let trace_file = self.interactive.step_ms(delta_ms);
-        serialize_trace_file(&trace_file)
+        self.step_ms_with_lin_config(delta_ms, &LinearizabilityConfig::default())
     }
 
     /// Bidirectionally isolates the highest-term live leader (no-op if no leader is currently live).
@@ -120,19 +182,39 @@ impl WasmChaosLab {
 
     /// Runs `oracle::shrink` for `(seed, profile, bugs, duration_ms)` and returns shrunk `TraceFile` JSON.
     ///
-    /// If the seed does not fail within `duration_ms`, returns a JSON object `{"error":"..."}`.
+    /// If the seed does not produce a conclusive failure, returns a JSON object with `"outcome"` and `"error"`.
     pub fn shrink_and_export(&self, duration_ms: u64) -> String {
-        let cfg = self.make_sim_config(duration_ms);
-        match shrink(&cfg) {
-            Ok(result) => serialize_trace_file(&result.trace_file),
-            Err(err) => serde_json::json!({ "error": err }).to_string(),
-        }
+        self.shrink_and_export_with_lin_config(duration_ms, &LinearizabilityConfig::default())
     }
 }
 
 fn serialize_trace_file(trace_file: &TraceFile) -> String {
     serde_json::to_string(trace_file)
         .unwrap_or_else(|err| serde_json::json!({ "error": err.to_string() }).to_string())
+}
+
+fn serialize_invalid_history(err: &InvalidHistoryError) -> String {
+    serde_json::json!({
+        "outcome": "invalid_input",
+        "error": format!(
+            "Invalid client history (key='{}', op={}): {}",
+            err.key, err.op_id, err.message
+        ),
+        "key": err.key,
+        "op_id": err.op_id,
+    })
+    .to_string()
+}
+
+fn serialize_inconclusive(inc: &InconclusiveSearch) -> String {
+    serde_json::json!({
+        "outcome": "inconclusive",
+        "error": inc.message,
+        "key": inc.key,
+        "coverage": inc.coverage.as_str(),
+        "inconclusive_keys": inc.inconclusive_keys,
+    })
+    .to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +242,11 @@ enum InteractivePayload {
     Pause,
 }
 
+enum InteractiveStop {
+    Invalid(InvalidHistoryError),
+    Inconclusive(InconclusiveSearch),
+}
+
 /// Step-by-step deterministic cluster wrapper built directly over `sim-kernel` and `oracle` primitives.
 struct InteractiveCluster {
     seed: u64,
@@ -178,6 +265,7 @@ struct InteractiveCluster {
     client: ClientWorkload,
     observer: OracleObserver,
     violation: Option<ViolationReport>,
+    non_violation_stop: Option<InteractiveStop>,
 }
 
 impl InteractiveCluster {
@@ -225,6 +313,7 @@ impl InteractiveCluster {
             client,
             observer,
             violation: None,
+            non_violation_stop: None,
         };
         cluster.bootstrap();
         cluster
@@ -264,8 +353,12 @@ impl InteractiveCluster {
             .maybe_record_snapshots(0, &self.nodes, &self.crashed);
     }
 
-    fn step_ms(&mut self, delta_ms: u64) -> TraceFile {
-        if self.violation.is_none() {
+    fn step_ms_with_lin_config(
+        &mut self,
+        delta_ms: u64,
+        lin_config: &LinearizabilityConfig,
+    ) -> String {
+        if self.violation.is_none() && self.non_violation_stop.is_none() {
             let delay_ns = delta_ms.saturating_mul(NS_PER_MS);
             self.queue.schedule(delay_ns, InteractivePayload::Pause);
 
@@ -285,17 +378,40 @@ impl InteractiveCluster {
             }
 
             if self.violation.is_none() && !self.client.history().is_empty() {
-                if let Err(report) = check_linearizability(self.client.history()) {
-                    self.observer.recorder.record_all_snapshots(
-                        self.queue.now_ns(),
-                        &self.nodes,
-                        &self.crashed,
-                    );
-                    self.violation = Some(report);
+                match check_linearizability_with_config(self.client.history(), lin_config) {
+                    LinearizabilityOutcome::Valid => {}
+                    LinearizabilityOutcome::Violation { report, .. } => {
+                        self.observer.recorder.record_all_snapshots(
+                            self.queue.now_ns(),
+                            &self.nodes,
+                            &self.crashed,
+                        );
+                        self.violation = Some(report);
+                    }
+                    LinearizabilityOutcome::Invalid(err) => {
+                        self.observer.recorder.record_all_snapshots(
+                            self.queue.now_ns(),
+                            &self.nodes,
+                            &self.crashed,
+                        );
+                        self.non_violation_stop = Some(InteractiveStop::Invalid(err));
+                    }
+                    LinearizabilityOutcome::Inconclusive(inc) => {
+                        self.observer.recorder.record_all_snapshots(
+                            self.queue.now_ns(),
+                            &self.nodes,
+                            &self.crashed,
+                        );
+                        self.non_violation_stop = Some(InteractiveStop::Inconclusive(inc));
+                    }
                 }
             }
         }
-        self.build_trace_file()
+        match &self.non_violation_stop {
+            Some(InteractiveStop::Invalid(err)) => serialize_invalid_history(err),
+            Some(InteractiveStop::Inconclusive(inc)) => serialize_inconclusive(inc),
+            None => serialize_trace_file(&self.build_trace_file()),
+        }
     }
 
     fn isolate_leader(&mut self) {
@@ -770,6 +886,37 @@ mod tests {
         let clean = WasmChaosLab::try_new(42, "clean", "none").unwrap();
         let err_json = clean.shrink_and_export(2_000);
         let err_val: serde_json::Value = serde_json::from_str(&err_json).expect("valid error JSON");
+        assert_eq!(err_val["outcome"], "no_violation");
         assert!(err_val["error"].is_string());
+    }
+
+    #[test]
+    fn wasm_reports_inconclusive_distinctly_for_run_step_and_shrink() {
+        let one_state = LinearizabilityConfig { max_nodes: 1 };
+
+        // Exceed the 10s heal window so batch runs generate >= 2 completed ops on a key.
+        let batch = WasmChaosLab::try_new(42, "clean", "none").unwrap();
+        let batch_val: serde_json::Value =
+            serde_json::from_str(&batch.run_duration_ms_with_lin_config(12_000, &one_state))
+                .expect("valid inconclusive JSON");
+        assert_eq!(batch_val["outcome"], "inconclusive");
+        assert!(batch_val["violation"].is_null());
+        assert!(batch_val["error"].is_string());
+
+        let shrink_val: serde_json::Value =
+            serde_json::from_str(&batch.shrink_and_export_with_lin_config(12_000, &one_state))
+                .expect("valid shrink inconclusive JSON");
+        assert_eq!(shrink_val["outcome"], "inconclusive");
+        assert!(shrink_val["violation"].is_null());
+        assert!(shrink_val["error"].is_string());
+
+        let mut interactive = WasmChaosLab::try_new(42, "clean", "none").unwrap();
+        let step_val: serde_json::Value =
+            serde_json::from_str(&interactive.step_ms_with_lin_config(2_000, &one_state))
+                .expect("valid step inconclusive JSON");
+        assert_eq!(step_val["outcome"], "inconclusive");
+        assert!(step_val["violation"].is_null());
+        assert!(step_val["error"].is_string());
+        assert!(interactive.interactive.violation.is_none());
     }
 }

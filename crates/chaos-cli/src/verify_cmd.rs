@@ -3,8 +3,9 @@
 
 use crate::WallTimer;
 use oracle::{
-    check_generic_linearizability, parse_jsonl_history, shrink_history,
-    GenericLinearizabilityResult, GenericOp, GenericResult, HistoryOp, ModelKind,
+    check_generic_linearizability_with_config, parse_jsonl_history, shrink_history_with_config,
+    CheckCoverage, GenericLinearizabilityResult, GenericOp, GenericResult, HistoryOp,
+    LinearizabilityConfig, ModelKind,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -14,7 +15,7 @@ use std::process::ExitCode;
 /// Width in monospace columns of the rendered interval bar in ASCII timelines.
 const TIMELINE_BAR_WIDTH: usize = 40;
 
-/// Executes `chaos-cli verify` and returns the documented exit code (`0`, `1`, or `2`).
+/// Executes `chaos-cli verify` and returns the documented exit code (`0`, `1`, `2`, or `3`).
 pub(crate) fn run_verify(
     input_path: &Path,
     model_str: &str,
@@ -37,6 +38,24 @@ pub(crate) fn execute_verify(
     do_shrink: bool,
     html_path: Option<&Path>,
     json_out_path: Option<&Path>,
+) -> u8 {
+    execute_verify_with_config(
+        input_path,
+        model_str,
+        do_shrink,
+        html_path,
+        json_out_path,
+        &LinearizabilityConfig::default(),
+    )
+}
+
+pub(crate) fn execute_verify_with_config(
+    input_path: &Path,
+    model_str: &str,
+    do_shrink: bool,
+    html_path: Option<&Path>,
+    json_out_path: Option<&Path>,
+    config: &LinearizabilityConfig,
 ) -> u8 {
     let model = match ModelKind::from_cli_name(model_str) {
         Ok(m) => m,
@@ -72,27 +91,57 @@ pub(crate) fn execute_verify(
         .len();
 
     let timer = WallTimer::start();
-    let result = check_generic_linearizability(&ops, model);
+    let result = check_generic_linearizability_with_config(&ops, model, config);
     let elapsed_ms = timer.elapsed_ms_f64();
 
     match result {
         GenericLinearizabilityResult::Valid => {
             println!(
-                "PASS: verified {} ops across {} keys in {:.2} ms",
+                "PASS: verified {} ops across {} keys in {:.2} ms (coverage=complete)",
                 ops.len(),
                 key_count,
                 elapsed_ms
             );
             0
         }
+        GenericLinearizabilityResult::Invalid {
+            key,
+            op_id,
+            line,
+            message,
+        } => {
+            let op_part = op_id.map_or_else(String::new, |id| format!(", op={id}"));
+            let line_part = line.map_or_else(String::new, |ln| format!(", line={ln}"));
+            eprintln!("error: invalid history (key='{key}'{op_part}{line_part}): {message}");
+            2
+        }
+        GenericLinearizabilityResult::Inconclusive {
+            key,
+            message,
+            coverage,
+            inconclusive_keys,
+            ..
+        } => {
+            println!(
+                "INCONCLUSIVE: linearizability search incomplete on key '{key}' (model={}, coverage={})",
+                model.as_str(),
+                coverage.as_str()
+            );
+            println!("Inconclusive key(s): {}", inconclusive_keys.join(", "));
+            println!("Reason: {message}");
+            3
+        }
         GenericLinearizabilityResult::Violation {
             key,
             message,
             involved_ops,
+            coverage,
+            inconclusive_keys,
+            ..
         } => {
             let original_key_ops = involved_ops.len();
             let (display_ops, display_message, shrunk_from) = if do_shrink {
-                if let Some(shrunk) = shrink_history(&involved_ops, model) {
+                if let Some(shrunk) = shrink_history_with_config(&involved_ops, model, config) {
                     (
                         shrunk.minimal_ops,
                         shrunk.message,
@@ -106,9 +155,16 @@ pub(crate) fn execute_verify(
             };
 
             println!(
-                "FAIL: linearizability violation on key '{key}' (model={})",
-                model.as_str()
+                "FAIL: linearizability violation on key '{key}' (model={}, coverage={})",
+                model.as_str(),
+                coverage.as_str()
             );
+            if coverage == CheckCoverage::Partial && !inconclusive_keys.is_empty() {
+                println!(
+                    "Note: partial coverage; inconclusive key(s): {}",
+                    inconclusive_keys.join(", ")
+                );
+            }
             if let Some((orig, min)) = shrunk_from {
                 println!("Shrunk failing history: {orig} ops -> {min} ops");
             } else if do_shrink {
@@ -152,6 +208,8 @@ pub(crate) fn execute_verify(
                     key_count,
                     original_key_ops,
                     shrunk_from,
+                    coverage,
+                    &inconclusive_keys,
                     elapsed_ms,
                 );
                 if let Err(err) = write_file_creating_parents(path, &html) {
@@ -307,6 +365,8 @@ pub(crate) fn render_html_report(
     total_keys: usize,
     original_key_ops: usize,
     shrunk_from: Option<(usize, usize)>,
+    coverage: CheckCoverage,
+    inconclusive_keys: &[String],
     elapsed_ms: f64,
 ) -> String {
     let raw_json = serde_json::to_string_pretty(ops).unwrap_or_else(|_| "[]".to_string());
@@ -314,6 +374,15 @@ pub(crate) fn render_html_report(
     let shrink_badge = match shrunk_from {
         Some((orig, min)) => format!("{orig} ops -> {min} ops (shrunk)"),
         None => format!("{original_key_ops} ops (unshrunk)"),
+    };
+    let coverage_badge = if inconclusive_keys.is_empty() {
+        coverage.as_str().to_string()
+    } else {
+        format!(
+            "{} (inconclusive: {})",
+            coverage.as_str(),
+            inconclusive_keys.join(", ")
+        )
     };
 
     let mut html = String::new();
@@ -455,6 +524,7 @@ pub(crate) fn render_html_report(
       <span>Failing key: <strong>{}</strong></span>
       <span>History: <strong>{} ops / {} keys</strong></span>
       <span>Counterexample: <strong>{}</strong></span>
+      <span>Coverage: <strong>{}</strong></span>
       <span>Check time: <strong>{:.2} ms</strong></span>
     </div>
   </section>
@@ -551,6 +621,7 @@ pub(crate) fn render_html_report(
         total_ops,
         total_keys,
         escape_html(&shrink_badge),
+        escape_html(&coverage_badge),
         elapsed_ms,
         escape_html(message),
         escape_html(ascii_timeline),
@@ -656,10 +727,13 @@ mod tests {
             1,
             1,
             Some((1, 1)),
+            CheckCoverage::Partial,
+            &["other<key>".to_string()],
             0.25,
         );
         assert!(html.contains("&lt;/script&gt;"));
         assert!(html.contains("<\\/script>"));
+        assert!(html.contains("partial (inconclusive: other&lt;key&gt;)"));
         assert!(!html.contains("innerHTML"));
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
@@ -747,5 +821,100 @@ mod tests {
 
         // Unknown model -> exit 2
         assert_eq!(execute_verify(&valid_file, "bogus", false, None, None), 2);
+    }
+
+    #[test]
+    fn cli_verify_separates_invalid_inconclusive_and_partial_witness_exit_codes() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let valid_file = manifest_dir.join("../../examples/sample_valid_kv.jsonl");
+
+        // 1. Valid KV with a 1-state budget -> exit 3 (inconclusive), no HTML/JSON written.
+        let inc_html = unique_tmp_path("inc_report.html");
+        let inc_json = unique_tmp_path("inc_shrunk.json");
+        let _ = fs::remove_file(&inc_html);
+        let _ = fs::remove_file(&inc_json);
+        assert_eq!(
+            execute_verify_with_config(
+                &valid_file,
+                "kv",
+                true,
+                Some(&inc_html),
+                Some(&inc_json),
+                &LinearizabilityConfig { max_nodes: 1 },
+            ),
+            3
+        );
+        assert!(!inc_html.exists());
+        assert!(!inc_json.exists());
+
+        // 2. Reversed interval (with --shrink) -> exit 2 (invalid_input), no HTML/JSON written.
+        let reversed_file = unique_tmp_path("reversed.jsonl");
+        fs::write(
+            &reversed_file,
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":50,\"complete_ns\":10,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":null}}\n",
+        )
+        .unwrap();
+        let inv_html = unique_tmp_path("inv_report.html");
+        let inv_json = unique_tmp_path("inv_shrunk.json");
+        let _ = fs::remove_file(&inv_html);
+        let _ = fs::remove_file(&inv_json);
+        assert_eq!(
+            execute_verify(
+                &reversed_file,
+                "kv",
+                true,
+                Some(&inv_html),
+                Some(&inv_json),
+            ),
+            2
+        );
+        assert!(!inv_html.exists());
+        assert!(!inv_json.exists());
+        let _ = fs::remove_file(&reversed_file);
+
+        // 3. Definite violation on key 'a' + reversed interval on key 'b' -> exit 2 (whole-input).
+        let viol_plus_inv = unique_tmp_path("viol_plus_inv.jsonl");
+        fs::write(
+            &viol_plus_inv,
+            concat!(
+                "{\"op_id\":1,\"client_id\":1,\"key\":\"a\",\"invoke_ns\":10,\"complete_ns\":20,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"ghost\"}}\n",
+                "{\"op_id\":2,\"client_id\":2,\"key\":\"b\",\"invoke_ns\":50,\"complete_ns\":10,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":null}}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(execute_verify(&viol_plus_inv, "kv", false, None, None), 2);
+        let _ = fs::remove_file(&viol_plus_inv);
+
+        // 4. Inconclusive key 'a_big' + violating key 'b_viol' -> exit 1 (partial witness preserved).
+        let partial_file = unique_tmp_path("partial_witness.jsonl");
+        fs::write(
+            &partial_file,
+            concat!(
+                "{\"op_id\":1,\"client_id\":1,\"key\":\"a_big\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"1\"},\"result\":{\"type\":\"Ok\"}}\n",
+                "{\"op_id\":2,\"client_id\":1,\"key\":\"a_big\",\"invoke_ns\":11,\"complete_ns\":20,\"op\":{\"type\":\"Put\",\"value\":\"2\"},\"result\":{\"type\":\"Ok\"}}\n",
+                "{\"op_id\":3,\"client_id\":1,\"key\":\"a_big\",\"invoke_ns\":21,\"complete_ns\":30,\"op\":{\"type\":\"Put\",\"value\":\"3\"},\"result\":{\"type\":\"Ok\"}}\n",
+                "{\"op_id\":4,\"client_id\":2,\"key\":\"a_big\",\"invoke_ns\":31,\"complete_ns\":40,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"3\"}}\n",
+                "{\"op_id\":5,\"client_id\":2,\"key\":\"b_viol\",\"invoke_ns\":10,\"complete_ns\":20,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"ghost\"}}\n",
+            ),
+        )
+        .unwrap();
+        let partial_html = unique_tmp_path("partial_report.html");
+        let _ = fs::remove_file(&partial_html);
+        assert_eq!(
+            execute_verify_with_config(
+                &partial_file,
+                "kv",
+                false,
+                Some(&partial_html),
+                None,
+                &LinearizabilityConfig { max_nodes: 2 },
+            ),
+            1
+        );
+        let html = fs::read_to_string(&partial_html).expect("partial report HTML written");
+        assert!(html.contains("b_viol"));
+        assert!(html.contains("partial (inconclusive: a_big)"));
+        let _ = fs::remove_file(&partial_file);
+        let _ = fs::remove_file(&partial_html);
     }
 }

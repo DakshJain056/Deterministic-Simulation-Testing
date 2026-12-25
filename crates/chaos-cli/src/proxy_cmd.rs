@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use chaos_proxy::{config::RunMode, run_session_blocking, NemesisError, ProxyConfig};
-use oracle::{parse_jsonl_history, ModelKind};
+use oracle::{parse_jsonl_history, validate_generic_history, ModelKind};
 
 use crate::verify_cmd;
 
@@ -110,6 +110,20 @@ pub(crate) fn execute_proxy_test(config_path: &Path) -> u8 {
             return 2;
         }
     };
+    if let Ok(model) = ModelKind::from_cli_name(&cfg.run.model) {
+        if let Err(err) = validate_generic_history(&ops, model) {
+            let op_part = err
+                .op_id
+                .map_or_else(String::new, |id| format!(", op={id}"));
+            eprintln!(
+                "error: invalid history '{}' (key='{}'{op_part}): {}",
+                ops_path.display(),
+                err.key,
+                err.message
+            );
+            return 2;
+        }
+    }
     if ops.is_empty() {
         eprintln!(
             "error: infrastructure failure: session ops_log '{}' contains no operations",
@@ -254,6 +268,12 @@ elif mode == "whitespace":
 elif mode == "indeterminate_only":
     with open(ops_path, "w") as f:
         f.write(json.dumps({"op_id": 1, "client_id": 1, "key": "k0", "invoke_ns": 100, "complete_ns": None, "op": {"type": "Put", "value": "v1"}, "result": None}) + "\n")
+elif mode == "reversed":
+    with open(ops_path, "w") as f:
+        f.write(json.dumps({"op_id": 1, "client_id": 1, "key": "k0", "invoke_ns": 500, "complete_ns": 100, "op": {"type": "Get"}, "result": {"type": "Value", "value": None}}) + "\n")
+elif mode == "missing_result":
+    with open(ops_path, "w") as f:
+        f.write(json.dumps({"op_id": 1, "client_id": 1, "key": "k0", "invoke_ns": 100, "complete_ns": 200, "op": {"type": "Get"}, "result": None}) + "\n")
 elif mode == "symlink":
     os.symlink(extra, ops_path)
 elif mode == "exit7":
@@ -714,6 +734,49 @@ args = ["{workload_py}", "{mode}"{extra_arg}]
                 execute_proxy_test(&cfg_file),
                 4,
                 "case {label} must fail with infrastructure_failure (4)"
+            );
+            assert_pid_reaped(&pid_file);
+        }
+
+        // 6b. Malformed session ops_log (reversed interval or missing result) -> exit 2 (invalid_input).
+        for (idx, label) in ["reversed", "missing_result"].iter().enumerate() {
+            let lp = pick_free_port();
+            let pp = pick_free_port();
+            let pid_file = dir.join(format!("{label}.pid"));
+            let cfg_file = dir.join(format!("{label}.toml"));
+            fs::write(
+                &cfg_file,
+                format!(
+                    r#"
+[run]
+duration_secs = 1
+seed = {seed}
+model = "kv"
+ops_log = "{ops}"
+
+[[nodes]]
+id = 0
+listen_addr = "127.0.0.1:{lp}"
+proxy_addr = "127.0.0.1:{pp}"
+cmd = "python3"
+args = ["{echo_py}", "{lp}", "{pid}"]
+
+[workload]
+cmd = "python3"
+args = ["{workload_py}", "{label}"]
+"#,
+                    seed = 50 + idx,
+                    ops = stale_ops.display(),
+                    echo_py = echo_py.display(),
+                    pid = pid_file.display(),
+                    workload_py = workload_py.display(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                execute_proxy_test(&cfg_file),
+                2,
+                "case {label} must fail with invalid_input (2)"
             );
             assert_pid_reaped(&pid_file);
         }

@@ -4,13 +4,128 @@
 //! (`complete_ns: None`, `result: None`) per `GOTCHA-002`.
 
 use raft_core::{KvCommand, KvResult, OpRecord, ViolationReport};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Default DFS node expansion limit per key before reporting a budget exhaustion violation.
+/// Default DFS node expansion limit per key before reporting an inconclusive search.
 pub const DEFAULT_MAX_NODES: usize = 200_000;
 
 /// Conservative per-trial budget used during minimal counterexample extraction.
 const MINIMIZE_TRIAL_MAX_NODES: usize = 20_000;
+
+/// Coverage attained across all key partitions during a linearizability check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckCoverage {
+    /// Every key partition finished without invalid input or search exhaustion.
+    Complete,
+    /// At least one key partition finished conclusively, while another was inconclusive.
+    Partial,
+    /// Input validation failed before search, or no partition finished conclusively.
+    Unknown,
+}
+
+impl CheckCoverage {
+    /// Returns the canonical snake_case label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Independent outcome for a single key partition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PartitionCheckOutcome {
+    Verified,
+    Violation { message: String },
+    Inconclusive { message: String },
+}
+
+/// Independent per-key check result preserved alongside the aggregate verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyCheckSummary {
+    pub key: String,
+    pub outcome: PartitionCheckOutcome,
+    pub coverage: CheckCoverage,
+}
+
+/// Malformed V1 history record rejected before linearizability search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvalidHistoryError {
+    pub key: String,
+    pub op_id: u64,
+    pub message: String,
+}
+
+/// Incomplete search metadata returned when a key partition exhausts `max_nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InconclusiveSearch {
+    pub key: String,
+    pub timestamp_ns: u64,
+    pub message: String,
+    pub coverage: CheckCoverage,
+    pub inconclusive_keys: Vec<String>,
+    pub checks: Vec<KeyCheckSummary>,
+}
+
+/// Typed outcome returned by the V1 `OpRecord` linearizability checker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinearizabilityOutcome {
+    /// All key partitions finished conclusively with zero violations.
+    Valid,
+    /// At least one key partition produced a proven counterexample witness.
+    ///
+    /// If another partition exhausted its search budget, `coverage` is [`CheckCoverage::Partial`]
+    /// and `inconclusive_keys` lists those partitions.
+    Violation {
+        report: ViolationReport,
+        coverage: CheckCoverage,
+        inconclusive_keys: Vec<String>,
+        checks: Vec<KeyCheckSummary>,
+    },
+    /// Input validation failed before search; no partition was adjudicated.
+    Invalid(InvalidHistoryError),
+    /// No violation was proven and at least one key partition exhausted its search budget.
+    Inconclusive(InconclusiveSearch),
+}
+
+impl LinearizabilityOutcome {
+    /// Returns `true` iff every partition was proven linearizable.
+    pub fn is_valid(&self) -> bool {
+        matches!(self, Self::Valid)
+    }
+
+    /// Returns the aggregate coverage across all key partitions.
+    pub fn coverage(&self) -> CheckCoverage {
+        match self {
+            Self::Valid => CheckCoverage::Complete,
+            Self::Violation { coverage, .. } => *coverage,
+            Self::Invalid(_) => CheckCoverage::Unknown,
+            Self::Inconclusive(inc) => inc.coverage,
+        }
+    }
+
+    /// Returns the proven violation witness, if any (`None` for invalid or inconclusive outcomes).
+    pub fn violation_report(&self) -> Option<&ViolationReport> {
+        match self {
+            Self::Violation { report, .. } => Some(report),
+            Self::Valid | Self::Invalid(_) | Self::Inconclusive(_) => None,
+        }
+    }
+
+    /// Returns per-key check summaries recorded when search ran and did not return `Valid`.
+    pub fn checks(&self) -> &[KeyCheckSummary] {
+        match self {
+            Self::Violation { checks, .. } => checks,
+            Self::Inconclusive(inc) => &inc.checks,
+            Self::Valid | Self::Invalid(_) => &[],
+        }
+    }
+}
 
 /// Configuration controlling linearizability search bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,26 +183,142 @@ impl SingleKeyModel {
     }
 }
 
+/// Validates every record in `history` before any per-key search begins.
+pub fn validate_history(history: &[OpRecord]) -> Result<(), InvalidHistoryError> {
+    for op in history {
+        if let Some(end) = op.complete_ns {
+            if end < op.invoke_ns {
+                return Err(InvalidHistoryError {
+                    key: op.key.clone(),
+                    op_id: op.op_id,
+                    message: format!(
+                        "Key '{}': op {} ({}) has complete_ns < invoke_ns",
+                        op.key,
+                        op.op_id,
+                        format_op(op)
+                    ),
+                });
+            }
+            if op.result.is_none() {
+                return Err(InvalidHistoryError {
+                    key: op.key.clone(),
+                    op_id: op.op_id,
+                    message: format!(
+                        "Key '{}': completed op {} ({}) has missing result",
+                        op.key,
+                        op.op_id,
+                        format_op(op)
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks whether `history` is linearizable under [`LinearizabilityConfig::default`].
-pub fn check_linearizability(history: &[OpRecord]) -> Result<(), ViolationReport> {
+pub fn check_linearizability(history: &[OpRecord]) -> LinearizabilityOutcome {
     check_linearizability_with_config(history, &LinearizabilityConfig::default())
 }
 
-/// Partitions `history` by key and verifies each key independently via memoized Wing & Gong DFS.
+/// Validates the entire `history`, then checks every key partition independently via memoized
+/// Wing & Gong DFS without discarding a proven witness when another partition is inconclusive.
 pub fn check_linearizability_with_config(
     history: &[OpRecord],
     config: &LinearizabilityConfig,
-) -> Result<(), ViolationReport> {
+) -> LinearizabilityOutcome {
+    if let Err(err) = validate_history(history) {
+        return LinearizabilityOutcome::Invalid(err);
+    }
+
     let mut by_key: BTreeMap<String, Vec<OpRecord>> = BTreeMap::new();
     for op in history {
         by_key.entry(op.key.clone()).or_default().push(op.clone());
     }
 
+    let mut checks = Vec::with_capacity(by_key.len());
+    let mut inconclusive_keys = Vec::new();
+    let mut has_conclusive = false;
+    let mut first_violation: Option<ViolationReport> = None;
+    let mut first_inconclusive: Option<(String, u64, String)> = None;
+
     for (key, ops) in by_key {
-        check_key_linearizability(&key, &ops, config.max_nodes)?;
+        match check_key_linearizability(&key, &ops, config.max_nodes) {
+            KeyCheckOutcome::Valid => {
+                has_conclusive = true;
+                checks.push(KeyCheckSummary {
+                    key,
+                    outcome: PartitionCheckOutcome::Verified,
+                    coverage: CheckCoverage::Complete,
+                });
+            }
+            KeyCheckOutcome::Violation(report) => {
+                has_conclusive = true;
+                checks.push(KeyCheckSummary {
+                    key,
+                    outcome: PartitionCheckOutcome::Violation {
+                        message: report.message.clone(),
+                    },
+                    coverage: CheckCoverage::Complete,
+                });
+                if first_violation.is_none() {
+                    first_violation = Some(report);
+                }
+            }
+            KeyCheckOutcome::Inconclusive {
+                timestamp_ns,
+                message,
+            } => {
+                checks.push(KeyCheckSummary {
+                    key: key.clone(),
+                    outcome: PartitionCheckOutcome::Inconclusive {
+                        message: message.clone(),
+                    },
+                    coverage: CheckCoverage::Unknown,
+                });
+                inconclusive_keys.push(key.clone());
+                if first_inconclusive.is_none() {
+                    first_inconclusive = Some((key, timestamp_ns, message));
+                }
+            }
+        }
     }
 
-    Ok(())
+    let coverage = if inconclusive_keys.is_empty() {
+        CheckCoverage::Complete
+    } else if has_conclusive {
+        CheckCoverage::Partial
+    } else {
+        CheckCoverage::Unknown
+    };
+
+    if let Some(report) = first_violation {
+        return LinearizabilityOutcome::Violation {
+            report,
+            coverage,
+            inconclusive_keys,
+            checks,
+        };
+    }
+
+    if let Some((key, timestamp_ns, message)) = first_inconclusive {
+        return LinearizabilityOutcome::Inconclusive(InconclusiveSearch {
+            key,
+            timestamp_ns,
+            message,
+            coverage,
+            inconclusive_keys,
+            checks,
+        });
+    }
+
+    LinearizabilityOutcome::Valid
+}
+
+enum KeyCheckOutcome {
+    Valid,
+    Violation(ViolationReport),
+    Inconclusive { timestamp_ns: u64, message: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,27 +409,7 @@ impl<'a> SearchCtx<'a> {
     }
 }
 
-fn check_key_linearizability(
-    key: &str,
-    raw_ops: &[OpRecord],
-    max_nodes: usize,
-) -> Result<(), ViolationReport> {
-    // Malformed completed record with no result cannot match any sequential output.
-    if let Some(bad) = raw_ops
-        .iter()
-        .find(|op| op.complete_ns.is_some() && op.result.is_none())
-    {
-        return Err(ViolationReport {
-            timestamp_ns: bad.complete_ns.unwrap_or(bad.invoke_ns),
-            oracle: "Linearizability".to_string(),
-            message: format!(
-                "Key '{key}': completed op {} ({}) has missing result",
-                bad.op_id,
-                format_op(bad)
-            ),
-        });
-    }
-
+fn check_key_linearizability(key: &str, raw_ops: &[OpRecord], max_nodes: usize) -> KeyCheckOutcome {
     let mut relevant: Vec<OpRecord> = raw_ops
         .iter()
         .filter(|op| should_include_op(op))
@@ -207,21 +418,20 @@ fn check_key_linearizability(
     relevant.sort_by_key(|op| (op.complete_ns.unwrap_or(u64::MAX), op.invoke_ns, op.op_id));
 
     match verify_prepared_ops(&relevant, max_nodes) {
-        SearchOutcome::Linearizable => Ok(()),
+        SearchOutcome::Linearizable => KeyCheckOutcome::Valid,
         SearchOutcome::BudgetExceeded => {
             let timestamp_ns = relevant
                 .iter()
                 .map(|op| op.complete_ns.unwrap_or(op.invoke_ns))
                 .max()
                 .unwrap_or(0);
-            Err(ViolationReport {
+            KeyCheckOutcome::Inconclusive {
                 timestamp_ns,
-                oracle: "Linearizability".to_string(),
                 message: format!(
                     "Key '{key}': search budget ({max_nodes} states) exceeded across {} ops",
                     relevant.len()
                 ),
-            })
+            }
         }
         SearchOutcome::NotLinearizable => {
             let minimal = minimize_conflict(&relevant);
@@ -231,7 +441,7 @@ fn check_key_linearizability(
                 .max()
                 .unwrap_or(0);
             let details: Vec<String> = minimal.iter().map(format_op).collect();
-            Err(ViolationReport {
+            KeyCheckOutcome::Violation(ViolationReport {
                 timestamp_ns,
                 oracle: "Linearizability".to_string(),
                 message: format!(
@@ -581,7 +791,10 @@ mod tests {
             put_op(5, "y", "a", 0, Some(10)),
             get_op(6, "y", 15, 25, Some("a")),
         ];
-        assert_eq!(check_linearizability(&history), Ok(()));
+        assert_eq!(
+            check_linearizability(&history),
+            LinearizabilityOutcome::Valid
+        );
     }
 
     #[test]
@@ -593,7 +806,17 @@ mod tests {
             put_op(3, "x", "2", 20, Some(100)),
             get_op(4, "x", 105, 110, Some("1")),
         ];
-        let err = check_linearizability(&history).expect_err("stale read must fail");
+        let LinearizabilityOutcome::Violation {
+            report: err,
+            coverage,
+            inconclusive_keys,
+            ..
+        } = check_linearizability(&history)
+        else {
+            panic!("stale read must produce a conclusive Violation");
+        };
+        assert_eq!(coverage, CheckCoverage::Complete);
+        assert!(inconclusive_keys.is_empty());
         assert_eq!(err.oracle, "Linearizability");
         assert_eq!(err.timestamp_ns, 110);
         assert!(err.message.contains("Key 'x'"), "msg: {}", err.message);
@@ -610,7 +833,10 @@ mod tests {
             put_op(2, "x", "9", 20, None),
             get_op(3, "x", 50, 60, Some("9")),
         ];
-        assert_eq!(check_linearizability(&history), Ok(()));
+        assert_eq!(
+            check_linearizability(&history),
+            LinearizabilityOutcome::Valid
+        );
     }
 
     #[test]
@@ -620,7 +846,10 @@ mod tests {
             put_op(2, "x", "9", 20, None),
             get_op(3, "x", 50, 60, Some("1")),
         ];
-        assert_eq!(check_linearizability(&history), Ok(()));
+        assert_eq!(
+            check_linearizability(&history),
+            LinearizabilityOutcome::Valid
+        );
     }
 
     #[test]
@@ -629,7 +858,11 @@ mod tests {
             get_op(1, "x", 10, 20, Some("9")),
             put_op(2, "x", "9", 50, None),
         ];
-        let err = check_linearizability(&history).expect_err("future write cannot satisfy past read");
+        let LinearizabilityOutcome::Violation { report: err, .. } =
+            check_linearizability(&history)
+        else {
+            panic!("future write cannot satisfy past read");
+        };
         assert_eq!(err.oracle, "Linearizability");
         assert!(err.message.contains("op=1"), "msg: {}", err.message);
     }
@@ -657,7 +890,11 @@ mod tests {
                 Some((true, Some("b"))),
             ),
         ];
-        let err = check_linearizability(&history).expect_err("double CAS swap must fail");
+        let LinearizabilityOutcome::Violation { report: err, .. } =
+            check_linearizability(&history)
+        else {
+            panic!("double CAS swap must fail");
+        };
         assert_eq!(err.oracle, "Linearizability");
         assert_eq!(err.timestamp_ns, 65);
         assert!(err.message.contains("op=2"), "msg: {}", err.message);
@@ -675,7 +912,10 @@ mod tests {
         history.push(cas_op(40, "x", Some("0"), "mid", 40, None, None));
         history.push(cas_op(41, "x", Some("mid"), "final", 45, None, None));
         history.push(get_op(42, "x", 80, 90, Some("final")));
-        assert_eq!(check_linearizability(&history), Ok(()));
+        assert_eq!(
+            check_linearizability(&history),
+            LinearizabilityOutcome::Valid
+        );
     }
 
     #[test]
@@ -692,7 +932,10 @@ mod tests {
                 Some((true, Some("next"))),
             ),
         ];
-        assert_eq!(check_linearizability(&history), Ok(()));
+        assert_eq!(
+            check_linearizability(&history),
+            LinearizabilityOutcome::Valid
+        );
     }
 
     #[test]
@@ -730,9 +973,125 @@ mod tests {
                 Some((false, Some("c86"))),
             ),
         ];
-        let err = check_linearizability(&history).expect_err("op=86 must fail linearizability");
+        let LinearizabilityOutcome::Violation { report: err, .. } =
+            check_linearizability(&history)
+        else {
+            panic!("op=86 must fail linearizability");
+        };
         assert_eq!(err.timestamp_ns, 600, "unexpected msg: {}", err.message);
         assert!(err.message.contains("op=86"), "msg: {}", err.message);
         assert!(!err.message.contains("op=40"), "msg: {}", err.message);
+    }
+
+    #[test]
+    fn separates_invalid_inconclusive_and_partial_witness_outcomes() {
+        // 1. Valid KV with a 1-state budget is inconclusive (not a violation).
+        let valid_kv = vec![
+            put_op(1, "k0", "v1", 0, Some(10)),
+            get_op(2, "k0", 20, 30, Some("v1")),
+        ];
+        match check_linearizability_with_config(&valid_kv, &LinearizabilityConfig { max_nodes: 1 })
+        {
+            LinearizabilityOutcome::Inconclusive(inc) => {
+                assert_eq!(inc.key, "k0");
+                assert_eq!(inc.coverage, CheckCoverage::Unknown);
+                assert_eq!(inc.inconclusive_keys, vec!["k0"]);
+            }
+            other => panic!("expected Inconclusive, got {other:?}"),
+        }
+        assert!(matches!(
+            check_linearizability_with_config(&valid_kv, &LinearizabilityConfig { max_nodes: 0 }),
+            LinearizabilityOutcome::Inconclusive(_)
+        ));
+
+        // 2. Whole-input validation rejects reversed interval or missing result even if key 'a' violates.
+        let viol_plus_reversed = vec![
+            get_op(1, "a", 10, 20, Some("ghost")),
+            get_op(2, "b", 50, 10, None),
+        ];
+        match check_linearizability(&viol_plus_reversed) {
+            LinearizabilityOutcome::Invalid(err) => {
+                assert_eq!(err.key, "b");
+                assert_eq!(err.op_id, 2);
+                assert!(err.message.contains("complete_ns < invoke_ns"));
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+
+        let viol_plus_missing_result = vec![
+            get_op(1, "a", 10, 20, Some("ghost")),
+            OpRecord {
+                op_id: 2,
+                client_id: 1,
+                key: "b".into(),
+                invoke_ns: 0,
+                complete_ns: Some(10),
+                cmd: KvCommand::Get { key: "b".into() },
+                result: None,
+            },
+        ];
+        assert!(matches!(
+            check_linearizability(&viol_plus_missing_result),
+            LinearizabilityOutcome::Invalid(err) if err.key == "b" && err.op_id == 2
+        ));
+
+        // 3. Definite violation witness is preserved when another partition is inconclusive,
+        //    regardless of lexicographical key order, with partial coverage recorded.
+        let inconclusive_then_viol = vec![
+            put_op(1, "a_big", "1", 0, Some(10)),
+            put_op(2, "a_big", "2", 11, Some(20)),
+            put_op(3, "a_big", "3", 21, Some(30)),
+            get_op(4, "a_big", 31, 40, Some("3")),
+            get_op(5, "b_viol", 10, 20, Some("ghost")),
+        ];
+        match check_linearizability_with_config(
+            &inconclusive_then_viol,
+            &LinearizabilityConfig { max_nodes: 2 },
+        ) {
+            LinearizabilityOutcome::Violation {
+                report,
+                coverage,
+                inconclusive_keys,
+                checks,
+            } => {
+                assert_eq!(coverage, CheckCoverage::Partial);
+                assert_eq!(inconclusive_keys, vec!["a_big"]);
+                assert!(report.message.contains("Key 'b_viol'"));
+                assert_eq!(checks.len(), 2);
+                assert!(matches!(
+                    checks[0].outcome,
+                    PartitionCheckOutcome::Inconclusive { .. }
+                ));
+                assert!(matches!(
+                    checks[1].outcome,
+                    PartitionCheckOutcome::Violation { .. }
+                ));
+            }
+            other => panic!("expected Violation with Partial coverage, got {other:?}"),
+        }
+
+        let viol_then_inconclusive = vec![
+            get_op(1, "a_viol", 10, 20, Some("ghost")),
+            put_op(2, "b_big", "1", 0, Some(10)),
+            put_op(3, "b_big", "2", 11, Some(20)),
+            put_op(4, "b_big", "3", 21, Some(30)),
+            get_op(5, "b_big", 31, 40, Some("3")),
+        ];
+        match check_linearizability_with_config(
+            &viol_then_inconclusive,
+            &LinearizabilityConfig { max_nodes: 2 },
+        ) {
+            LinearizabilityOutcome::Violation {
+                report,
+                coverage,
+                inconclusive_keys,
+                ..
+            } => {
+                assert_eq!(coverage, CheckCoverage::Partial);
+                assert_eq!(inconclusive_keys, vec!["b_big"]);
+                assert!(report.message.contains("Key 'a_viol'"));
+            }
+            other => panic!("expected Violation with Partial coverage, got {other:?}"),
+        }
     }
 }

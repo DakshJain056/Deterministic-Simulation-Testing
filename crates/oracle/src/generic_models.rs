@@ -8,7 +8,9 @@
 //! `compareAndExchange` semantics by returning the **pre-swap** state on `swapped: true`
 //! (contrasting with V1 `raft-core`/`SingleKeyModel`, which remains unchanged per `ADR-013`).
 
-use crate::linearizability::LinearizabilityConfig;
+use crate::linearizability::{
+    CheckCoverage, KeyCheckSummary, LinearizabilityConfig, PartitionCheckOutcome,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -123,6 +125,15 @@ pub struct HistoryOp {
     pub result: Option<GenericResult>,
 }
 
+/// Malformed generic history record rejected before linearizability search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvalidGenericHistory {
+    pub key: String,
+    pub op_id: Option<u64>,
+    pub line: Option<usize>,
+    pub message: String,
+}
+
 /// Result of verifying a generic NDJSON history against a [`ModelKind`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GenericLinearizabilityResult {
@@ -131,7 +142,96 @@ pub enum GenericLinearizabilityResult {
         key: String,
         message: String,
         involved_ops: Vec<HistoryOp>,
+        coverage: CheckCoverage,
+        inconclusive_keys: Vec<String>,
+        checks: Vec<KeyCheckSummary>,
     },
+    Invalid {
+        key: String,
+        op_id: Option<u64>,
+        line: Option<usize>,
+        message: String,
+    },
+    Inconclusive {
+        key: String,
+        message: String,
+        coverage: CheckCoverage,
+        inconclusive_keys: Vec<String>,
+        checks: Vec<KeyCheckSummary>,
+    },
+}
+
+impl GenericLinearizabilityResult {
+    /// Returns the aggregate coverage across all key partitions.
+    pub fn coverage(&self) -> CheckCoverage {
+        match self {
+            Self::Valid => CheckCoverage::Complete,
+            Self::Violation { coverage, .. } | Self::Inconclusive { coverage, .. } => *coverage,
+            Self::Invalid { .. } => CheckCoverage::Unknown,
+        }
+    }
+
+    /// Returns per-key check summaries recorded when search ran and did not return `Valid`.
+    pub fn checks(&self) -> &[KeyCheckSummary] {
+        match self {
+            Self::Violation { checks, .. } | Self::Inconclusive { checks, .. } => checks,
+            Self::Valid | Self::Invalid { .. } => &[],
+        }
+    }
+}
+
+/// Validates every operation in `history` against `model` before any per-key search begins.
+pub fn validate_generic_history(
+    history: &[HistoryOp],
+    model: ModelKind,
+) -> Result<(), InvalidGenericHistory> {
+    for op in history {
+        validate_op(op, model)?;
+    }
+    Ok(())
+}
+
+fn validate_op(op: &HistoryOp, model: ModelKind) -> Result<(), InvalidGenericHistory> {
+    if !is_op_supported(model, &op.op) {
+        return Err(InvalidGenericHistory {
+            key: op.key.clone(),
+            op_id: Some(op.op_id),
+            line: None,
+            message: format!(
+                "Key '{}': operation {} is not supported by model '{}'",
+                op.key,
+                format_history_op(op),
+                model.as_str()
+            ),
+        });
+    }
+    if let Some(end) = op.complete_ns {
+        if end < op.invoke_ns {
+            return Err(InvalidGenericHistory {
+                key: op.key.clone(),
+                op_id: Some(op.op_id),
+                line: None,
+                message: format!(
+                    "Key '{}': operation {} has complete_ns < invoke_ns",
+                    op.key,
+                    format_history_op(op)
+                ),
+            });
+        }
+        if op.result.is_none() {
+            return Err(InvalidGenericHistory {
+                key: op.key.clone(),
+                op_id: Some(op.op_id),
+                line: None,
+                message: format!(
+                    "Key '{}': completed op {} has missing result",
+                    op.key,
+                    format_history_op(op)
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Parses an NDJSON history string, skipping blank lines and reporting 1-based line numbers on error.
@@ -157,30 +257,107 @@ pub fn check_generic_linearizability(
     check_generic_linearizability_with_config(history, model, &LinearizabilityConfig::default())
 }
 
-/// Partitions `history` by `key` via `BTreeMap` and checks each key independently.
+/// Validates the entire `history`, then partitions by `key` via `BTreeMap` and checks every key
+/// independently without discarding a proven witness when another partition is inconclusive.
 pub fn check_generic_linearizability_with_config(
     history: &[HistoryOp],
     model: ModelKind,
     config: &LinearizabilityConfig,
 ) -> GenericLinearizabilityResult {
+    if let Err(err) = validate_generic_history(history, model) {
+        return GenericLinearizabilityResult::Invalid {
+            key: err.key,
+            op_id: err.op_id,
+            line: err.line,
+            message: err.message,
+        };
+    }
+
     let mut by_key: BTreeMap<String, Vec<HistoryOp>> = BTreeMap::new();
     for op in history {
         by_key.entry(op.key.clone()).or_default().push(op.clone());
     }
 
+    let mut checks = Vec::with_capacity(by_key.len());
+    let mut inconclusive_keys = Vec::new();
+    let mut has_conclusive = false;
+    let mut first_violation: Option<(String, String, Vec<HistoryOp>)> = None;
+    let mut first_inconclusive: Option<(String, String)> = None;
+
     for (key, ops) in by_key {
         match check_key_status(&key, &ops, model, config.max_nodes) {
-            KeyCheckStatus::Valid => {}
-            KeyCheckStatus::Malformed(message)
-            | KeyCheckStatus::NotLinearizable(message)
-            | KeyCheckStatus::BudgetExceeded(message) => {
-                return GenericLinearizabilityResult::Violation {
+            KeyCheckStatus::Valid => {
+                has_conclusive = true;
+                checks.push(KeyCheckSummary {
                     key,
-                    message,
-                    involved_ops: ops,
+                    outcome: PartitionCheckOutcome::Verified,
+                    coverage: CheckCoverage::Complete,
+                });
+            }
+            KeyCheckStatus::Malformed(err) => {
+                return GenericLinearizabilityResult::Invalid {
+                    key: err.key,
+                    op_id: err.op_id,
+                    line: err.line,
+                    message: err.message,
                 };
             }
+            KeyCheckStatus::NotLinearizable(message) => {
+                has_conclusive = true;
+                checks.push(KeyCheckSummary {
+                    key: key.clone(),
+                    outcome: PartitionCheckOutcome::Violation {
+                        message: message.clone(),
+                    },
+                    coverage: CheckCoverage::Complete,
+                });
+                if first_violation.is_none() {
+                    first_violation = Some((key, message, ops));
+                }
+            }
+            KeyCheckStatus::BudgetExceeded(message) => {
+                checks.push(KeyCheckSummary {
+                    key: key.clone(),
+                    outcome: PartitionCheckOutcome::Inconclusive {
+                        message: message.clone(),
+                    },
+                    coverage: CheckCoverage::Unknown,
+                });
+                inconclusive_keys.push(key.clone());
+                if first_inconclusive.is_none() {
+                    first_inconclusive = Some((key, message));
+                }
+            }
         }
+    }
+
+    let coverage = if inconclusive_keys.is_empty() {
+        CheckCoverage::Complete
+    } else if has_conclusive {
+        CheckCoverage::Partial
+    } else {
+        CheckCoverage::Unknown
+    };
+
+    if let Some((key, message, involved_ops)) = first_violation {
+        return GenericLinearizabilityResult::Violation {
+            key,
+            message,
+            involved_ops,
+            coverage,
+            inconclusive_keys,
+            checks,
+        };
+    }
+
+    if let Some((key, message)) = first_inconclusive {
+        return GenericLinearizabilityResult::Inconclusive {
+            key,
+            message,
+            coverage,
+            inconclusive_keys,
+            checks,
+        };
     }
 
     GenericLinearizabilityResult::Valid
@@ -231,25 +408,22 @@ pub fn format_history_op(op: &HistoryOp) -> String {
 
 pub(crate) enum KeyCheckStatus {
     Valid,
-    Malformed(String),
+    Malformed(InvalidGenericHistory),
     NotLinearizable(String),
     BudgetExceeded(String),
 }
 
 impl KeyCheckStatus {
-    pub(crate) fn is_definite_failure(&self) -> bool {
-        matches!(
-            self,
-            KeyCheckStatus::Malformed(_) | KeyCheckStatus::NotLinearizable(_)
-        )
+    pub(crate) fn is_linearizability_violation(&self) -> bool {
+        matches!(self, KeyCheckStatus::NotLinearizable(_))
     }
 
-    pub(crate) fn failure_message(&self) -> Option<&str> {
+    pub(crate) fn violation_message(&self) -> Option<&str> {
         match self {
-            KeyCheckStatus::Valid => None,
-            KeyCheckStatus::Malformed(msg)
-            | KeyCheckStatus::NotLinearizable(msg)
-            | KeyCheckStatus::BudgetExceeded(msg) => Some(msg.as_str()),
+            KeyCheckStatus::NotLinearizable(msg) => Some(msg.as_str()),
+            KeyCheckStatus::Valid
+            | KeyCheckStatus::Malformed(_)
+            | KeyCheckStatus::BudgetExceeded(_) => None,
         }
     }
 }
@@ -500,26 +674,8 @@ pub(crate) fn check_key_status(
     max_nodes: usize,
 ) -> KeyCheckStatus {
     for op in raw_ops {
-        if !is_op_supported(model, &op.op) {
-            return KeyCheckStatus::Malformed(format!(
-                "Key '{key}': operation {} is not supported by model '{}'",
-                format_history_op(op),
-                model.as_str()
-            ));
-        }
-        if let Some(end) = op.complete_ns {
-            if end < op.invoke_ns {
-                return KeyCheckStatus::Malformed(format!(
-                    "Key '{key}': operation {} has complete_ns < invoke_ns",
-                    format_history_op(op)
-                ));
-            }
-            if op.result.is_none() {
-                return KeyCheckStatus::Malformed(format!(
-                    "Key '{key}': completed op {} has missing result",
-                    format_history_op(op)
-                ));
-            }
+        if let Err(err) = validate_op(op, model) {
+            return KeyCheckStatus::Malformed(err);
         }
     }
 
@@ -674,7 +830,7 @@ fn verify_prepared_ops(ops: &[HistoryOp], model: ModelKind, max_nodes: usize) ->
         complete_indices: &complete_indices,
         visited: BTreeSet::new(),
         expanded: 0,
-        max_nodes: max_nodes.max(1),
+        max_nodes,
     };
     ctx.dfs(&mut mask, &ModelState::initial(model))
 }
@@ -1082,7 +1238,8 @@ mod tests {
         )];
         assert!(matches!(
             check_generic_linearizability(&unsupported, ModelKind::Register),
-            GenericLinearizabilityResult::Violation { message, .. } if message.contains("not supported")
+            GenericLinearizabilityResult::Invalid { key, op_id, message, .. }
+                if key == "r" && op_id == Some(1) && message.contains("not supported")
         ));
     }
 
@@ -1408,7 +1565,8 @@ mod tests {
         let missing_res = vec![mk_op(1, 1, "k", 0, Some(10), GenericOp::Get, None)];
         assert!(matches!(
             check_generic_linearizability(&missing_res, ModelKind::Kv),
-            GenericLinearizabilityResult::Violation { message, .. } if message.contains("missing result")
+            GenericLinearizabilityResult::Invalid { key, op_id, message, .. }
+                if key == "k" && op_id == Some(1) && message.contains("missing result")
         ));
 
         let backwards = vec![mk_op(
@@ -1422,8 +1580,171 @@ mod tests {
         )];
         assert!(matches!(
             check_generic_linearizability(&backwards, ModelKind::Kv),
-            GenericLinearizabilityResult::Violation { message, .. } if message.contains("complete_ns < invoke_ns")
+            GenericLinearizabilityResult::Invalid { key, op_id, message, .. }
+                if key == "k" && op_id == Some(1) && message.contains("complete_ns < invoke_ns")
         ));
+    }
+
+    #[test]
+    fn separates_inconclusive_invalid_and_partial_witness_outcomes() {
+        // 1. Valid KV with 1-state budget is Inconclusive (not Violation).
+        let valid_kv = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                Some(10),
+                GenericOp::Put { value: "v1".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k0",
+                20,
+                Some(30),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("v1".into()),
+                }),
+            ),
+        ];
+        match check_generic_linearizability_with_config(
+            &valid_kv,
+            ModelKind::Kv,
+            &LinearizabilityConfig { max_nodes: 1 },
+        ) {
+            GenericLinearizabilityResult::Inconclusive {
+                key,
+                coverage,
+                inconclusive_keys,
+                ..
+            } => {
+                assert_eq!(key, "k0");
+                assert_eq!(coverage, CheckCoverage::Unknown);
+                assert_eq!(inconclusive_keys, vec!["k0"]);
+            }
+            other => panic!("expected Inconclusive, got {other:?}"),
+        }
+        assert!(matches!(
+            check_generic_linearizability_with_config(
+                &valid_kv,
+                ModelKind::Kv,
+                &LinearizabilityConfig { max_nodes: 0 },
+            ),
+            GenericLinearizabilityResult::Inconclusive { .. }
+        ));
+
+        // 2. Whole-input validation rejects key 'b' reversed interval even if key 'a' violates.
+        let viol_plus_reversed = vec![
+            mk_op(
+                1,
+                1,
+                "a",
+                10,
+                Some(20),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("ghost".into()),
+                }),
+            ),
+            mk_op(
+                2,
+                2,
+                "b",
+                50,
+                Some(10),
+                GenericOp::Get,
+                Some(GenericResult::Value { value: None }),
+            ),
+        ];
+        assert!(matches!(
+            check_generic_linearizability(&viol_plus_reversed, ModelKind::Kv),
+            GenericLinearizabilityResult::Invalid { key, op_id, .. }
+                if key == "b" && op_id == Some(2)
+        ));
+
+        // 3. Definite violation witness is preserved when another partition is inconclusive,
+        //    regardless of key order, with partial coverage recorded.
+        let inconclusive_then_viol = vec![
+            mk_op(
+                1,
+                1,
+                "a_big",
+                0,
+                Some(10),
+                GenericOp::Put { value: "1".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                1,
+                "a_big",
+                11,
+                Some(20),
+                GenericOp::Put { value: "2".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                3,
+                1,
+                "a_big",
+                21,
+                Some(30),
+                GenericOp::Put { value: "3".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                4,
+                2,
+                "a_big",
+                31,
+                Some(40),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("3".into()),
+                }),
+            ),
+            mk_op(
+                5,
+                2,
+                "b_viol",
+                10,
+                Some(20),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("ghost".into()),
+                }),
+            ),
+        ];
+        match check_generic_linearizability_with_config(
+            &inconclusive_then_viol,
+            ModelKind::Kv,
+            &LinearizabilityConfig { max_nodes: 2 },
+        ) {
+            GenericLinearizabilityResult::Violation {
+                key,
+                coverage,
+                inconclusive_keys,
+                checks,
+                ..
+            } => {
+                assert_eq!(key, "b_viol");
+                assert_eq!(coverage, CheckCoverage::Partial);
+                assert_eq!(inconclusive_keys, vec!["a_big"]);
+                assert_eq!(checks.len(), 2);
+                assert!(matches!(
+                    checks[0].outcome,
+                    PartitionCheckOutcome::Inconclusive { .. }
+                ));
+                assert!(matches!(
+                    checks[1].outcome,
+                    PartitionCheckOutcome::Violation { .. }
+                ));
+            }
+            other => panic!("expected Violation with Partial coverage, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1440,13 +1761,19 @@ mod tests {
             parse_jsonl_history(buggy_raw).expect("sample_buggy_lock.jsonl must parse");
         match check_generic_linearizability(&buggy_ops, ModelKind::Lock) {
             GenericLinearizabilityResult::Violation {
-                key, involved_ops, ..
+                key,
+                involved_ops,
+                coverage,
+                inconclusive_keys,
+                ..
             } => {
                 assert_eq!(key, "lock:orders");
                 assert_eq!(involved_ops.len(), 5);
+                assert_eq!(coverage, CheckCoverage::Complete);
+                assert!(inconclusive_keys.is_empty());
             }
-            GenericLinearizabilityResult::Valid => {
-                panic!("sample_buggy_lock.jsonl must fail Lock linearizability");
+            other => {
+                panic!("sample_buggy_lock.jsonl must fail Lock linearizability, got {other:?}");
             }
         }
     }

@@ -33,3 +33,4 @@
 | T21 | DONE | Luna | 0 | P0 | no earlier ticket | [Establish the baseline and ticket rules](tickets/T21.md) |
 | T22 | DONE | Sol | 0 | P0 | T21 | [Specify versioned backend boundaries](tickets/T22.md) |
 | T23 | DONE | Sol | 0 | P0 | T22 | [Fail closed on unsuccessful proxy sessions](tickets/T23.md) |
+| T24 | DONE | Sol | 0 | P0 | T22 | [Separate proof, input failure and exhausted search](tickets/T24.md) |

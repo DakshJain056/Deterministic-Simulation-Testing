@@ -9,17 +9,18 @@ pub mod trace;
 
 pub use generic_models::{
     check_generic_linearizability, check_generic_linearizability_with_config, format_history_op,
-    parse_jsonl_history, GenericLinearizabilityResult, GenericOp, GenericResult, HistoryOp,
-    ModelKind,
+    parse_jsonl_history, validate_generic_history, GenericLinearizabilityResult, GenericOp,
+    GenericResult, HistoryOp, InvalidGenericHistory, ModelKind,
 };
 pub use history_shrinker::{shrink_history, shrink_history_with_config, HistoryShrinkResult};
 pub use linearizability::{
-    check_linearizability, check_linearizability_with_config, LinearizabilityConfig,
-    SingleKeyModel, DEFAULT_MAX_NODES,
+    check_linearizability, check_linearizability_with_config, validate_history, CheckCoverage,
+    InconclusiveSearch, InvalidHistoryError, KeyCheckSummary, LinearizabilityConfig,
+    LinearizabilityOutcome, PartitionCheckOutcome, SingleKeyModel, DEFAULT_MAX_NODES,
 };
 pub use raft_invariants::{NodeView, WhiteBoxOracle};
 pub use shrinker::{
-    bug_label, ddmin, run_with_oracles, shrink, shrink_with_config, ShrinkConfig, ShrinkResult,
-    DEFAULT_TRUNCATE_AFTER_VIOLATION_NS,
+    bug_label, ddmin, run_with_oracles, run_with_oracles_and_config, shrink, shrink_with_config,
+    RunOracleOutcome, ShrinkConfig, ShrinkError, ShrinkResult, DEFAULT_TRUNCATE_AFTER_VIOLATION_NS,
 };
 pub use trace::{describe_rpc, OracleObserver, TraceRecorder};
