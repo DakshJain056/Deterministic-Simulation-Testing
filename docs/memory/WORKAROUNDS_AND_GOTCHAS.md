@@ -154,3 +154,11 @@
 - **Symptom:** The worktree mechanical gate exited 101 because `cli_verify_valid_buggy_and_invalid_exit_codes` tried to read the KV fixture from the deleted T21 staging snapshot. It returned 2 instead of 0.
 - **Cause / recovery:** The reused target directory supplied a test binary with `env!("CARGO_MANIFEST_DIR")` compiled against the staged snapshot path. The fixture exists in the project. A fresh target directory rebuilds those binaries for the current checkout.
 - **Rule for Future Agents:** **Use separate fresh Cargo target directories for the worktree gate and the staged snapshot whenever tests embed checkout paths.**
+
+## GOTCHA-021: `/tmp` tmpfs Quota Exceeded & Workload Arg Rewriting in `proxy_cmd` Fixtures
+
+- **Ticket / Files:** T23 (`crates/chaos-proxy/src/nemesis.rs`, `crates/chaos-cli/src/proxy_cmd.rs`)
+- **Symptom:** (1) Full workspace `gate_ticket.sh` with `CARGO_TARGET_DIR` under `/tmp` failed with `Disk quota exceeded (os error 122)` because `/tmp` is a 3.8 GiB tmpfs (`203G` free on `/home`). (2) `stale_wrong_path` and `symlink_to_stale` test fixtures initially passed `stale_ops` (which equaled `run.ops_log`) as a workload argument, causing `resolve_workload_args` to rewrite the argument to `<run_dir>/ops.jsonl`. (3) Using `std::time::Instant` in `proxy_cmd::tests::assert_pid_reaped` tripped `clippy::disallowed-types` under `-D warnings`.
+- **Root Cause:** Unclean temp target placement exceeded tmpfs quota; test arguments intentionally equal to `run.ops_log` matched the `contracts_v2.md` rewrite rule; and `clippy.toml` forbids `std::time::Instant` in `chaos-cli` outside narrowly allowed wall-clock helpers.
+- **Fix / Workaround:** Place isolated Cargo target directories under `.git/ticket-evidence/TNN/` on `/home` (and remove them after verification), pass distinct paths (`wrong_hardcoded_ops.jsonl`, `symlink_target.jsonl`) in fixtures that simulate ignoring `CHAOS_OPS_LOG` or symlinking outside the run dir, and use a bounded `for _ in 0..200` sleep loop in `assert_pid_reaped`. Also quote paths when sourcing helper env files because the repo path contains spaces.
+- **Rule for Future Agents:** **Put isolated Cargo target dirs on `/home` (not `/tmp` tmpfs), quote repo paths in shell scripts, avoid `std::time::Instant` in tests, and keep negative `proxy-test` fixture paths distinct from `run.ops_log`.**

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -13,18 +14,23 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use crate::config::{ChaosSpec, NodeSpec, ProxyConfig, WorkloadSpec};
+use crate::config::{ChaosSpec, ConfigError, NodeSpec, ProxyConfig, RunMode, WorkloadSpec};
 use crate::proxy::{ProxyError, ProxyMesh};
 
 const NEMESIS_SEED_SALT: u64 = 0xD15E_A5E5_C4A0_5EED;
-const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const STARTUP_PROBE_INTERVAL: Duration = Duration::from_millis(25);
 const WORKLOAD_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
+const SESSION_OPS_LOG_NAME: &str = "ops.jsonl";
+
+/// Environment variable passing the exact run-owned `ops.jsonl` path to the workload.
+pub const OPS_LOG_ENV_VAR: &str = "CHAOS_OPS_LOG";
 
 static RUN_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum NemesisError {
+    #[error("invalid chaos config: {0}")]
+    InvalidConfig(#[from] ConfigError),
     #[error("failed to create run directory {path}: {source}")]
     CreateRunDir {
         path: String,
@@ -43,6 +49,68 @@ pub enum NemesisError {
         cmd: String,
         #[source]
         source: std::io::Error,
+    },
+    #[error("invalid listen_addr for node {node_id} ({addr:?}): {reason}")]
+    InvalidListenAddr {
+        node_id: u32,
+        addr: String,
+        reason: String,
+    },
+    #[error("node {node_id} exited before becoming ready ({status}); logs in {}", run_dir.display())]
+    NodeExitedDuringStartup {
+        node_id: u32,
+        status: String,
+        run_dir: PathBuf,
+    },
+    #[error("timed out after {timeout:?} waiting for node(s) {pending_nodes:?} to accept TCP connections; logs in {}", run_dir.display())]
+    StartupTimeout {
+        pending_nodes: Vec<u32>,
+        timeout: Duration,
+        run_dir: PathBuf,
+    },
+    #[error("failed to poll node {node_id} status: {source}; logs in {}", run_dir.display())]
+    WaitNode {
+        node_id: u32,
+        #[source]
+        source: std::io::Error,
+        run_dir: PathBuf,
+    },
+    #[error("workload exited with non-zero code {code} ({status}); logs in {}", run_dir.display())]
+    WorkloadExitedNonZero {
+        code: i32,
+        status: String,
+        run_dir: PathBuf,
+    },
+    #[error("workload terminated by signal {signal:?} ({status}); logs in {}", run_dir.display())]
+    WorkloadSignaled {
+        signal: Option<i32>,
+        status: String,
+        run_dir: PathBuf,
+    },
+    #[error("workload did not exit within {timeout:?} grace period and was terminated; logs in {}", run_dir.display())]
+    WorkloadTimedOut { timeout: Duration, run_dir: PathBuf },
+    #[error("failed to poll workload exit status: {source}; logs in {}", run_dir.display())]
+    WorkloadWait {
+        #[source]
+        source: std::io::Error,
+        run_dir: PathBuf,
+    },
+    #[error("workload terminal exit status was unavailable; logs in {}", run_dir.display())]
+    WorkloadStatusUnavailable { run_dir: PathBuf },
+    #[error("workload did not create fresh run-owned ops_log {}; logs in {}", path.display(), run_dir.display())]
+    MissingOpsLog { path: PathBuf, run_dir: PathBuf },
+    #[error("invalid run-owned ops_log {}: {reason}; logs in {}", path.display(), run_dir.display())]
+    InvalidOpsLogArtifact {
+        path: PathBuf,
+        reason: String,
+        run_dir: PathBuf,
+    },
+    #[error("failed to inspect ops_log {}: {source}; logs in {}", path.display(), run_dir.display())]
+    ReadOpsLog {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+        run_dir: PathBuf,
     },
     #[error("unknown node id {0}")]
     UnknownNode(u32),
@@ -89,6 +157,8 @@ impl NemesisAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionReport {
     pub run_dir: PathBuf,
+    pub mode: RunMode,
+    pub ops_log_path: Option<PathBuf>,
     pub node_count: usize,
     pub kills: u64,
     pub restarts: u64,
@@ -141,6 +211,36 @@ impl ManagedChild {
     }
 }
 
+/// Rewrites `{ops_log}` placeholders and exact `configured_ops_log` arguments
+/// so the workload writes directly to the fresh run-owned `ops_log_path`.
+pub fn resolve_workload_args(
+    args: &[String],
+    ops_log_path: &Path,
+    configured_ops_log: &str,
+) -> Vec<String> {
+    let target = ops_log_path.to_string_lossy();
+    args.iter()
+        .map(|arg| {
+            if arg == "{ops_log}" {
+                target.to_string()
+            } else if arg.contains("{ops_log}") {
+                arg.replace("{ops_log}", target.as_ref())
+            } else if !configured_ops_log.is_empty() && arg == configured_ops_log {
+                target.to_string()
+            } else if !configured_ops_log.is_empty() {
+                if let Some(prefix) = arg.strip_suffix(configured_ops_log) {
+                    if prefix.ends_with('=') {
+                        return format!("{prefix}{target}");
+                    }
+                }
+                arg.clone()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect()
+}
+
 /// RAII guard owning every spawned node and workload child process.
 ///
 /// Guarantees that every still-live child process is `SIGKILL`ed and reaped on
@@ -149,6 +249,7 @@ pub struct ProcessGuard {
     run_dir: PathBuf,
     children: BTreeMap<u32, ManagedChild>,
     workload: Option<ManagedChild>,
+    workload_exit_status: Option<ExitStatus>,
 }
 
 impl ProcessGuard {
@@ -161,6 +262,7 @@ impl ProcessGuard {
             run_dir,
             children: BTreeMap::new(),
             workload: None,
+            workload_exit_status: None,
         })
     }
 
@@ -173,7 +275,7 @@ impl ProcessGuard {
         self.kill_node(spec.id);
         let log_path = self.run_dir.join(format!("node-{}.log", spec.id));
         let label = format!("node {}", spec.id);
-        let child = spawn_logged(&label, &spec.cmd, &spec.args, &log_path)?;
+        let child = spawn_logged(&label, &spec.cmd, &spec.args, &[], &log_path)?;
         let managed = ManagedChild::new(child);
         let pid = managed.pid;
         self.children.insert(spec.id, managed);
@@ -181,9 +283,32 @@ impl ProcessGuard {
     }
 
     pub fn spawn_workload(&mut self, spec: &WorkloadSpec) -> Result<u32, NemesisError> {
+        self.spawn_workload_inner(&spec.cmd, &spec.args, &[])
+    }
+
+    /// Spawns a workload with `CHAOS_OPS_LOG` set and matching args rewritten to
+    /// the exact run-owned `ops_log_path`.
+    pub fn spawn_workload_for_session(
+        &mut self,
+        spec: &WorkloadSpec,
+        ops_log_path: &Path,
+        configured_ops_log: &str,
+    ) -> Result<u32, NemesisError> {
+        let resolved_args = resolve_workload_args(&spec.args, ops_log_path, configured_ops_log);
+        let env = [(OsStr::new(OPS_LOG_ENV_VAR), ops_log_path.as_os_str())];
+        self.spawn_workload_inner(&spec.cmd, &resolved_args, &env)
+    }
+
+    fn spawn_workload_inner(
+        &mut self,
+        cmd: &str,
+        args: &[String],
+        env: &[(&OsStr, &OsStr)],
+    ) -> Result<u32, NemesisError> {
         self.kill_workload();
+        self.workload_exit_status = None;
         let log_path = self.run_dir.join("workload.log");
-        let child = spawn_logged("workload", &spec.cmd, &spec.args, &log_path)?;
+        let child = spawn_logged("workload", cmd, args, env, &log_path)?;
         let managed = ManagedChild::new(child);
         let pid = managed.pid;
         self.workload = Some(managed);
@@ -211,32 +336,47 @@ impl ProcessGuard {
             .map(|m| m.pid)
     }
 
-    pub fn is_node_alive(&mut self, node_id: u32) -> bool {
+    pub fn check_node_exit(&mut self, node_id: u32) -> std::io::Result<Option<ExitStatus>> {
         let Some(managed) = self.children.get_mut(&node_id) else {
-            return false;
+            return Ok(None);
         };
         match managed.try_wait() {
-            Ok(None) => !managed.reaped,
-            Ok(Some(_)) | Err(_) => {
+            Ok(None) => Ok(None),
+            Ok(Some(status)) => {
                 self.children.remove(&node_id);
-                false
+                Ok(Some(status))
             }
+            Err(err) => Err(err),
         }
     }
 
+    pub fn is_node_alive(&mut self, node_id: u32) -> bool {
+        matches!(self.check_node_exit(node_id), Ok(None)) && self.node_pid(node_id).is_some()
+    }
+
+    /// Polls the workload child at most until its first terminal `ExitStatus`,
+    /// latching that status so repeated calls can never discard it.
     pub fn poll_workload(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        if let Some(status) = self.workload_exit_status {
+            return Ok(Some(status));
+        }
         let Some(managed) = self.workload.as_mut() else {
             return Ok(None);
         };
         let status = managed.try_wait()?;
-        if status.is_some() {
+        if let Some(status) = status {
+            self.workload_exit_status = Some(status);
             self.workload = None;
         }
         Ok(status)
     }
 
-    pub fn has_live_workload(&mut self) -> bool {
-        matches!(self.poll_workload(), Ok(None)) && self.workload.is_some()
+    pub fn workload_exit_status(&self) -> Option<ExitStatus> {
+        self.workload_exit_status
+    }
+
+    pub fn has_live_workload(&self) -> bool {
+        self.workload.as_ref().is_some_and(|m| !m.reaped)
     }
 
     /// Idempotently kills and reaps the workload first, then all node processes.
@@ -289,6 +429,16 @@ impl ProcessNemesis {
         self.guard.spawn_workload(spec)
     }
 
+    pub fn spawn_workload_for_session(
+        &mut self,
+        spec: &WorkloadSpec,
+        ops_log_path: &Path,
+        configured_ops_log: &str,
+    ) -> Result<u32, NemesisError> {
+        self.guard
+            .spawn_workload_for_session(spec, ops_log_path, configured_ops_log)
+    }
+
     pub fn kill_node(&mut self, node_id: u32) -> Option<u32> {
         self.guard.kill_node(node_id)
     }
@@ -314,6 +464,10 @@ impl ProcessNemesis {
         Ok(restarted)
     }
 
+    pub fn check_node_exit(&mut self, node_id: u32) -> std::io::Result<Option<ExitStatus>> {
+        self.guard.check_node_exit(node_id)
+    }
+
     pub fn any_node_exited(&mut self) -> bool {
         let ids: Vec<u32> = self.specs.keys().copied().collect();
         ids.into_iter().any(|id| !self.guard.is_node_alive(id))
@@ -323,7 +477,11 @@ impl ProcessNemesis {
         self.guard.poll_workload()
     }
 
-    pub fn has_live_workload(&mut self) -> bool {
+    pub fn workload_exit_status(&self) -> Option<ExitStatus> {
+        self.guard.workload_exit_status()
+    }
+
+    pub fn has_live_workload(&self) -> bool {
         self.guard.has_live_workload()
     }
 
@@ -430,20 +588,66 @@ pub fn run_session_blocking(cfg: &ProxyConfig) -> Result<SessionReport, NemesisE
 /// Guarantees RAII cleanup of all spawned child processes and proxy tasks on normal
 /// exit, error, panic unwinding, future cancellation, or `SIGINT`.
 pub async fn run_session(cfg: &ProxyConfig) -> Result<SessionReport, NemesisError> {
-    let seq = RUN_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let run_dir = std::env::temp_dir().join(format!(
-        "chaos-proxy-{}-seed{}-{seq}",
-        std::process::id(),
-        cfg.run.seed
-    ));
+    cfg.validate()?;
 
     let proxy = ProxyMesh::start(&cfg.nodes, &cfg.chaos, cfg.run.seed).await?;
-    let mut nemesis = ProcessNemesis::new(cfg.nodes.clone(), run_dir.clone())?;
+    let run_dir = match create_unique_run_dir(cfg.run.seed) {
+        Ok(dir) => dir,
+        Err(err) => {
+            proxy.stop().await;
+            return Err(err);
+        }
+    };
+    let session_ops_log = match cfg.run.mode {
+        RunMode::Verify => Some(run_dir.join(SESSION_OPS_LOG_NAME)),
+        RunMode::InfraOnly => None,
+    };
+
+    let mut nemesis = match ProcessNemesis::new(cfg.nodes.clone(), run_dir.clone()) {
+        Ok(n) => n,
+        Err(err) => {
+            proxy.stop().await;
+            return Err(err);
+        }
+    };
+
+    let result = run_session_inner(
+        cfg,
+        &proxy,
+        &mut nemesis,
+        &run_dir,
+        session_ops_log.as_deref(),
+    )
+    .await;
+
+    let dropped_connections = proxy.dropped_connections();
+    nemesis.kill_all();
+    proxy.stop().await;
+
+    let mut report = result?;
+    report.dropped_connections = dropped_connections;
+
+    if let Some(ops_path) = report.ops_log_path.as_deref() {
+        validate_fresh_ops_log(ops_path, &run_dir)?;
+    }
+
+    Ok(report)
+}
+
+async fn run_session_inner(
+    cfg: &ProxyConfig,
+    proxy: &ProxyMesh,
+    nemesis: &mut ProcessNemesis,
+    run_dir: &Path,
+    session_ops_log: Option<&Path>,
+) -> Result<SessionReport, NemesisError> {
     nemesis.spawn_all()?;
 
-    if let Some(workload) = &cfg.workload {
-        wait_for_nodes_ready(&cfg.nodes, &mut nemesis, STARTUP_PROBE_TIMEOUT).await;
-        nemesis.spawn_workload(workload)?;
+    let startup_timeout = Duration::from_millis(cfg.run.startup_timeout_ms);
+    wait_for_nodes_ready(&cfg.nodes, nemesis, startup_timeout, run_dir).await?;
+
+    if let (Some(workload), Some(ops_path)) = (&cfg.workload, session_ops_log) {
+        nemesis.spawn_workload_for_session(workload, ops_path, &cfg.run.ops_log)?;
     }
 
     let node_ids: Vec<u32> = cfg.nodes.iter().map(|n| n.id).collect();
@@ -456,18 +660,20 @@ pub async fn run_session(cfg: &ProxyConfig) -> Result<SessionReport, NemesisErro
     let mut restarts = 0u64;
     let mut isolations = 0u64;
     let mut blackholes = 0u64;
-    let mut workload_exit_code = None;
+    let mut workload_terminal_status: Option<ExitStatus> = None;
 
     for ev in schedule {
         let target = start + Duration::from_millis(ev.at_ms);
         if target > Instant::now() {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    nemesis.kill_all();
-                    proxy.shutdown();
-                    return Err(NemesisError::Interrupted);
-                }
+                _ = tokio::signal::ctrl_c() => return Err(NemesisError::Interrupted),
                 _ = tokio::time::sleep_until(target) => {}
+            }
+        }
+        if session_ops_log.is_some() && workload_terminal_status.is_none() {
+            if let Some(status) = poll_workload_once(nemesis, run_dir)? {
+                classify_workload_status(status, run_dir)?;
+                workload_terminal_status = Some(status);
             }
         }
         match ev.action {
@@ -504,92 +710,280 @@ pub async fn run_session(cfg: &ProxyConfig) -> Result<SessionReport, NemesisErro
     // Hold the final heal window until `duration_secs` elapses (or Ctrl-C).
     if total_deadline > Instant::now() {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                nemesis.kill_all();
-                proxy.shutdown();
-                return Err(NemesisError::Interrupted);
-            }
+            _ = tokio::signal::ctrl_c() => return Err(NemesisError::Interrupted),
             _ = tokio::time::sleep_until(total_deadline) => {}
         }
     }
 
-    // Give a running workload a bounded grace period to flush `ops_log` and exit.
-    if cfg.workload.is_some() {
-        let grace_deadline = Instant::now() + WORKLOAD_GRACE_TIMEOUT;
-        loop {
-            match nemesis.poll_workload() {
-                Ok(Some(status)) => {
-                    workload_exit_code = status.code();
+    let workload_exit_code = if session_ops_log.is_some() {
+        if workload_terminal_status.is_none() {
+            let grace_deadline = Instant::now() + WORKLOAD_GRACE_TIMEOUT;
+            loop {
+                if let Some(status) = poll_workload_once(nemesis, run_dir)? {
+                    workload_terminal_status = Some(status);
                     break;
                 }
-                Ok(None) => {
-                    if !nemesis.has_live_workload() {
-                        break;
-                    }
+                if Instant::now() >= grace_deadline {
+                    return Err(NemesisError::WorkloadTimedOut {
+                        timeout: WORKLOAD_GRACE_TIMEOUT,
+                        run_dir: run_dir.to_path_buf(),
+                    });
                 }
-                Err(_) => break,
-            }
-            if Instant::now() >= grace_deadline {
-                break;
-            }
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    nemesis.kill_all();
-                    proxy.shutdown();
-                    return Err(NemesisError::Interrupted);
+                let sleep_until = (Instant::now() + Duration::from_millis(25)).min(grace_deadline);
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => return Err(NemesisError::Interrupted),
+                    _ = tokio::time::sleep_until(sleep_until) => {}
                 }
-                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
             }
         }
-    }
-
-    let dropped_connections = proxy.dropped_connections();
-    nemesis.kill_all();
-    proxy.stop().await;
+        let Some(status) = workload_terminal_status else {
+            return Err(NemesisError::WorkloadStatusUnavailable {
+                run_dir: run_dir.to_path_buf(),
+            });
+        };
+        classify_workload_status(status, run_dir)?;
+        status.code()
+    } else {
+        None
+    };
 
     Ok(SessionReport {
-        run_dir,
+        run_dir: run_dir.to_path_buf(),
+        mode: cfg.run.mode,
+        ops_log_path: session_ops_log.map(Path::to_path_buf),
         node_count: cfg.nodes.len(),
         kills,
         restarts,
         isolations,
         blackholes,
-        dropped_connections,
+        dropped_connections: 0,
         workload_exit_code,
     })
 }
 
-async fn wait_for_nodes_ready(nodes: &[NodeSpec], nemesis: &mut ProcessNemesis, timeout: Duration) {
-    let addrs: Vec<SocketAddr> = nodes
-        .iter()
-        .filter_map(|n| n.listen_addr.parse().ok())
-        .collect();
-    if addrs.is_empty() {
-        return;
-    }
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if nemesis.any_node_exited() {
-            return;
-        }
-        let mut all_ready = true;
-        for addr in &addrs {
-            if TcpStream::connect(*addr).await.is_err() {
-                all_ready = false;
-                break;
+fn create_unique_run_dir(seed: u64) -> Result<PathBuf, NemesisError> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = RUN_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("chaos-proxy-{pid}-seed{seed}-{seq}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
+                }
+                return Ok(fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(NemesisError::CreateRunDir {
+                    path: candidate.display().to_string(),
+                    source,
+                });
             }
         }
-        if all_ready {
-            return;
-        }
-        tokio::time::sleep(STARTUP_PROBE_INTERVAL).await;
     }
+    Err(NemesisError::CreateRunDir {
+        path: base.display().to_string(),
+        source: std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "exhausted attempts to create a unique run directory",
+        ),
+    })
+}
+
+fn poll_workload_once(
+    nemesis: &mut ProcessNemesis,
+    run_dir: &Path,
+) -> Result<Option<ExitStatus>, NemesisError> {
+    match nemesis.poll_workload() {
+        Ok(Some(status)) => Ok(Some(status)),
+        Ok(None) => {
+            if !nemesis.has_live_workload() {
+                return Err(NemesisError::WorkloadStatusUnavailable {
+                    run_dir: run_dir.to_path_buf(),
+                });
+            }
+            Ok(None)
+        }
+        Err(source) => Err(NemesisError::WorkloadWait {
+            source,
+            run_dir: run_dir.to_path_buf(),
+        }),
+    }
+}
+
+fn classify_workload_status(status: ExitStatus, run_dir: &Path) -> Result<(), NemesisError> {
+    if status.success() {
+        return Ok(());
+    }
+    if let Some(code) = status.code() {
+        return Err(NemesisError::WorkloadExitedNonZero {
+            code,
+            status: status.to_string(),
+            run_dir: run_dir.to_path_buf(),
+        });
+    }
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+
+    Err(NemesisError::WorkloadSignaled {
+        signal,
+        status: status.to_string(),
+        run_dir: run_dir.to_path_buf(),
+    })
+}
+
+fn validate_fresh_ops_log(path: &Path, run_dir: &Path) -> Result<(), NemesisError> {
+    let meta = fs::symlink_metadata(path).map_err(|source| {
+        if source.kind() == ErrorKind::NotFound {
+            NemesisError::MissingOpsLog {
+                path: path.to_path_buf(),
+                run_dir: run_dir.to_path_buf(),
+            }
+        } else {
+            NemesisError::ReadOpsLog {
+                path: path.to_path_buf(),
+                source,
+                run_dir: run_dir.to_path_buf(),
+            }
+        }
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(NemesisError::InvalidOpsLogArtifact {
+            path: path.to_path_buf(),
+            reason: "expected a regular run-owned file (symlinks and special files are rejected)"
+                .into(),
+            run_dir: run_dir.to_path_buf(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(NemesisError::InvalidOpsLogArtifact {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "expected a unique run-owned file, found {} hard links",
+                    meta.nlink()
+                ),
+                run_dir: run_dir.to_path_buf(),
+            });
+        }
+    }
+    if meta.len() == 0 {
+        return Err(NemesisError::InvalidOpsLogArtifact {
+            path: path.to_path_buf(),
+            reason: "file is empty (0 bytes)".into(),
+            run_dir: run_dir.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+async fn wait_for_nodes_ready(
+    nodes: &[NodeSpec],
+    nemesis: &mut ProcessNemesis,
+    timeout: Duration,
+    run_dir: &Path,
+) -> Result<(), NemesisError> {
+    let mut targets = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let addr: SocketAddr =
+            node.listen_addr
+                .parse()
+                .map_err(|err: std::net::AddrParseError| NemesisError::InvalidListenAddr {
+                    node_id: node.id,
+                    addr: node.listen_addr.clone(),
+                    reason: err.to_string(),
+                })?;
+        targets.push((node.id, addr));
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        check_startup_node_exits(&targets, nemesis, run_dir)?;
+
+        let mut pending = Vec::new();
+        for &(node_id, addr) in &targets {
+            if Instant::now() >= deadline {
+                pending.push(node_id);
+                continue;
+            }
+            let connect = tokio::select! {
+                _ = tokio::signal::ctrl_c() => return Err(NemesisError::Interrupted),
+                res = tokio::time::timeout_at(deadline, TcpStream::connect(addr)) => res,
+            };
+            match connect {
+                Ok(Ok(_stream)) => {}
+                Ok(Err(_)) | Err(_) => pending.push(node_id),
+            }
+        }
+
+        // Re-check node exits after probing so a node that bound and immediately exited
+        // reports its exit status rather than appearing ready or timing out.
+        check_startup_node_exits(&targets, nemesis, run_dir)?;
+
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(NemesisError::StartupTimeout {
+                pending_nodes: pending,
+                timeout,
+                run_dir: run_dir.to_path_buf(),
+            });
+        }
+        let sleep_until = (Instant::now() + STARTUP_PROBE_INTERVAL).min(deadline);
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Err(NemesisError::Interrupted),
+            _ = tokio::time::sleep_until(sleep_until) => {}
+        }
+    }
+}
+
+fn check_startup_node_exits(
+    targets: &[(u32, SocketAddr)],
+    nemesis: &mut ProcessNemesis,
+    run_dir: &Path,
+) -> Result<(), NemesisError> {
+    for &(node_id, _) in targets {
+        if let Some(status) = nemesis.check_node_exit(node_id).map_err(|source| {
+            NemesisError::WaitNode {
+                node_id,
+                source,
+                run_dir: run_dir.to_path_buf(),
+            }
+        })? {
+            return Err(NemesisError::NodeExitedDuringStartup {
+                node_id,
+                status: status.to_string(),
+                run_dir: run_dir.to_path_buf(),
+            });
+        }
+        if nemesis.node_pid(node_id).is_none() {
+            return Err(NemesisError::NodeExitedDuringStartup {
+                node_id,
+                status: "process missing".to_string(),
+                run_dir: run_dir.to_path_buf(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn spawn_logged(
     label: &str,
     cmd: &str,
     args: &[String],
+    env: &[(&OsStr, &OsStr)],
     log_path: &Path,
 ) -> Result<Child, NemesisError> {
     let mut log_file = OpenOptions::new()
@@ -612,6 +1006,9 @@ fn spawn_logged(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(stderr_file));
+    for (key, value) in env {
+        command.env(key, value);
+    }
 
     command.spawn().map_err(|source| NemesisError::Spawn {
         label: label.to_string(),
@@ -775,6 +1172,105 @@ mod tests {
 
         let pid = spawned_pid.lock().unwrap().expect("pid recorded");
         assert!(wait_until_gone(pid), "child PID {pid} leaked across panic");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_workload_args_rewrites_placeholder_and_configured_path() {
+        let target = Path::new("/tmp/run-1/ops.jsonl");
+        let args = vec![
+            "client.py".to_string(),
+            "--out".to_string(),
+            "proxy-ops.jsonl".to_string(),
+            "--alt={ops_log}".to_string(),
+            "--eq=proxy-ops.jsonl".to_string(),
+            "{ops_log}".to_string(),
+            "unchanged-arg".to_string(),
+        ];
+        assert_eq!(
+            resolve_workload_args(&args, target, "proxy-ops.jsonl"),
+            vec![
+                "client.py",
+                "--out",
+                "/tmp/run-1/ops.jsonl",
+                "--alt=/tmp/run-1/ops.jsonl",
+                "--eq=/tmp/run-1/ops.jsonl",
+                "/tmp/run-1/ops.jsonl",
+                "unchanged-arg",
+            ]
+        );
+    }
+
+    #[test]
+    fn process_guard_latches_single_terminal_workload_status() {
+        let dir = unique_test_dir("single_status");
+        let mut guard = ProcessGuard::new(dir.clone()).expect("create guard");
+        guard
+            .spawn_workload(&WorkloadSpec {
+                cmd: "sh".to_string(),
+                args: vec!["-c".to_string(), "exit 7".to_string()],
+            })
+            .expect("spawn workload");
+
+        let mut observed = None;
+        for _ in 0..200 {
+            if let Some(status) = guard.poll_workload().expect("poll workload") {
+                observed = Some(status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = observed.expect("workload exit status must be collected");
+        assert_eq!(status.code(), Some(7));
+        assert!(!guard.has_live_workload());
+        assert_eq!(guard.workload_exit_status().and_then(|s| s.code()), Some(7));
+        assert_eq!(
+            guard
+                .poll_workload()
+                .expect("repeated poll returns latched status")
+                .and_then(|s| s.code()),
+            Some(7)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_fresh_ops_log_rejects_missing_empty_symlink_and_hardlink() {
+        let dir = unique_test_dir("artifact_validation");
+        fs::create_dir_all(&dir).expect("create dir");
+        let missing = dir.join("missing.jsonl");
+        assert!(matches!(
+            validate_fresh_ops_log(&missing, &dir),
+            Err(NemesisError::MissingOpsLog { .. })
+        ));
+
+        let empty = dir.join("empty.jsonl");
+        fs::write(&empty, "").expect("write empty");
+        assert!(matches!(
+            validate_fresh_ops_log(&empty, &dir),
+            Err(NemesisError::InvalidOpsLogArtifact { .. })
+        ));
+
+        let stale = dir.join("stale.jsonl");
+        fs::write(&stale, "{}\n").expect("write stale");
+        assert!(validate_fresh_ops_log(&stale, &dir).is_ok());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("symlink.jsonl");
+            std::os::unix::fs::symlink(&stale, &link).expect("create symlink");
+            assert!(matches!(
+                validate_fresh_ops_log(&link, &dir),
+                Err(NemesisError::InvalidOpsLogArtifact { .. })
+            ));
+
+            let hard = dir.join("hardlink.jsonl");
+            fs::hard_link(&stale, &hard).expect("create hardlink");
+            assert!(matches!(
+                validate_fresh_ops_log(&hard, &dir),
+                Err(NemesisError::InvalidOpsLogArtifact { .. })
+            ));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

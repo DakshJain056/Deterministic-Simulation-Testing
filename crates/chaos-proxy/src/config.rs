@@ -6,8 +6,26 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Default timeout for waiting until every configured node accepts TCP connections.
+pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 1500;
+
 fn default_ops_log() -> String {
     "proxy-ops.jsonl".to_string()
+}
+
+fn default_startup_timeout_ms() -> u64 {
+    DEFAULT_STARTUP_TIMEOUT_MS
+}
+
+/// Execution mode for a proxy chaos session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunMode {
+    /// Full verification session: requires `[workload]` and verifies fresh run-owned output.
+    #[default]
+    Verify,
+    /// Explicit infrastructure-only session: forbids `[workload]` and skips verification.
+    InfraOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,6 +47,10 @@ pub struct RunConfig {
     pub html_report: Option<String>,
     #[serde(default = "default_ops_log")]
     pub ops_log: String,
+    #[serde(default)]
+    pub mode: RunMode,
+    #[serde(default = "default_startup_timeout_ms")]
+    pub startup_timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,10 +138,32 @@ impl ProxyConfig {
         if self.run.model.trim().is_empty() {
             return Err(ConfigError::Validation("run.model must be non-empty".into()));
         }
-        if self.run.ops_log.trim().is_empty() {
+        if self.run.ops_log.trim().is_empty()
+            || self.run.ops_log.ends_with('/')
+            || self.run.ops_log.ends_with('\\')
+            || Path::new(&self.run.ops_log).file_name().is_none()
+        {
             return Err(ConfigError::Validation(
-                "run.ops_log must be non-empty".into(),
+                "run.ops_log must be a non-empty file path".into(),
             ));
+        }
+        if self.run.startup_timeout_ms == 0 {
+            return Err(ConfigError::Validation(
+                "run.startup_timeout_ms must be > 0".into(),
+            ));
+        }
+        match (self.run.mode, &self.workload) {
+            (RunMode::Verify, None) => {
+                return Err(ConfigError::Validation(
+                    "run.mode = \"verify\" requires a [workload] section (or set run.mode = \"infra-only\" for an explicit infrastructure-only run)".into(),
+                ));
+            }
+            (RunMode::InfraOnly, Some(_)) => {
+                return Err(ConfigError::Validation(
+                    "run.mode = \"infra-only\" cannot be combined with a [workload] section".into(),
+                ));
+            }
+            (RunMode::Verify, Some(_)) | (RunMode::InfraOnly, None) => {}
         }
         if self.nodes.is_empty() {
             return Err(ConfigError::Validation(
@@ -235,6 +279,8 @@ args = ["scripts/my_client.py", "--out", "proxy-ops.jsonl"]
         assert!(cfg.run.shrink);
         assert_eq!(cfg.run.html_report.as_deref(), Some("chaos-report.html"));
         assert_eq!(cfg.run.ops_log, "proxy-ops.jsonl");
+        assert_eq!(cfg.run.mode, RunMode::Verify);
+        assert_eq!(cfg.run.startup_timeout_ms, DEFAULT_STARTUP_TIMEOUT_MS);
         assert_eq!(cfg.nodes.len(), 1);
         assert_eq!(cfg.nodes[0].id, 0);
         assert_eq!(cfg.nodes[0].listen_addr, "127.0.0.1:19100");
@@ -271,5 +317,58 @@ args = ["scripts/my_client.py", "--out", "proxy-ops.jsonl"]
             "{CONTRACTS_V2_SAMPLE}\n[[nodes]]\nid = 1\nlisten_addr = \"127.0.0.1:19101\"\nproxy_addr = \"127.0.0.1:19000\"\ncmd = \"true\"\n"
         );
         assert!(ProxyConfig::from_toml_str(&dup_proxy).is_err());
+    }
+
+    #[test]
+    fn distinguishes_verify_and_infra_only_modes_and_validates_startup_timeout() {
+        let without_workload = CONTRACTS_V2_SAMPLE
+            .split("[workload]")
+            .next()
+            .expect("workload section");
+        assert!(
+            ProxyConfig::from_toml_str(without_workload).is_err(),
+            "default verify mode must require [workload]"
+        );
+
+        let infra_only = without_workload.replace(
+            "ops_log = \"proxy-ops.jsonl\"",
+            "ops_log = \"proxy-ops.jsonl\"\nmode = \"infra-only\"\nstartup_timeout_ms = 250",
+        );
+        let parsed = ProxyConfig::from_toml_str(&infra_only).expect("valid infra-only config");
+        assert_eq!(parsed.run.mode, RunMode::InfraOnly);
+        assert_eq!(parsed.run.startup_timeout_ms, 250);
+        assert!(parsed.workload.is_none());
+
+        let infra_with_workload = CONTRACTS_V2_SAMPLE.replace(
+            "ops_log = \"proxy-ops.jsonl\"",
+            "ops_log = \"proxy-ops.jsonl\"\nmode = \"infra-only\"",
+        );
+        assert!(
+            ProxyConfig::from_toml_str(&infra_with_workload).is_err(),
+            "infra-only mode must reject [workload]"
+        );
+
+        let bad_mode = CONTRACTS_V2_SAMPLE.replace(
+            "ops_log = \"proxy-ops.jsonl\"",
+            "ops_log = \"proxy-ops.jsonl\"\nmode = \"skip\"",
+        );
+        assert!(ProxyConfig::from_toml_str(&bad_mode).is_err());
+
+        let zero_timeout = CONTRACTS_V2_SAMPLE.replace(
+            "ops_log = \"proxy-ops.jsonl\"",
+            "ops_log = \"proxy-ops.jsonl\"\nstartup_timeout_ms = 0",
+        );
+        assert!(ProxyConfig::from_toml_str(&zero_timeout).is_err());
+
+        for bad_ops_log in ["/", ".", "..", "dir/"] {
+            let bad = CONTRACTS_V2_SAMPLE.replace(
+                "ops_log = \"proxy-ops.jsonl\"",
+                &format!("ops_log = \"{bad_ops_log}\""),
+            );
+            assert!(
+                ProxyConfig::from_toml_str(&bad).is_err(),
+                "expected invalid ops_log {bad_ops_log:?} to be rejected"
+            );
+        }
     }
 }
