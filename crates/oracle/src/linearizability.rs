@@ -363,12 +363,22 @@ fn minimize_conflict(ops: &[OpRecord]) -> Vec<OpRecord> {
         return ops.to_vec();
     }
 
-    // First narrow to the earliest failing prefix sorted by completion time.
+    // First narrow to the earliest failing completion cutoff while keeping all indeterminate
+    // writes invoked at or before that cutoff (since they are sorted to the tail at u64::MAX).
     let mut active = ops.to_vec();
     for len in 1..=ops.len() {
-        let prefix = &ops[..len];
-        if verify_prepared_ops(prefix, MINIMIZE_TRIAL_MAX_NODES) == SearchOutcome::NotLinearizable {
-            active = prefix.to_vec();
+        let Some(cutoff_ns) = ops[len - 1].complete_ns else {
+            break;
+        };
+        let mut prefix = Vec::with_capacity(len);
+        prefix.extend_from_slice(&ops[..len]);
+        for op in ops.iter().skip(len) {
+            if op.complete_ns.is_none() && op.invoke_ns <= cutoff_ns {
+                prefix.push(op.clone());
+            }
+        }
+        if verify_prepared_ops(&prefix, MINIMIZE_TRIAL_MAX_NODES) == SearchOutcome::NotLinearizable {
+            active = prefix;
             break;
         }
     }
@@ -683,5 +693,46 @@ mod tests {
             ),
         ];
         assert_eq!(check_linearizability(&history), Ok(()));
+    }
+
+    #[test]
+    fn minimize_conflict_preserves_indeterminate_write_within_prefix_cutoff() {
+        // Mirrors seed=52: op=36 is an indeterminate Put invoked before op=40 completes,
+        // while the true violation occurs later at op=86 (self-observing duplicate CAS).
+        let history = vec![
+            cas_op(
+                21,
+                "k0",
+                None,
+                "c21",
+                100,
+                Some(150),
+                Some((true, Some("c21"))),
+            ),
+            put_op(36, "k0", "v36", 200, None),
+            cas_op(
+                40,
+                "k0",
+                None,
+                "c40",
+                250,
+                Some(300),
+                Some((false, Some("v36"))),
+            ),
+            put_op(70, "k0", "v70", 400, Some(450)),
+            cas_op(
+                86,
+                "k0",
+                Some("v70"),
+                "c86",
+                500,
+                Some(600),
+                Some((false, Some("c86"))),
+            ),
+        ];
+        let err = check_linearizability(&history).expect_err("op=86 must fail linearizability");
+        assert_eq!(err.timestamp_ns, 600, "unexpected msg: {}", err.message);
+        assert!(err.message.contains("op=86"), "msg: {}", err.message);
+        assert!(!err.message.contains("op=40"), "msg: {}", err.message);
     }
 }

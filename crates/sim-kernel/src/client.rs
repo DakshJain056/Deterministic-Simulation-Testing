@@ -22,10 +22,10 @@ pub enum ClientAction {
         cmd: KvCommand,
         delay_ns: u64,
     },
-    /// Schedule a timeout check for `(client_id, req_id)` after `timeout_ns`.
+    /// Schedule a timeout check for `(client_id, timeout_id)` after `timeout_ns`.
     ScheduleTimeout {
         client_id: u64,
-        req_id: u64,
+        timeout_id: u64,
         delay_ns: u64,
     },
     /// Schedule the next think-time wakeup for `client_id`.
@@ -46,6 +46,7 @@ pub struct ClientOpEvent {
 struct InFlightOp {
     op_id: u64,
     req_id: u64,
+    timeout_id: u64,
     key: String,
     cmd: KvCommand,
     target: NodeId,
@@ -66,6 +67,7 @@ pub struct ClientWorkload {
     keys: Vec<String>,
     next_op_id: u64,
     next_req_id: u64,
+    next_timeout_id: u64,
     leader_hint: Option<NodeId>,
     last_known_values: BTreeMap<String, String>,
     in_flight: BTreeMap<u64, InFlightOp>,
@@ -86,6 +88,7 @@ impl ClientWorkload {
             keys: DEFAULT_KEYS.iter().map(|k| (*k).to_string()).collect(),
             next_op_id: 1,
             next_req_id: 1,
+            next_timeout_id: 1,
             leader_hint: None,
             last_known_values: BTreeMap::new(),
             in_flight: BTreeMap::new(),
@@ -135,6 +138,8 @@ impl ClientWorkload {
         self.next_op_id += 1;
         let req_id = self.next_req_id;
         self.next_req_id += 1;
+        let timeout_id = self.next_timeout_id;
+        self.next_timeout_id += 1;
 
         let (key, cmd) = self.generate_cmd(op_id, rng);
         let target = self
@@ -159,6 +164,7 @@ impl ClientWorkload {
             InFlightOp {
                 op_id,
                 req_id,
+                timeout_id,
                 key,
                 cmd: cmd.clone(),
                 target,
@@ -178,7 +184,7 @@ impl ClientWorkload {
             },
             ClientAction::ScheduleTimeout {
                 client_id,
-                req_id,
+                timeout_id,
                 delay_ns: self.timeout_ns,
             },
         ]
@@ -225,21 +231,22 @@ impl ClientWorkload {
                 return (None, self.maybe_schedule_think(client_id, rng));
             }
 
-            let new_req_id = self.next_req_id;
-            self.next_req_id += 1;
+            // Keep req_id stable across retries of the same logical op_id so Raft deduplicates writes (GOTCHA-010).
+            let new_timeout_id = self.next_timeout_id;
+            self.next_timeout_id += 1;
             let remaining_ns = active.deadline_ns.saturating_sub(now_ns).max(1);
             let retry_delay = NOT_LEADER_RETRY_DELAY_NS.min(remaining_ns);
 
             if let Some(slot) = self.in_flight.get_mut(&client_id) {
-                slot.req_id = new_req_id;
+                slot.timeout_id = new_timeout_id;
                 slot.target = next_target;
             }
-            self.req_to_client.insert(new_req_id, client_id);
+            self.req_to_client.insert(active.req_id, client_id);
 
             let actions = vec![
                 ClientAction::SendRequest {
                     target: next_target,
-                    req_id: new_req_id,
+                    req_id: active.req_id,
                     op_id: active.op_id,
                     client_id,
                     cmd: active.cmd,
@@ -247,7 +254,7 @@ impl ClientWorkload {
                 },
                 ClientAction::ScheduleTimeout {
                     client_id,
-                    req_id: new_req_id,
+                    timeout_id: new_timeout_id,
                     delay_ns: remaining_ns,
                 },
             ];
@@ -281,18 +288,18 @@ impl ClientWorkload {
     pub fn on_timeout(
         &mut self,
         client_id: u64,
-        req_id: u64,
+        timeout_id: u64,
         rng: &mut ChaCha8Rng,
     ) -> (Option<ClientOpEvent>, Vec<ClientAction>) {
         let Some(active) = self.in_flight.get(&client_id).cloned() else {
             return (None, Vec::new());
         };
-        if active.req_id != req_id {
+        if active.timeout_id != timeout_id {
             return (None, Vec::new());
         }
 
         self.in_flight.remove(&client_id);
-        self.req_to_client.remove(&req_id);
+        self.req_to_client.remove(&active.req_id);
         if self.leader_hint == Some(active.target) {
             self.leader_hint = None;
         }

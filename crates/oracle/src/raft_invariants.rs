@@ -49,6 +49,10 @@ pub struct WhiteBoxOracle {
     pub applied_entries: BTreeMap<LogIndex, KvCommand>,
     /// High-water mark already validated per node to avoid re-scanning unchanged prefixes.
     checked_applied: BTreeMap<NodeId, LogIndex>,
+    /// Last `RaftLog::version()` verified per live node during `check_step`.
+    last_log_versions: BTreeMap<NodeId, u64>,
+    /// Last `RaftLog::version()` verified per `(term, leader_id)` during `check_step`.
+    last_leader_versions: BTreeMap<(Term, NodeId), u64>,
 }
 
 impl WhiteBoxOracle {
@@ -57,19 +61,69 @@ impl WhiteBoxOracle {
         Self::default()
     }
 
+    /// Invalidates cached log-version checks for `node_id` (call on crash or restart).
+    pub fn invalidate_node(&mut self, node_id: NodeId) {
+        self.last_log_versions.remove(&node_id);
+        self.last_leader_versions.retain(|&(_, id), _| id != node_id);
+    }
+
     /// Runs all 4 white-box Raft invariants over all non-crashed nodes in `nodes`.
+    ///
+    /// Uses `RaftLog::version()` to skip redundant `LeaderAppendOnly` and `LogMatching`
+    /// scans when a node's log has not mutated since the previous step.
     pub fn check_step(
         &mut self,
         timestamp_ns: u64,
         nodes: &[RaftNode],
         crashed: &BTreeSet<NodeId>,
     ) -> Result<(), ViolationReport> {
-        let live: Vec<NodeView<'_>> = nodes
-            .iter()
-            .filter(|n| !crashed.contains(&n.id))
-            .map(NodeView::from_raft_node)
-            .collect();
-        self.check_views(timestamp_ns, &live)
+        let mut live = Vec::with_capacity(nodes.len());
+        let mut versions = Vec::with_capacity(nodes.len());
+        let mut changed_ids = BTreeSet::new();
+
+        for node in nodes {
+            if crashed.contains(&node.id) {
+                continue;
+            }
+            let ver = node.log.version();
+            if self.last_log_versions.get(&node.id) != Some(&ver) {
+                changed_ids.insert(node.id);
+            }
+            live.push(NodeView::from_raft_node(node));
+            versions.push((node.id, ver));
+        }
+
+        self.check_election_safety(timestamp_ns, &live)?;
+
+        for (view, &(_, ver)) in live.iter().zip(versions.iter()) {
+            if view.role != Role::Leader {
+                continue;
+            }
+            let key = (view.current_term, view.id);
+            if self.last_leader_versions.get(&key) == Some(&ver) {
+                continue;
+            }
+            self.check_leader_append_only(timestamp_ns, std::slice::from_ref(view))?;
+            self.last_leader_versions.insert(key, ver);
+        }
+
+        if !changed_ids.is_empty() {
+            for i in 0..live.len() {
+                let a = &live[i];
+                for b in &live[i + 1..] {
+                    if !changed_ids.contains(&a.id) && !changed_ids.contains(&b.id) {
+                        continue;
+                    }
+                    self.check_log_matching_pair(timestamp_ns, a, b)?;
+                }
+            }
+            for (id, ver) in versions {
+                self.last_log_versions.insert(id, ver);
+            }
+        }
+
+        self.check_state_machine_safety(timestamp_ns, &live)?;
+        Ok(())
     }
 
     /// Runs all 4 white-box Raft invariants over a slice of live [`NodeView`]s.
@@ -177,40 +231,50 @@ impl WhiteBoxOracle {
         for i in 0..live_nodes.len() {
             let a = &live_nodes[i];
             for b in &live_nodes[i + 1..] {
-                let shared_len = a.log.len().min(b.log.len());
-                let mut first_mismatch: Option<usize> = None;
-                for pos in 0..shared_len {
-                    if a.log[pos] != b.log[pos] {
-                        first_mismatch = Some(pos);
-                        break;
-                    }
-                }
-                let Some(mismatch_pos) = first_mismatch else {
-                    continue;
-                };
-                // Any later index sharing the same term proves prefixes diverged prior to it.
-                for pos in (mismatch_pos + 1)..shared_len {
-                    if a.log[pos].term == b.log[pos].term {
-                        let matching_idx = a.log[pos].index;
-                        let mismatch_idx = a.log[mismatch_pos].index;
-                        return Err(ViolationReport {
-                            timestamp_ns,
-                            oracle: "LogMatching".into(),
-                            message: format!(
-                                "Nodes {} and {} share term {} at index {} but diverge at index {} (term={} {:?} vs term={} {:?})",
-                                a.id,
-                                b.id,
-                                a.log[pos].term,
-                                matching_idx,
-                                mismatch_idx,
-                                a.log[mismatch_pos].term,
-                                a.log[mismatch_pos].cmd,
-                                b.log[mismatch_pos].term,
-                                b.log[mismatch_pos].cmd
-                            ),
-                        });
-                    }
-                }
+                self.check_log_matching_pair(timestamp_ns, a, b)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_log_matching_pair(
+        &self,
+        timestamp_ns: u64,
+        a: &NodeView<'_>,
+        b: &NodeView<'_>,
+    ) -> Result<(), ViolationReport> {
+        let shared_len = a.log.len().min(b.log.len());
+        let mut first_mismatch: Option<usize> = None;
+        for pos in 0..shared_len {
+            if a.log[pos] != b.log[pos] {
+                first_mismatch = Some(pos);
+                break;
+            }
+        }
+        let Some(mismatch_pos) = first_mismatch else {
+            return Ok(());
+        };
+        // Any later index sharing the same term proves prefixes diverged prior to it.
+        for pos in (mismatch_pos + 1)..shared_len {
+            if a.log[pos].term == b.log[pos].term {
+                let matching_idx = a.log[pos].index;
+                let mismatch_idx = a.log[mismatch_pos].index;
+                return Err(ViolationReport {
+                    timestamp_ns,
+                    oracle: "LogMatching".into(),
+                    message: format!(
+                        "Nodes {} and {} share term {} at index {} but diverge at index {} (term={} {:?} vs term={} {:?})",
+                        a.id,
+                        b.id,
+                        a.log[pos].term,
+                        matching_idx,
+                        mismatch_idx,
+                        a.log[mismatch_pos].term,
+                        a.log[mismatch_pos].cmd,
+                        b.log[mismatch_pos].term,
+                        b.log[mismatch_pos].cmd
+                    ),
+                });
             }
         }
         Ok(())

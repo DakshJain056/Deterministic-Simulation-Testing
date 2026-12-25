@@ -17,4 +17,4 @@
 | `T10` | Phase 5 | `chaos-cli` | Helium | DONE | `rayon` fuzz/replay/shrink/mutation CLI (6 + 18 + 17 + 10 + 1 passed; determinism hash match; `GOTCHA-010` flagged) |
 | `T11` | Phase 5 | `real-runtime` | Hydrogen | DONE | Localhost Tokio TCP + `sync_all` runtime; 66.0 ops/sec, 2 SIGKILLs, 196.5 ms avg failover, 148.3x DST baseline ratio (4 tests) |
 | `T12` | Phase 5 | `viewer` | Helium | DONE | Zero-build HTML5 Canvas Lamport viewer (node + live browser verified, 0 JS errors; samples pending `T13`) |
-| `T13` | Final | All / `README.md` | Hydrogen | TODO | 10k seeds, 5/5 mutation table, sample traces, final README |
+| `T13` | Final | All / `README.md` | Hydrogen | DONE | 10k seeds (`0/0/0`), 5/5 mutation table (`run_mutations.sh 500`), shrunk samples verified in viewer, final `README.md` (59 tests passed) |

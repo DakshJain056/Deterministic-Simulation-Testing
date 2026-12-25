@@ -49,6 +49,8 @@ pub struct RaftNode {
     pub kv: BTreeMap<String, String>,
     /// Pending client writes keyed by log index: `(term, req_id, client_id)`.
     pending_writes: BTreeMap<LogIndex, (Term, u64, u64)>,
+    /// Committed write deduplication table `(client_id, req_id) -> KvResult`, rebuilt deterministically via log replay.
+    client_write_results: BTreeMap<(u64, u64), KvResult>,
     /// Pending client reads keyed by monotonic `read_round` (watermark protocol).
     pending_reads: BTreeMap<u64, PendingRead>,
     next_read_round: u64,
@@ -92,6 +94,7 @@ impl RaftNode {
             votes_received: BTreeSet::new(),
             kv: BTreeMap::new(),
             pending_writes: BTreeMap::new(),
+            client_write_results: BTreeMap::new(),
             pending_reads: BTreeMap::new(),
             next_read_round: 0,
             leader_noop_index: 0,
@@ -606,7 +609,23 @@ impl RaftNode {
                 break;
             };
             self.last_applied = next_idx;
-            let result = self.apply_kv_command(&entry.cmd);
+            let result = if entry.client_id != 0
+                && matches!(entry.cmd, KvCommand::Put { .. } | KvCommand::Cas { .. })
+            {
+                if let Some(cached) = self
+                    .client_write_results
+                    .get(&(entry.client_id, entry.req_id))
+                {
+                    cached.clone()
+                } else {
+                    let computed = self.apply_kv_command(&entry.cmd);
+                    self.client_write_results
+                        .insert((entry.client_id, entry.req_id), computed.clone());
+                    computed
+                }
+            } else {
+                self.apply_kv_command(&entry.cmd)
+            };
             if let Some((pending_term, req_id, client_id)) = self.pending_writes.remove(&next_idx) {
                 if pending_term == entry.term && self.role == Role::Leader {
                     out.push(Effect::ClientReply {
@@ -734,6 +753,16 @@ impl RaftNode {
 
         match cmd {
             KvCommand::Put { .. } | KvCommand::Cas { .. } => {
+                if client_id != 0 {
+                    if let Some(cached) = self.client_write_results.get(&(client_id, req_id)) {
+                        out.push(Effect::ClientReply {
+                            req_id,
+                            client_id,
+                            result: cached.clone(),
+                        });
+                        return;
+                    }
+                }
                 let index = self.log.last_log_index() + 1;
                 let entry = LogEntry {
                     index,
@@ -801,16 +830,24 @@ impl RaftNode {
 
         // Raft §8: append a current-term no-op (empty-key Get sentinel) so commit_index advances
         // even under read-only traffic, keeping locked KvCommand contract unchanged.
-        let noop_entry = LogEntry {
-            index: next_idx,
-            term: self.current_term,
-            req_id: 0,
-            client_id: 0,
-            cmd: KvCommand::Get { key: String::new() },
-        };
-        self.log.push(noop_entry);
-        self.leader_noop_index = next_idx;
-        self.emit_persist(out, true);
+        // Under Bug 1 (figure8), omit the no-op sentinel so uncommitted prior-term entries are not
+        // implicitly bundled with a current-term entry (which would otherwise mask Figure 8).
+        // Still keep leader_noop_index at the existing log tail so ReadIndex does not serve stale
+        // un-applied pre-election writes (isolating Bug 1 from Bug 2 / ReadIndex).
+        if self.bugs.figure8 {
+            self.leader_noop_index = self.log.last_log_index();
+        } else {
+            let noop_entry = LogEntry {
+                index: next_idx,
+                term: self.current_term,
+                req_id: 0,
+                client_id: 0,
+                cmd: KvCommand::Get { key: String::new() },
+            };
+            self.log.push(noop_entry);
+            self.leader_noop_index = next_idx;
+            self.emit_persist(out, true);
+        }
 
         self.broadcast_append_entries(out);
         self.advance_commit_index(out);
@@ -1704,5 +1741,148 @@ mod tests {
             })
             .collect();
         assert_eq!(aborted, vec![4, 5]);
+    }
+
+    #[test]
+    fn duplicate_client_write_req_id_is_idempotent_across_leader_failover() {
+        let mut leader = RaftNode::new(0, vec![0, 1, 2], empty_state(), BugConfig::default(), 7);
+        leader.current_term = 1;
+        leader.become_leader(&mut Vec::new());
+
+        // Commit Put(k0=v1) at index 2 and Cas(k0: v1->c2) at index 3 with client_id=10, req_id=42.
+        let _ = leader.step(Input::ClientRequest {
+            req_id: 1,
+            client_id: 10,
+            cmd: KvCommand::Put {
+                key: "k0".into(),
+                value: "v1".into(),
+            },
+        });
+        let _ = leader.step(Input::ClientRequest {
+            req_id: 42,
+            client_id: 10,
+            cmd: KvCommand::Cas {
+                key: "k0".into(),
+                expected: Some("v1".into()),
+                new_value: "c2".into(),
+            },
+        });
+        let _ = leader.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 1,
+                success: true,
+                match_index: 3,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round: 0,
+            },
+        });
+        assert_eq!(leader.kv.get("k0").map(String::as_str), Some("c2"));
+
+        // Retry of the already-committed (client_id=10, req_id=42) returns the cached swap result
+        // without appending a duplicate log entry or returning swapped=false.
+        let retry_eff = leader.step(Input::ClientRequest {
+            req_id: 42,
+            client_id: 10,
+            cmd: KvCommand::Cas {
+                key: "k0".into(),
+                expected: Some("v1".into()),
+                new_value: "c2".into(),
+            },
+        });
+        assert_eq!(leader.log.last_log_index(), 3);
+        assert!(retry_eff.iter().any(|e| matches!(
+            e,
+            Effect::ClientReply {
+                req_id: 42,
+                client_id: 10,
+                result: KvResult::CasResult {
+                    swapped: true,
+                    current: Some(v),
+                },
+            } if v == "c2"
+        )));
+
+        // Replaying a log that already holds a duplicate entry (simulating pre-reply failover)
+        // must also skip double-applying the command.
+        let persisted = PersistentState {
+            current_term: 2,
+            voted_for: Some(0),
+            log: vec![
+                LogEntry {
+                    index: 1,
+                    term: 1,
+                    req_id: 1,
+                    client_id: 10,
+                    cmd: KvCommand::Put {
+                        key: "k0".into(),
+                        value: "v1".into(),
+                    },
+                },
+                LogEntry {
+                    index: 2,
+                    term: 1,
+                    req_id: 42,
+                    client_id: 10,
+                    cmd: KvCommand::Cas {
+                        key: "k0".into(),
+                        expected: Some("v1".into()),
+                        new_value: "c2".into(),
+                    },
+                },
+                LogEntry {
+                    index: 3,
+                    term: 2,
+                    req_id: 42,
+                    client_id: 10,
+                    cmd: KvCommand::Cas {
+                        key: "k0".into(),
+                        expected: Some("v1".into()),
+                        new_value: "c2".into(),
+                    },
+                },
+            ],
+        };
+        let mut replayed = RaftNode::new(0, vec![0, 1, 2], persisted, BugConfig::default(), 9);
+        replayed.role = Role::Leader;
+        replayed.leader_id = Some(0);
+        replayed.pending_writes.insert(3, (2, 42, 10));
+        replayed.commit_index = 3;
+        let mut out = Vec::new();
+        replayed.apply_committed_entries(&mut out);
+        assert!(out.iter().any(|e| matches!(
+            e,
+            Effect::ClientReply {
+                req_id: 42,
+                client_id: 10,
+                result: KvResult::CasResult {
+                    swapped: true,
+                    current: Some(v),
+                },
+            } if v == "c2"
+        )));
+    }
+
+    #[test]
+    fn figure8_become_leader_omits_noop_sentinel() {
+        let persisted = PersistentState {
+            current_term: 2,
+            voted_for: Some(0),
+            log: vec![make_entry(1, 1)],
+        };
+        let bugs = BugConfig {
+            figure8: true,
+            ..BugConfig::default()
+        };
+        let mut buggy = RaftNode::new(0, vec![0, 1, 2], persisted.clone(), bugs, 13);
+        buggy.become_leader(&mut Vec::new());
+        assert_eq!(buggy.leader_noop_index, 1);
+        assert_eq!(buggy.log.last_log_index(), 1);
+
+        let mut safe = RaftNode::new(0, vec![0, 1, 2], persisted, BugConfig::default(), 13);
+        safe.become_leader(&mut Vec::new());
+        assert_eq!(safe.leader_noop_index, 2);
+        assert_eq!(safe.log.last_log_index(), 2);
     }
 }

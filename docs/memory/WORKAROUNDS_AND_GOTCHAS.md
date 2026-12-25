@@ -84,3 +84,25 @@
 - **Root Cause:** Likely non-idempotent client retry across `step_down`: `ClientWorkload` retries `NotLeader` under the same `op_id` with a fresh `req_id` (`ADR-010`), and `raft-core` has no `(client_id, op_id)` deduplication table. When attempt 1 commits and swaps `v711 -> c732` before the leader loses leadership and aborts `pending_writes` with `NotLeader`, attempt 2 observes its own write `"c732"` and returns `swapped=false`.
 - **Fix / Workaround:** Left untouched during `T10` to strictly respect `crates/chaos-cli` ownership. Needs a follow-up fix in `raft-core`/`sim-kernel` (stable client request dedup session table or read-only/idempotent retry semantics) before `T13`'s clean 10k-seed run and final mutation table.
 - **Rule for Future Agents:** **Always cross-check surprising `benchmark-mutations` hits against `--inject-bug none` on the same seed; a `Cas(expected->new)` returning `swapped=false, current=Some(new)` indicates a non-idempotent retry committing twice.**
+- **Resolution (T13 prerequisite):** Resolved via stable `req_id` retries (separate `timeout_id`) in `crates/sim-kernel/src/client.rs` and replay-reconstructed `client_write_results: BTreeMap<(u64, u64), KvResult>` in `crates/raft-core/src/node.rs` (zero `contracts.md` changes). Verified clean on `seed=12`, `seed=52`, and 10,000/10,000 clean seeds across all 4 profiles.
+
+## GOTCHA-011: `become_leader` No-Op Sentinel Mathematically Shadows `bugs.figure8` (and Omitting It Alone Breaks `ReadIndex`)
+- **Ticket / Files:** T13 (`crates/raft-core/src/node.rs`)
+- **Symptom:** `bugs.figure8` produced `0/500` `StateMachineSafety` violations in `apocalypse` 30s; simply skipping the no-op sentinel caused `8/100` `Linearizability` failures on stale `Get`s (`seed=22`: `Get(k1) => None` after completed `Put`s) instead of §5.4.2 Figure 8 overwrites.
+- **Root Cause:** `send_append_entries_to` always sends through `last_log_index`, so bundling a current-term no-op entry guarantees no follower replicates a prior-term entry without also replicating the current-term no-op (making Figure 8 unreachable by Raft's election restriction). Omitting the no-op with `leader_noop_index = 0` then lets `ReadIndex` serve stale pre-election `kv` before `last_applied` catches up.
+- **Fix / Workaround:** Under `bugs.figure8`, omit the no-op sentinel AND set `self.leader_noop_index = self.log.last_log_index()` so `ReadIndex` waits for pre-election writes to apply while prior-term commits remain exposed to Figure 8 overwrites (`3/500` `StateMachineSafety`, `0` `Linearizability` hits; `seed=423`).
+- **Rule for Future Agents:** **Always isolate Raft §5.4.2 (`figure8`) from §8 (`ReadIndex`) and verify the triggering oracle matches the bug class (`StateMachineSafety`, not `Linearizability`).**
+
+## GOTCHA-012: `minimize_conflict` Prefix Slice Drops Indeterminate Writes Sorted at `u64::MAX`
+- **Ticket / Files:** T13 (`crates/oracle/src/linearizability.rs`)
+- **Symptom:** Clean `seed=52` (`apocalypse`, `30s`) misreported a 3-op conflict at `t=5301.6ms` (`[op=21, op=25, op=40]`, claiming `op=40` observed an impossible `"v36"`) even though `op=36 Put(k0=v36)` was invoked at `3878.2ms` (before `op=40` completed).
+- **Root Cause:** `relevant` is sorted by `(complete_ns.unwrap_or(u64::MAX), invoke_ns, op_id)`, placing all indeterminate writes at the end. Slicing `ops[..len]` discarded `op=36`, causing the prefix check to falsely fail before reaching the real `op=86` violation at `7024.1ms`.
+- **Fix / Workaround:** For each completed cutoff `cutoff_ns = ops[len - 1].complete_ns`, include all indeterminate writes (`complete_ns.is_none()`) with `invoke_ns <= cutoff_ns`, plus regression test `minimize_conflict_preserves_indeterminate_write_within_prefix_cutoff`.
+- **Rule for Future Agents:** **When slicing a completion-sorted history, always carry along indeterminate (`complete_ns: None`) writes invoked at or before the cutoff timestamp.**
+
+## GOTCHA-013: Coarse Crash Windows Mask `missing-fsync-vote` Under Uniform Random Nemesis Schedules
+- **Ticket / Files:** T13 (`crates/sim-kernel/src/runner.rs`)
+- **Symptom:** `missing-fsync-vote` yielded `0/500` safety hits in `apocalypse` 30s and `0/200` in `crash-recovery` 30s.
+- **Root Cause:** Random `CrashNode` windows (`800..=3200 ms`, spaced `0.9..2.6 s` apart) almost never crash a voter immediately after an un-`fsync`'d vote and reboot it while the same term is still active (elections last `150..300 ms`).
+- **Fix / Workaround:** Added a bug-agnostic `DirtyReboot` power-loss fault (50% chance, `40..=150 ms` reboot, capped at `< 2` crashed) after `NodeInput` in `CrashRecovery`/`Apocalypse` whenever `disk.has_pending()` is true. Clean Raft always fsyncs before returning from `step()`, so clean runs never fire or consume RNG; `missing-fsync-vote` now catches `6/500` (`5` `StateMachineSafety`, `1` `ElectionSafety`, `seed=25`).
+- **Rule for Future Agents:** **Model power-loss faults around un-`fsync`'d page-cache writes (`disk.has_pending()`), never by branching on `BugConfig`, and use sub-election-timeout reboot windows to catch double-vote bugs.**

@@ -129,8 +129,10 @@ enum SimPayload {
         input: Input,
     },
     ClientThink { client_id: u64 },
-    ClientTimeout { client_id: u64, req_id: u64 },
+    ClientTimeout { client_id: u64, timeout_id: u64 },
     ChaosFault { fault_id: usize, action: ChaosAction },
+    /// Short power-cycle reboot triggered after a bug-agnostic dirty-disk crash (`has_pending()`).
+    DirtyReboot { node: NodeId },
     BeginHeal,
     HealProbeTick,
     CheckHealDone,
@@ -310,6 +312,23 @@ impl<'a> SimRunner<'a> {
                 }
                 let effects = self.nodes[node as usize].step(input);
                 self.apply_effects(node, effects, observer);
+                // Bug-agnostic dirty-disk power-loss fault: clean Raft always fsyncs before returning
+                // from step(), so this never fires (nor draws RNG) unless a node leaves pending writes.
+                if !self.in_heal
+                    && matches!(
+                        self.config.profile,
+                        ChaosProfile::CrashRecovery | ChaosProfile::Apocalypse
+                    )
+                    && self.disks[node as usize].has_pending()
+                    && !self.crashed.contains(&node)
+                    && self.crashed.len() < 2
+                    && self.queue.rng().gen_bool(0.5)
+                {
+                    let reboot_delay_ns = self.queue.rng().gen_range(40..=150) * 1_000_000;
+                    self.apply_chaos_action(ChaosAction::CrashNode { node }, observer);
+                    self.queue
+                        .schedule(reboot_delay_ns, SimPayload::DirtyReboot { node });
+                }
                 false
             }
             SimPayload::ClientThink { client_id } => {
@@ -318,10 +337,14 @@ impl<'a> SimRunner<'a> {
                 self.apply_client_actions(actions, observer);
                 false
             }
-            SimPayload::ClientTimeout { client_id, req_id } => {
+            SimPayload::ClientTimeout {
+                client_id,
+                timeout_id,
+            } => {
                 let now = self.queue.now_ns();
                 let (trace_info, actions) =
-                    self.client.on_timeout(client_id, req_id, self.queue.rng());
+                    self.client
+                        .on_timeout(client_id, timeout_id, self.queue.rng());
                 if let Some(ev) = trace_info {
                     observer.on_client_op(
                         now,
@@ -339,6 +362,12 @@ impl<'a> SimRunner<'a> {
                 if !self.in_heal {
                     self.apply_chaos_action(action, observer);
                     self.faults_applied += 1;
+                }
+                false
+            }
+            SimPayload::DirtyReboot { node } => {
+                if !self.in_heal && self.crashed.remove(&node) {
+                    self.restart_node(node, observer);
                 }
                 false
             }
@@ -480,11 +509,16 @@ impl<'a> SimRunner<'a> {
                 }
                 ClientAction::ScheduleTimeout {
                     client_id,
-                    req_id,
+                    timeout_id,
                     delay_ns,
                 } => {
-                    self.queue
-                        .schedule(delay_ns, SimPayload::ClientTimeout { client_id, req_id });
+                    self.queue.schedule(
+                        delay_ns,
+                        SimPayload::ClientTimeout {
+                            client_id,
+                            timeout_id,
+                        },
+                    );
                 }
                 ClientAction::ScheduleThink {
                     client_id,
@@ -780,14 +814,21 @@ impl<'a> SimRunner<'a> {
                 self.queue.record_hash_bytes(&client_id.to_le_bytes());
                 4
             }
-            SimPayload::ClientTimeout { client_id, req_id } => {
+            SimPayload::ClientTimeout {
+                client_id,
+                timeout_id,
+            } => {
                 self.queue.record_hash_bytes(&client_id.to_le_bytes());
-                self.queue.record_hash_bytes(&req_id.to_le_bytes());
+                self.queue.record_hash_bytes(&timeout_id.to_le_bytes());
                 5
             }
             SimPayload::ChaosFault { fault_id, .. } => {
                 self.queue.record_hash_bytes(&(*fault_id as u64).to_le_bytes());
                 6
+            }
+            SimPayload::DirtyReboot { node } => {
+                self.queue.record_hash_bytes(&node.to_le_bytes());
+                11
             }
             SimPayload::BeginHeal => 7,
             SimPayload::HealProbeTick => 8,

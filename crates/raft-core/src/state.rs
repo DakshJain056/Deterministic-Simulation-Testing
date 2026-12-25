@@ -14,10 +14,20 @@ pub const SNAPSHOT_LOG_TAIL_LEN: usize = 16;
 /// 1-based Raft log where index `0` is a virtual sentinel with term `0` (`ADR-002`).
 ///
 /// Real entries are stored contiguously in `entries` starting at `entries[0].index == 1`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct RaftLog {
     entries: Vec<LogEntry>,
+    /// Monotonic counter bumped on every structural mutation so white-box oracles can skip unchanged logs.
+    version: u64,
 }
+
+impl PartialEq for RaftLog {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for RaftLog {}
 
 impl RaftLog {
     /// Creates a log from persisted 1-based entries.
@@ -30,7 +40,15 @@ impl RaftLog {
                 "RaftLog entries must be contiguous and 1-based"
             );
         }
-        Self { entries }
+        Self {
+            entries,
+            version: 0,
+        }
+    }
+
+    /// Returns a monotonic mutation counter for this log instance.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// Returns the index of the last entry, or `0` if the log is empty.
@@ -67,17 +85,24 @@ impl RaftLog {
     /// preserving the virtual sentinel at index `0`.
     pub fn truncate_from(&mut self, index: LogIndex) {
         if index <= 1 {
-            self.entries.clear();
+            if !self.entries.is_empty() {
+                self.entries.clear();
+                self.version = self.version.wrapping_add(1);
+            }
             return;
         }
         let keep = usize::try_from(index - 1).unwrap_or(self.entries.len());
-        self.entries.truncate(keep);
+        if keep < self.entries.len() {
+            self.entries.truncate(keep);
+            self.version = self.version.wrapping_add(1);
+        }
     }
 
     /// Appends one entry at `last_log_index() + 1`.
     pub fn push(&mut self, entry: LogEntry) {
         debug_assert_eq!(entry.index, self.last_log_index() + 1);
         self.entries.push(entry);
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Clones entries starting from 1-based `start_index` through the end of the log.

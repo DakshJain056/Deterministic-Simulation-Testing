@@ -300,6 +300,7 @@ impl SimObserver for OracleObserver {
     }
 
     fn on_node_crash(&mut self, timestamp_ns: u64, node: NodeId, crashed: bool) {
+        self.oracle.invalidate_node(node);
         self.recorder.on_node_crash(timestamp_ns, node, crashed);
     }
 
