@@ -15,6 +15,6 @@
 | `T08` | Phase 4 | `oracle` | Hydrogen | DONE | Per-key Wing & Gong linearizability checker + witness-preserving counterexamples (16 + 17 + 10 + 1 passed) |
 | `T09` | Phase 4 | `oracle` | Hydrogen | DONE | Delta-debugging `ddmin` fault minimizer + post-shrink trace truncation (18 + 17 + 10 + 1 passed) |
 | `T10` | Phase 5 | `chaos-cli` | Helium | TODO | `rayon` parallel fuzz, single-seed replay, mutation benchmarks |
-| `T11` | Phase 5 | `real-runtime` | Hydrogen | TODO | Localhost Tokio TCP + `sync_all` runtime & DST vs TCP bench |
+| `T11` | Phase 5 | `real-runtime` | Hydrogen | DONE | Localhost Tokio TCP + `sync_all` runtime; 66.0 ops/sec, 2 SIGKILLs, 196.5 ms avg failover, 148.3x DST baseline ratio (4 tests) |
 | `T12` | Phase 5 | `viewer` | Helium | DONE | Zero-build HTML5 Canvas Lamport viewer (node + live browser verified, 0 JS errors; samples pending `T13`) |
 | `T13` | Final | All / `README.md` | Hydrogen | TODO | 10k seeds, 5/5 mutation table, sample traces, final README |
