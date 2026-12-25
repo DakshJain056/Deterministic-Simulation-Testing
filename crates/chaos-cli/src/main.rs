@@ -1,5 +1,7 @@
 //! Multi-core fuzz runner, deterministic single-seed replayer, and mutation benchmark CLI.
 
+mod verify_cmd;
+
 use clap::{Parser, Subcommand};
 use oracle::{
     bug_label, check_linearizability, run_with_oracles, shrink, OracleObserver, TraceRecorder,
@@ -81,23 +83,40 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         workers: usize,
     },
+    /// Verify any language's NDJSON operation history for linearizability (CI gate).
+    Verify {
+        /// Path to the NDJSON history file (.jsonl).
+        path: PathBuf,
+        /// Sequential reference model: kv|register|lock|counter|queue.
+        #[arg(long)]
+        model: String,
+        /// Run delta debugging (ddmin) to shrink failing histories to a minimal subset.
+        #[arg(long)]
+        shrink: bool,
+        /// Optional path to write a standalone zero-server HTML counterexample report.
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// Optional path to write the (shrunk) counterexample Vec<HistoryOp> JSON.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
 }
 
 /// Narrowly scoped wall-clock timer used strictly for CLI benchmark reporting (`ADR-001`).
 #[allow(clippy::disallowed_types)]
-struct WallTimer(std::time::Instant);
+pub(crate) struct WallTimer(std::time::Instant);
 
 impl WallTimer {
     #[allow(clippy::disallowed_types)]
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         Self(std::time::Instant::now())
     }
 
-    fn elapsed_secs_f64(&self) -> f64 {
+    pub(crate) fn elapsed_secs_f64(&self) -> f64 {
         self.0.elapsed().as_secs_f64()
     }
 
-    fn elapsed_ms_f64(&self) -> f64 {
+    pub(crate) fn elapsed_ms_f64(&self) -> f64 {
         self.0.elapsed().as_secs_f64() * 1_000.0
     }
 }
@@ -280,6 +299,21 @@ fn main() -> ExitCode {
             sim_duration,
             workers,
         } => run_benchmark_mutations(seeds, &profile, &sim_duration, workers),
+        Commands::Verify {
+            path,
+            model,
+            shrink: do_shrink,
+            html,
+            json_out,
+        } => {
+            return verify_cmd::run_verify(
+                &path,
+                &model,
+                do_shrink,
+                html.as_deref(),
+                json_out.as_deref(),
+            );
+        }
     };
 
     match result {

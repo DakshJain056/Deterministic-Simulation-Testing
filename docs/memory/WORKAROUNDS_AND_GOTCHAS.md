@@ -113,3 +113,10 @@
 - **Root Cause:** V1 `raft-core` implemented post-swap `current: Some(new_value)` (`GOTCHA-008`), whereas V2's external NDJSON contract/example uses standard pre-swap `compareAndExchange` (`current: expected`).
 - **Fix / Workaround:** Kept V1 `SingleKeyModel` / `raft-core` untouched so `T00`–`T13` stay green, and implemented pre-swap `current: cur.clone()` in V2 `generic_models::Kv` (documented in `ADR-017`).
 - **Rule for Future Agents:** **Never unify V1 `linearizability::SingleKeyModel` (post-swap `CAS`) with V2 `generic_models::Kv` (pre-swap `CAS`); document which convention any external client adapter logs.**
+
+## GOTCHA-015: `CARGO_BIN_EXE_*` Unavailable in `src/` Unit Tests & `ExitCode` Lacks `PartialEq`
+- **Ticket / Files:** T15 (`crates/chaos-cli/src/verify_cmd.rs`)
+- **Symptom:** Calling `env!("CARGO_BIN_EXE_chaos-cli")` inside a `#[cfg(test)]` module under `src/` failed to compile, and `assert_eq!(run_verify(...), ExitCode::from(0))` would fail because `std::process::ExitCode` does not implement `PartialEq`.
+- **Root Cause:** Cargo only injects `CARGO_BIN_EXE_<name>` for integration test targets under `tests/`, and `ExitCode` intentionally keeps its platform exit representation opaque.
+- **Fix / Workaround:** Returned `u8` from `execute_verify(...)`, wrapped it with `ExitCode::from(...)` in `run_verify(...)`, verified flag parsing via `Cli::try_parse_from(...)` in `verify_cmd::tests`, and separately smoke-tested the compiled `target/debug/chaos-cli` binary end-to-end.
+- **Rule for Future Agents:** **Keep CLI handler logic returning `u8` (or a small enum) when unit-testing inside `src/` without adding `tests/*.rs`, and only use `CARGO_BIN_EXE_*` inside `tests/` integration targets.**

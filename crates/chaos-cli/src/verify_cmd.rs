@@ -1,0 +1,751 @@
+//! `chaos-cli verify` subcommand: language-agnostic NDJSON linearizability CI gate,
+//! ASCII interval timeline renderer, and standalone zero-server HTML counterexample report.
+
+use crate::WallTimer;
+use oracle::{
+    check_generic_linearizability, parse_jsonl_history, shrink_history,
+    GenericLinearizabilityResult, GenericOp, GenericResult, HistoryOp, ModelKind,
+};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::process::ExitCode;
+
+/// Width in monospace columns of the rendered interval bar in ASCII timelines.
+const TIMELINE_BAR_WIDTH: usize = 40;
+
+/// Executes `chaos-cli verify` and returns the documented exit code (`0`, `1`, or `2`).
+pub(crate) fn run_verify(
+    input_path: &Path,
+    model_str: &str,
+    do_shrink: bool,
+    html_path: Option<&Path>,
+    json_out_path: Option<&Path>,
+) -> ExitCode {
+    ExitCode::from(execute_verify(
+        input_path,
+        model_str,
+        do_shrink,
+        html_path,
+        json_out_path,
+    ))
+}
+
+fn execute_verify(
+    input_path: &Path,
+    model_str: &str,
+    do_shrink: bool,
+    html_path: Option<&Path>,
+    json_out_path: Option<&Path>,
+) -> u8 {
+    let model = match ModelKind::from_cli_name(model_str) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 2;
+        }
+    };
+
+    let raw = match fs::read_to_string(input_path) {
+        Ok(content) => content,
+        Err(err) => {
+            eprintln!("error: failed to read '{}': {err}", input_path.display());
+            return 2;
+        }
+    };
+
+    let ops = match parse_jsonl_history(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!(
+                "error: invalid NDJSON history '{}': {err}",
+                input_path.display()
+            );
+            return 2;
+        }
+    };
+
+    let key_count = ops
+        .iter()
+        .map(|op| op.key.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+
+    let timer = WallTimer::start();
+    let result = check_generic_linearizability(&ops, model);
+    let elapsed_ms = timer.elapsed_ms_f64();
+
+    match result {
+        GenericLinearizabilityResult::Valid => {
+            println!(
+                "PASS: verified {} ops across {} keys in {:.2} ms",
+                ops.len(),
+                key_count,
+                elapsed_ms
+            );
+            0
+        }
+        GenericLinearizabilityResult::Violation {
+            key,
+            message,
+            involved_ops,
+        } => {
+            let original_key_ops = involved_ops.len();
+            let (display_ops, display_message, shrunk_from) = if do_shrink {
+                if let Some(shrunk) = shrink_history(&involved_ops, model) {
+                    (
+                        shrunk.minimal_ops,
+                        shrunk.message,
+                        Some((shrunk.original_op_count, shrunk.minimal_op_count)),
+                    )
+                } else {
+                    (involved_ops, message, None)
+                }
+            } else {
+                (involved_ops, message, None)
+            };
+
+            println!(
+                "FAIL: linearizability violation on key '{key}' (model={})",
+                model.as_str()
+            );
+            if let Some((orig, min)) = shrunk_from {
+                println!("Shrunk failing history: {orig} ops -> {min} ops");
+            } else if do_shrink {
+                println!(
+                    "Shrunk failing history: skipped (non-shrinkable failure, {original_key_ops} ops retained)"
+                );
+            }
+            println!("Reason: {display_message}");
+            println!();
+            let ascii_timeline = render_ascii_timeline(&key, &display_ops);
+            print!("{ascii_timeline}");
+
+            if let Some(path) = json_out_path {
+                let json = match serde_json::to_string_pretty(&display_ops) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("error: failed to serialize shrunk JSON: {err}");
+                        return 2;
+                    }
+                };
+                if let Err(err) = write_file_creating_parents(path, &json) {
+                    eprintln!("error: {err}");
+                    return 2;
+                }
+                println!(
+                    "Wrote {} ops JSON counterexample to {}",
+                    display_ops.len(),
+                    path.display()
+                );
+            }
+
+            if let Some(path) = html_path {
+                let html = render_html_report(
+                    &input_path.display().to_string(),
+                    model,
+                    &key,
+                    &display_message,
+                    &display_ops,
+                    &ascii_timeline,
+                    ops.len(),
+                    key_count,
+                    original_key_ops,
+                    shrunk_from,
+                    elapsed_ms,
+                );
+                if let Err(err) = write_file_creating_parents(path, &html) {
+                    eprintln!("error: {err}");
+                    return 2;
+                }
+                println!("Wrote standalone HTML report to {}", path.display());
+            }
+
+            1
+        }
+    }
+}
+
+/// Renders an aligned monospace `[invoke..complete]` interval timeline for conflicting ops.
+pub(crate) fn render_ascii_timeline(key: &str, ops: &[HistoryOp]) -> String {
+    if ops.is_empty() {
+        return format!("Timeline for '{key}': (no operations)\n");
+    }
+
+    let mut sorted: Vec<&HistoryOp> = ops.iter().collect();
+    sorted.sort_by_key(|op| (op.invoke_ns, op.complete_ns.unwrap_or(u64::MAX), op.op_id));
+
+    let min_t = sorted.iter().map(|op| op.invoke_ns).min().unwrap_or(0);
+    let max_t = sorted
+        .iter()
+        .map(|op| op.complete_ns.unwrap_or(op.invoke_ns))
+        .max()
+        .unwrap_or(min_t);
+    let span = max_t.saturating_sub(min_t);
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Timeline for key '{key}' ({} ops, t={min_t}..={max_t} ns):\n",
+        sorted.len()
+    ));
+
+    let header_pad = 16usize;
+    out.push_str(&format!(
+        "{:<header_pad$}|{:<width$}|\n",
+        "",
+        format!("{min_t} ns"),
+        width = TIMELINE_BAR_WIDTH
+    ));
+
+    for op in sorted {
+        let start_col = map_time_to_col(op.invoke_ns, min_t, span);
+        let (end_col, indeterminate) = match op.complete_ns {
+            Some(done) => (map_time_to_col(done.max(op.invoke_ns), min_t, span), false),
+            None => (TIMELINE_BAR_WIDTH - 1, true),
+        };
+
+        let mut bar = vec![' '; TIMELINE_BAR_WIDTH];
+        if indeterminate {
+            for cell in &mut bar[start_col..=end_col] {
+                *cell = '>';
+            }
+            if start_col < TIMELINE_BAR_WIDTH {
+                bar[start_col] = '[';
+            }
+            if let Some(last) = bar.last_mut() {
+                *last = '?';
+            }
+        } else if start_col == end_col {
+            bar[start_col] = '*';
+        } else {
+            for cell in &mut bar[start_col..=end_col] {
+                *cell = '=';
+            }
+            bar[start_col] = '[';
+            bar[end_col] = ']';
+        }
+
+        let bar_str: String = bar.into_iter().collect();
+        let end_label = match op.complete_ns {
+            Some(t) => t.to_string(),
+            None => "?".to_string(),
+        };
+        let label = format!("op={} c={}", op.op_id, op.client_id);
+        out.push_str(&format!(
+            "{label:<header_pad$}|{bar_str}| [{}..={end_label}] {} => {}\n",
+            op.invoke_ns,
+            short_op_label(&op.op),
+            short_result_label(op.result.as_ref()),
+        ));
+    }
+
+    out.push_str(&format!(
+        "{:<header_pad$}|{:>width$}|\n",
+        "",
+        format!("{max_t} ns"),
+        width = TIMELINE_BAR_WIDTH
+    ));
+    out
+}
+
+fn map_time_to_col(t: u64, min_t: u64, span: u64) -> usize {
+    if span == 0 {
+        return 0;
+    }
+    let rel = u128::from(t.saturating_sub(min_t));
+    let max_col = (TIMELINE_BAR_WIDTH - 1) as u128;
+    ((rel * max_col) / u128::from(span)).min(max_col) as usize
+}
+
+fn short_op_label(op: &GenericOp) -> String {
+    match op {
+        GenericOp::Put { value } => format!("Put({value})"),
+        GenericOp::Get => "Get".to_string(),
+        GenericOp::Delete => "Delete".to_string(),
+        GenericOp::Cas {
+            expected,
+            new_value,
+        } => format!(
+            "Cas({}->{new_value})",
+            expected.as_deref().unwrap_or("None")
+        ),
+        GenericOp::Acquire { owner } => format!("Acquire({owner})"),
+        GenericOp::Release { owner } => format!("Release({owner})"),
+        GenericOp::CurrentOwner => "CurrentOwner".to_string(),
+        GenericOp::Inc { delta } => format!("Inc({delta:+})"),
+        GenericOp::ReadCounter => "ReadCounter".to_string(),
+        GenericOp::Enqueue { item } => format!("Enqueue({item})"),
+        GenericOp::Dequeue => "Dequeue".to_string(),
+    }
+}
+
+fn short_result_label(result: Option<&GenericResult>) -> String {
+    match result {
+        Some(GenericResult::Ok) => "Ok".to_string(),
+        Some(GenericResult::Value { value }) => format!("Value({value:?})"),
+        Some(GenericResult::CasResult { swapped, current }) => {
+            format!("CasResult(swapped={swapped}, current={current:?})")
+        }
+        Some(GenericResult::Bool { ok }) => format!("Bool({ok})"),
+        Some(GenericResult::Owner { owner }) => format!("Owner({owner:?})"),
+        Some(GenericResult::Int { value }) => format!("Int({value})"),
+        Some(GenericResult::Item { item }) => format!("Item({item:?})"),
+        None => "Indeterminate".to_string(),
+    }
+}
+
+/// Renders a single self-contained HTML artifact with zero external assets or `innerHTML`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_html_report(
+    source_path: &str,
+    model: ModelKind,
+    key: &str,
+    message: &str,
+    ops: &[HistoryOp],
+    ascii_timeline: &str,
+    total_ops: usize,
+    total_keys: usize,
+    original_key_ops: usize,
+    shrunk_from: Option<(usize, usize)>,
+    elapsed_ms: f64,
+) -> String {
+    let raw_json = serde_json::to_string_pretty(ops).unwrap_or_else(|_| "[]".to_string());
+    let safe_script_json = escape_json_for_script_tag(&raw_json);
+    let shrink_badge = match shrunk_from {
+        Some((orig, min)) => format!("{orig} ops -> {min} ops (shrunk)"),
+        None => format!("{original_key_ops} ops (unshrunk)"),
+    };
+
+    let mut html = String::new();
+    html.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
+    html.push_str("<meta charset=\"utf-8\">\n");
+    html.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    html.push_str(&format!(
+        "<title>chaos-sim Linearizability Violation — {}</title>\n",
+        escape_html(key)
+    ));
+    html.push_str(
+        r#"<style>
+  :root {
+    --bg: #f6f1e6;
+    --panel: #fffcf5;
+    --border: #d5cbb8;
+    --ink: #27221c;
+    --muted: #6c6256;
+    --crimson: #b42318;
+    --crimson-soft: #fdecea;
+    --teal: #0f766e;
+    --amber: #b45309;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; display: grid; gap: 16px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 20px;
+    box-shadow: 0 1px 2px rgba(39, 34, 28, 0.05);
+  }
+  .header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .badge {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    background: var(--crimson-soft);
+    color: var(--crimson);
+    border: 1px solid #f5c2be;
+  }
+  h1 { margin: 0; font-size: 20px; }
+  h2 { margin: 0 0 10px; font-size: 15px; color: var(--ink); }
+  .meta { display: flex; flex-wrap: wrap; gap: 10px 22px; font-size: 13px; color: var(--muted); margin-top: 8px; }
+  .meta strong { color: var(--ink); }
+  .alert {
+    border-left: 4px solid var(--crimson);
+    background: var(--crimson-soft);
+    color: #7a1710;
+  }
+  .alert code { font-family: var(--mono); font-size: 12.5px; word-break: break-word; }
+  .timeline-rows { display: grid; gap: 8px; margin-top: 10px; }
+  .t-row {
+    display: grid;
+    grid-template-columns: 190px 1fr 270px;
+    align-items: center;
+    gap: 12px;
+    font-size: 12.5px;
+  }
+  .t-label { font-family: var(--mono); color: var(--ink); }
+  .t-track {
+    position: relative;
+    height: 22px;
+    background: #efe8d8;
+    border: 1px solid #dfd6c3;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .t-bar {
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    min-width: 6px;
+    border-radius: 3px;
+    background: var(--teal);
+  }
+  .t-bar.indet {
+    background: repeating-linear-gradient(
+      -45deg,
+      var(--amber),
+      var(--amber) 5px,
+      #d97706 5px,
+      #d97706 10px
+    );
+  }
+  .t-axis {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin: 4px 282px 0 202px;
+  }
+  .t-detail { font-family: var(--mono); font-size: 12px; color: var(--ink); word-break: break-word; }
+  pre {
+    margin: 0;
+    padding: 12px;
+    background: #f2ecde;
+    border: 1px solid #dfd6c3;
+    border-radius: 6px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  @media (max-width: 820px) {
+    .t-row { grid-template-columns: 1fr; gap: 4px; }
+    .t-axis { margin: 4px 0 0; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+"#,
+    );
+
+    html.push_str(&format!(
+        r#"  <section class="card">
+    <div class="header">
+      <h1>chaos-sim Universal Linearizability Report</h1>
+      <span class="badge">VIOLATION</span>
+    </div>
+    <div class="meta">
+      <span>Source: <strong>{}</strong></span>
+      <span>Model: <strong>{}</strong></span>
+      <span>Failing key: <strong>{}</strong></span>
+      <span>History: <strong>{} ops / {} keys</strong></span>
+      <span>Counterexample: <strong>{}</strong></span>
+      <span>Check time: <strong>{:.2} ms</strong></span>
+    </div>
+  </section>
+  <section class="card alert">
+    <h2>Violation Summary</h2>
+    <code>{}</code>
+  </section>
+  <section class="card">
+    <h2>Client Interval Timeline</h2>
+    <div id="timeline-mount" class="timeline-rows"></div>
+    <div id="timeline-axis" class="t-axis"></div>
+  </section>
+  <section class="card">
+    <h2>ASCII Timeline</h2>
+    <pre>{}</pre>
+  </section>
+  <section class="card">
+    <h2>Counterexample Operations (JSON)</h2>
+    <pre id="json-mount">{}</pre>
+  </section>
+</div>
+<script id="history-data" type="application/json">{}</script>
+<script>
+(function () {{
+  "use strict";
+  function el(tag, attrs, children) {{
+    const node = document.createElement(tag);
+    if (attrs) {{
+      for (const [k, v] of Object.entries(attrs)) {{
+        if (k === "style") node.setAttribute("style", v);
+        else node.setAttribute(k, v);
+      }}
+    }}
+    if (children) {{
+      for (const child of children.flat(Infinity)) {{
+        if (child === null || child === undefined) continue;
+        node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+      }}
+    }}
+    return node;
+  }}
+  function formatOp(op) {{
+    if (!op) return "";
+    switch (op.type) {{
+      case "Put": return "Put(" + op.value + ")";
+      case "Cas": return "Cas(" + (op.expected ?? "None") + "->" + op.new_value + ")";
+      case "Acquire": return "Acquire(" + op.owner + ")";
+      case "Release": return "Release(" + op.owner + ")";
+      case "Inc": return "Inc(" + (op.delta >= 0 ? "+" : "") + op.delta + ")";
+      case "Enqueue": return "Enqueue(" + op.item + ")";
+      default: return op.type;
+    }}
+  }}
+  function formatRes(res) {{
+    if (!res) return "Indeterminate";
+    return res.type + " " + JSON.stringify(res);
+  }}
+  const rawNode = document.getElementById("history-data");
+  const ops = JSON.parse(rawNode.textContent || "[]");
+  ops.sort((a, b) => (a.invoke_ns - b.invoke_ns) || ((a.complete_ns ?? Number.MAX_SAFE_INTEGER) - (b.complete_ns ?? Number.MAX_SAFE_INTEGER)) || (a.op_id - b.op_id));
+  const minT = ops.length ? Math.min(...ops.map((o) => o.invoke_ns)) : 0;
+  const maxT = ops.length ? Math.max(...ops.map((o) => o.complete_ns ?? o.invoke_ns)) : 0;
+  const span = Math.max(1, maxT - minT);
+  const mount = document.getElementById("timeline-mount");
+  for (const op of ops) {{
+    const leftPct = ((op.invoke_ns - minT) / span) * 100;
+    const isIndet = op.complete_ns === null || op.complete_ns === undefined;
+    const endT = isIndet ? maxT : Math.max(op.invoke_ns, op.complete_ns);
+    const widthPct = Math.max(1.5, ((endT - op.invoke_ns) / span) * 100);
+    const title = "op=" + op.op_id + " c=" + op.client_id + " [" + op.invoke_ns + "..=" + (isIndet ? "?" : op.complete_ns) + "] " + formatOp(op.op) + " => " + formatRes(op.result);
+    const bar = el("div", {{
+      class: isIndet ? "t-bar indet" : "t-bar",
+      style: "left:" + leftPct.toFixed(2) + "%;width:" + Math.min(100 - leftPct, widthPct).toFixed(2) + "%",
+      title
+    }});
+    const row = el("div", {{ class: "t-row" }}, [
+      el("div", {{ class: "t-label" }}, ["op=" + op.op_id + " c=" + op.client_id + " [" + op.invoke_ns + "..=" + (isIndet ? "?" : op.complete_ns) + "]"]),
+      el("div", {{ class: "t-track" }}, [bar]),
+      el("div", {{ class: "t-detail" }}, [formatOp(op.op) + " => " + formatRes(op.result)])
+    ]);
+    mount.appendChild(row);
+  }}
+  const axis = document.getElementById("timeline-axis");
+  axis.appendChild(el("span", null, [minT + " ns"]));
+  axis.appendChild(el("span", null, [maxT + " ns"]));
+}})();
+</script>
+</body>
+</html>
+"#,
+        escape_html(source_path),
+        escape_html(model.as_str()),
+        escape_html(key),
+        total_ops,
+        total_keys,
+        escape_html(&shrink_badge),
+        elapsed_ms,
+        escape_html(message),
+        escape_html(ascii_timeline),
+        escape_html(&raw_json),
+        safe_script_json,
+    ));
+
+    html
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_json_for_script_tag(json: &str) -> String {
+    json.replace("</", "<\\/").replace("<!--", "\\u003c!--")
+}
+
+fn write_file_creating_parents(path: &Path, contents: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create parent directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    fs::write(path, contents).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cli, Commands};
+    use clap::Parser;
+
+    fn unique_tmp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("chaos_cli_t15_{}_{}", std::process::id(), name))
+    }
+
+    #[test]
+    fn ascii_timeline_handles_normal_indeterminate_and_zero_span() {
+        let ops = vec![
+            HistoryOp {
+                op_id: 1,
+                client_id: 10,
+                key: "k".into(),
+                invoke_ns: 100,
+                complete_ns: Some(100),
+                op: GenericOp::Put { value: "a".into() },
+                result: Some(GenericResult::Ok),
+            },
+            HistoryOp {
+                op_id: 2,
+                client_id: 11,
+                key: "k".into(),
+                invoke_ns: 100,
+                complete_ns: None,
+                op: GenericOp::Get,
+                result: None,
+            },
+        ];
+        let rendered = render_ascii_timeline("k", &ops);
+        assert!(rendered.contains("op=1 c=10"), "got:\n{rendered}");
+        assert!(rendered.contains("[100..=100] Put(a) => Ok"));
+        assert!(rendered.contains("[100..=?] Get => Indeterminate"));
+    }
+
+    #[test]
+    fn html_report_escapes_untrusted_strings_and_stays_offline() {
+        let ops = vec![HistoryOp {
+            op_id: 1,
+            client_id: 1,
+            key: "k</script><img src=x>".into(),
+            invoke_ns: 0,
+            complete_ns: Some(10),
+            op: GenericOp::Put {
+                value: "<b>v</b></script>".into(),
+            },
+            result: Some(GenericResult::Ok),
+        }];
+        let html = render_html_report(
+            "in.jsonl",
+            ModelKind::Kv,
+            "k</script><img src=x>",
+            "bad <msg>",
+            &ops,
+            "line <1>",
+            1,
+            1,
+            1,
+            Some((1, 1)),
+            0.25,
+        );
+        assert!(html.contains("&lt;/script&gt;"));
+        assert!(html.contains("<\\/script>"));
+        assert!(!html.contains("innerHTML"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+    }
+
+    #[test]
+    fn cli_verify_valid_buggy_and_invalid_exit_codes() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let valid_file = manifest_dir.join("../../examples/sample_valid_kv.jsonl");
+        let buggy_file = manifest_dir.join("../../examples/sample_buggy_lock.jsonl");
+
+        // Confirm clap flag wiring matches specs/contracts_v2.md Section 1.
+        let html_path = unique_tmp_path("lock_report.html");
+        let json_path = unique_tmp_path("lock_shrunk.json");
+        let parsed = Cli::try_parse_from([
+            "chaos-cli",
+            "verify",
+            buggy_file.to_str().unwrap(),
+            "--model",
+            "lock",
+            "--shrink",
+            "--html",
+            html_path.to_str().unwrap(),
+            "--json-out",
+            json_path.to_str().unwrap(),
+        ])
+        .expect("clap must parse verify flags");
+        assert!(matches!(
+            parsed.command,
+            Commands::Verify {
+                shrink: true,
+                html: Some(_),
+                json_out: Some(_),
+                ..
+            }
+        ));
+
+        // Valid KV -> exit 0
+        assert_eq!(execute_verify(&valid_file, "kv", false, None, None), 0);
+
+        // Buggy Lock with --shrink, --html, --json-out -> exit 1
+        assert_eq!(
+            execute_verify(
+                &buggy_file,
+                "lock",
+                true,
+                Some(&html_path),
+                Some(&json_path)
+            ),
+            1
+        );
+
+        let html = fs::read_to_string(&html_path).expect("HTML report must exist");
+        assert!(!html.is_empty());
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(html.contains("lock:orders"));
+        assert!(html.contains("5 ops -&gt; 2 ops (shrunk)"));
+        assert!(html.contains("VIOLATION"));
+
+        let shrunk_json = fs::read_to_string(&json_path).expect("JSON output must exist");
+        let shrunk_ops: Vec<HistoryOp> =
+            serde_json::from_str(&shrunk_json).expect("JSON output must decode");
+        assert_eq!(shrunk_ops.len(), 2);
+
+        let _ = fs::remove_file(&html_path);
+        let _ = fs::remove_file(&json_path);
+
+        // Missing file -> exit 2
+        assert_eq!(
+            execute_verify(
+                &unique_tmp_path("does_not_exist.jsonl"),
+                "kv",
+                false,
+                None,
+                None
+            ),
+            2
+        );
+
+        // Invalid JSON -> exit 2
+        let bad_file = unique_tmp_path("bad.jsonl");
+        fs::write(&bad_file, "{bad json}\n").unwrap();
+        assert_eq!(execute_verify(&bad_file, "kv", false, None, None), 2);
+        let _ = fs::remove_file(&bad_file);
+
+        // Unknown model -> exit 2
+        assert_eq!(execute_verify(&valid_file, "bogus", false, None, None), 2);
+    }
+}

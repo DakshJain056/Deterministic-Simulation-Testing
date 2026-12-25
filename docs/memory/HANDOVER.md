@@ -218,3 +218,16 @@
 - **Verification Output:**
   - `./scripts/gate_ticket.sh`: exit `0` — Sans-IO OK; Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`); `70` tests passed, `0` failed (`chaos-cli`: 6 in `0.30s`, `oracle`: 30 in `4.05s`, `raft-core`: 19 in `0.00s`, `real-runtime`: 4 in `0.01s`, `sim-kernel` unit: 10 in `0.73s`, `phase2_cluster`: 1 in `32.86s`)
 - **Notes for Next Ticket (`T15`):** `oracle` exports `parse_jsonl_history`, `check_generic_linearizability`, `shrink_history`, `format_history_op`, `ModelKind`, `HistoryOp`, `GenericLinearizabilityResult`, and `HistoryShrinkResult`. Remember V2 `Kv` uses pre-swap `CasResult::current` (`ADR-017`/`GOTCHA-014`). Note `ship_ticket.sh` runs `gate_ticket.sh` again, then commits and pushes.
+
+## Handover — T15: `chaos-cli verify` Subcommand & Standalone HTML Report
+- **Date / Model Used:** 2026-12-25 / Gemini Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/chaos-cli/src/verify_cmd.rs` — `run_verify` / `execute_verify` (`0` valid, `1` violation, `2` input/parse/model/write error), 40-column `render_ascii_timeline`, offline XSS-safe `render_html_report` (inline CSS, safe DOM builders, `<\/` + `<!--` JSON script escaping), and 3 unit tests covering timelines, escaping, clap parsing, and exit codes
+  - `crates/chaos-cli/src/main.rs` — wired `mod verify_cmd;`, `Commands::Verify`, and made `WallTimer` `pub(crate)`
+- **Decisions & Gotchas Logged:** `ADR-018`, `GOTCHA-015`
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` — Sans-IO OK; Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`); `73` tests passed, `0` failed (`chaos-cli`: 9 in `0.30s`, `oracle`: 30 in `3.84s`, `raft-core`: 19 in `0.00s`, `real-runtime`: 4 in `0.01s`, `sim-kernel` unit: 10 in `0.73s`, `phase2_cluster`: 1 in `31.66s`)
+  - `./target/debug/chaos-cli verify examples/sample_valid_kv.jsonl --model kv`: `PASS: verified 5 ops across 1 keys in 0.04 ms`, `EXIT=0`
+  - `./target/debug/chaos-cli verify examples/sample_buggy_lock.jsonl --model lock --shrink --html /tmp/lock_report.html --json-out /tmp/lock_shrunk.json`: `Shrunk failing history: 5 ops -> 2 ops`, ASCII timeline for `lock:orders` (`op=7` `Acquire(worker-B)` + `op=8` `Acquire(worker-C)`), `9.1K` HTML (`lock:orders` present 8×), `node` inline JS + embedded JSON parse check `OK`, `EXIT=1`
+- **Notes for Next Ticket (`T16`):** Option 2 (`T14`–`T15`) is complete and verified end-to-end. `T16` starts Option 3 (`crates/chaos-proxy`). `chaos-cli verify` accepts `kv|register|lock|counter|queue` and exits `0`/`1`/`2` cleanly for `T17` and `T20`.
