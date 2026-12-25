@@ -134,3 +134,10 @@
 - **Root Cause:** Unlike our `el()` helper (which skips `null`/`false`), native `Element.prototype.replaceChildren(...)` converts `null` arguments into `"null"` text nodes. Separately, `drawHistoryTimeline()` fell back to drawing labels at `x2 + 6` whenever `innerW < 54` without checking the next bar's `invoke_ns` on the same `(laneId, trackIdx)`.
 - **Fix / Workaround:** Changed both `dom.metaStrip.replaceChildren(...)` calls to `dom.metaStrip.replaceChildren(...[...].filter(Boolean))`, precomputed `nextStartByOpIdx` per `(laneId, trackIdx)`, used progressive inside-bar truncation (`full` -> `#id op` -> `#id`) down to `innerW >= 30`, and restricted right-overflow labels strictly to open gaps `>= 44 px`. Also removed literal backticks from the `HISTORY` banner text.
 - **Rule for Future Agents:** **Always `.filter(Boolean)` before spreading conditional nodes into native `replaceChildren(...)`, and always bound Canvas bar-overflow labels against the next neighbor on the same track.**
+
+## GOTCHA-018: CI Rust `1.101.0` Fails `clippy::needless_range_loop` Passed by Local `1.94.1`
+- **Ticket / Files:** T20 post-push CI (`crates/sim-kernel/tests/phase2_cluster.rs:294`)
+- **Symptom:** GitHub Actions `ci.yml` (`dtolnay/rust-toolchain@stable`, Rust `1.101.0`) failed `./scripts/gate_ticket.sh` with exit code `101`: `error: the loop variable id is used to index cluster.nodes` (`-D clippy::needless-range-loop`), even though local `rustc 1.94.1` / `clippy 0.1.94` passed.
+- **Root Cause:** Newer Clippy tightened `needless_range_loop` detection on `for id in 0..5 { cluster.nodes[id].snapshot(); }` where `id` is otherwise only interpolated into the `assert_eq!` message.
+- **Fix / Workaround:** Replaced the range loop with `for (id, node) in cluster.nodes.iter().enumerate() { let snap = node.snapshot(); ... }`.
+- **Rule for Future Agents:** **Prefer `.iter().enumerate()` over `for i in 0..N { slice[i] ... }` so newer CI Clippy versions never trip `needless_range_loop` under `-D warnings`.**

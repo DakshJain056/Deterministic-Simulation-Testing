@@ -291,8 +291,8 @@ fn phase2_10k_ops_and_failover() {
             break;
         }
     }
-    for id in 0..5 {
-        let snap = cluster.nodes[id].snapshot();
+    for (id, node) in cluster.nodes.iter().enumerate() {
+        let snap = node.snapshot();
         assert_eq!(snap.kv, expected_kv, "node {id} KV diverged");
     }
 
