@@ -245,3 +245,19 @@
 - **Verification Output:**
   - `./scripts/gate_ticket.sh`: exit `0` — Sans-IO OK; Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`); `79` tests passed, `0` failed (`chaos-cli`: 9 in `0.29s`, `chaos-proxy`: 6 in `0.06s`, `oracle`: 30 in `3.46s`, `raft-core`: 19 in `0.00s`, `real-runtime`: 4 in `0.01s`, `sim-kernel` unit: 10 in `0.66s`, `phase2_cluster`: 1 in `22.07s`)
 - **Notes for Next Ticket (`T17`):** `ProxyMesh::start(&cfg.nodes, &cfg.chaos, cfg.run.seed)` binds every `proxy_addr` -> `listen_addr` and exposes sync mutators `isolate_node`, `unisolate_node`, `block_link`, `unblock_link`, `set_blackhole`, `heal_all`, and `shutdown` (plus `Drop` and `stop().await`). `T17` adds `ProcessNemesis` with RAII child-process cleanup on `Drop` + `SIGINT` and wires `chaos-cli proxy-test`.
+
+## Handover — T17: Process Nemesis & `chaos-cli proxy-test` End-to-End Harness
+- **Date / Model Used:** 2026-12-25 / Gemini Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/chaos-proxy/src/nemesis.rs` — `ProcessGuard` (RAII `Drop` `SIGKILL` + reap, `ManagedChild` PID-reuse guard, per-node + workload log redirection), `ProcessNemesis`, deterministic `generate_nemesis_schedule` (`KillNode`/`RestartNode`/`IsolateNode`/`HealNode`/`BlackholeStart`/`BlackholeEnd`/`BeginHeal`), `run_session` / `run_session_blocking` (`ctrl_c` `SIGINT` cleanup, TCP readiness probe, workload grace window), and 3 unit/integration tests (determinism + heal window, spawn/kill/restart/Drop reap, panic-unwind reap)
+  - `crates/chaos-proxy/src/lib.rs` — exported `nemesis` module and public re-exports
+  - `crates/chaos-cli/Cargo.toml` — added `chaos-proxy = { path = "../chaos-proxy" }`
+  - `crates/chaos-cli/src/verify_cmd.rs` — made `execute_verify` `pub(crate)` for reuse
+  - `crates/chaos-cli/src/proxy_cmd.rs` — `run_proxy_test` / `execute_proxy_test` (`0` valid, `1` violation, `2` error, `130` `SIGINT`), plus full Python mock E2E test verifying valid KV (`0`), buggy Lock + HTML report (`1`), and zero lingering PIDs
+  - `crates/chaos-cli/src/main.rs` — wired `mod proxy_cmd;` and `Commands::ProxyTest { config }`
+- **Decisions & Gotchas Logged:** `ADR-020` (no new gotchas; Clippy and tests passed on first run)
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` — Sans-IO OK; Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`); `83` tests passed, `0` failed (`chaos-cli`: 10 in `4.09s`, `chaos-proxy`: 9 in `0.06s`, `oracle`: 30 in `4.24s`, `raft-core`: 19 in `0.00s`, `real-runtime`: 4 in `0.02s`, `sim-kernel` unit: 10 in `0.71s`, `phase2_cluster`: 1 in `36.52s`)
+  - Binary smoke test (`target/debug/chaos-cli proxy-test --config ...`, `duration=4s`, `crash_interval=2s`, `partition_interval=2s`, `heal_window=1s`): `EXIT: 0`, `kills=1 | restarts=1 | isolations=1 | blackholes=0`, `Workload exit code: 0`, `PASS: verified 1 ops across 1 keys in 0.04 ms`, `SPAWNED_PIDS: [538947, 538955]`, `ALL_REAPED_OK`
+- **Notes for Next Ticket (`T18`):** Option 3 (`T16`–`T17`) is complete and verified end-to-end. `T18` begins Option 4 (`crates/chaos-wasm`, Sans-IO `wasm-bindgen` bridge compiling to `wasm32`).

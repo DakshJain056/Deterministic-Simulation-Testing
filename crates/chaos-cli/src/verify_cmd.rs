@@ -31,7 +31,7 @@ pub(crate) fn run_verify(
     ))
 }
 
-fn execute_verify(
+pub(crate) fn execute_verify(
     input_path: &Path,
     model_str: &str,
     do_shrink: bool,

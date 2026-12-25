@@ -7,6 +7,7 @@ edition.workspace = true
 raft-core = { path = "../raft-core" }
 sim-kernel = { path = "../sim-kernel" }
 oracle = { path = "../oracle" }
+chaos-proxy = { path = "../chaos-proxy" }
 clap.workspace = true
 rayon.workspace = true
 serde_json.workspace = true

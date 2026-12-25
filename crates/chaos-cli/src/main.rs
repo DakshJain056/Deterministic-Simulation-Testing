@@ -1,5 +1,6 @@
 //! Multi-core fuzz runner, deterministic single-seed replayer, and mutation benchmark CLI.
 
+mod proxy_cmd;
 mod verify_cmd;
 
 use clap::{Parser, Subcommand};
@@ -99,6 +100,12 @@ enum Commands {
         /// Optional path to write the (shrunk) counterexample Vec<HistoryOp> JSON.
         #[arg(long)]
         json_out: Option<PathBuf>,
+    },
+    /// Run a localhost TCP chaos proxy + process nemesis + workload harness from chaos.toml.
+    ProxyTest {
+        /// Path to the chaos.toml configuration file.
+        #[arg(long)]
+        config: PathBuf,
     },
 }
 
@@ -313,6 +320,9 @@ fn main() -> ExitCode {
                 html.as_deref(),
                 json_out.as_deref(),
             );
+        }
+        Commands::ProxyTest { config } => {
+            return proxy_cmd::run_proxy_test(&config);
         }
     };
 
