@@ -8,15 +8,17 @@ pub mod shrinker;
 pub mod trace;
 
 pub use generic_models::{
-    check_generic_linearizability, check_generic_linearizability_with_config, format_history_op,
-    parse_jsonl_history, validate_generic_history, GenericLinearizabilityResult, GenericOp,
-    GenericResult, HistoryOp, InvalidGenericHistory, ModelKind,
+    check_generic_linearizability, check_generic_linearizability_with_config,
+    check_generic_linearizability_with_limits, format_history_op, parse_jsonl_history,
+    validate_generic_history, GenericLinearizabilityResult, GenericOp, GenericResult, HistoryOp,
+    InvalidGenericHistory, ModelKind,
 };
 pub use history_shrinker::{shrink_history, shrink_history_with_config, HistoryShrinkResult};
 pub use linearizability::{
-    check_linearizability, check_linearizability_with_config, validate_history, CheckCoverage,
-    InconclusiveSearch, InvalidHistoryError, KeyCheckSummary, LinearizabilityConfig,
-    LinearizabilityOutcome, PartitionCheckOutcome, SingleKeyModel, DEFAULT_MAX_NODES,
+    check_linearizability, check_linearizability_with_config, check_linearizability_with_limits,
+    validate_history, CheckCoverage, InconclusiveSearch, InvalidHistoryError, KeyCheckSummary,
+    LinearizabilityConfig, LinearizabilityOutcome, PartitionCheckOutcome, SearchLimits,
+    SingleKeyModel, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_NODES,
 };
 pub use raft_invariants::{NodeView, WhiteBoxOracle};
 pub use shrinker::{

@@ -10,8 +10,20 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Default DFS node expansion limit per key before reporting an inconclusive search.
 pub const DEFAULT_MAX_NODES: usize = 200_000;
 
+/// Default deterministic byte cap for visited states, search frames, and rollback logs per key.
+///
+/// Uses fixed architecture-independent byte weights so native 64-bit and `wasm32` targets enforce
+/// identical search cutoffs without relying on wall-clock timers.
+pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Conservative per-trial budget used during minimal counterexample extraction.
 const MINIMIZE_TRIAL_MAX_NODES: usize = 20_000;
+
+/// Fixed architecture-independent accounting overhead per `visited` entry.
+pub(crate) const VISITED_ENTRY_OVERHEAD_BYTES: usize = 64;
+
+/// Fixed architecture-independent accounting overhead per live search frame.
+pub(crate) const FRAME_OVERHEAD_BYTES: usize = 64;
 
 /// Coverage attained across all key partitions during a linearizability check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +151,42 @@ impl Default for LinearizabilityConfig {
         Self {
             max_nodes: DEFAULT_MAX_NODES,
         }
+    }
+}
+
+/// Deterministic per-key search limits combining state-expansion and memory caps.
+///
+/// Wall-clock cancellation stays outside the deterministic `oracle` crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchLimits {
+    /// Maximum states expanded per key (including forced-prefix steps).
+    pub max_nodes: usize,
+    /// Maximum deterministic accounted bytes for visited states, search frames, and rollback logs.
+    pub max_memory_bytes: usize,
+}
+
+impl SearchLimits {
+    /// Builds limits from a legacy [`LinearizabilityConfig`] using [`DEFAULT_MAX_MEMORY_BYTES`].
+    pub const fn from_config(config: &LinearizabilityConfig) -> Self {
+        Self {
+            max_nodes: config.max_nodes,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        }
+    }
+}
+
+impl Default for SearchLimits {
+    fn default() -> Self {
+        Self {
+            max_nodes: DEFAULT_MAX_NODES,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        }
+    }
+}
+
+impl From<&LinearizabilityConfig> for SearchLimits {
+    fn from(config: &LinearizabilityConfig) -> Self {
+        Self::from_config(config)
     }
 }
 
@@ -306,14 +354,23 @@ fn is_result_valid_for_cmd(cmd: &KvCommand, result: &KvResult) -> bool {
 
 /// Checks whether `history` is linearizable under [`LinearizabilityConfig::default`].
 pub fn check_linearizability(history: &[OpRecord]) -> LinearizabilityOutcome {
-    check_linearizability_with_config(history, &LinearizabilityConfig::default())
+    check_linearizability_with_limits(history, &SearchLimits::default())
 }
 
-/// Validates the entire `history`, then checks every key partition independently via memoized
-/// Wing & Gong DFS without discarding a proven witness when another partition is inconclusive.
+/// Validates the entire `history`, then checks every key partition independently via iterative
+/// Wing & Gong search without discarding a proven witness when another partition is inconclusive.
 pub fn check_linearizability_with_config(
     history: &[OpRecord],
     config: &LinearizabilityConfig,
+) -> LinearizabilityOutcome {
+    check_linearizability_with_limits(history, &SearchLimits::from_config(config))
+}
+
+/// Validates the entire `history`, then checks every key partition independently with explicit
+/// deterministic state and memory limits.
+pub fn check_linearizability_with_limits(
+    history: &[OpRecord],
+    limits: &SearchLimits,
 ) -> LinearizabilityOutcome {
     if let Err(err) = validate_history(history) {
         return LinearizabilityOutcome::Invalid(err);
@@ -331,7 +388,7 @@ pub fn check_linearizability_with_config(
     let mut first_inconclusive: Option<(String, u64, String)> = None;
 
     for (key, ops) in by_key {
-        match check_key_linearizability(&key, &ops, config.max_nodes) {
+        match check_key_linearizability(&key, &ops, limits) {
             KeyCheckOutcome::Valid => {
                 has_conclusive = true;
                 checks.push(KeyCheckSummary {
@@ -410,10 +467,23 @@ enum KeyCheckOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BudgetReason {
+    States,
+    Memory { used_bytes: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchOutcome {
     Linearizable,
     NotLinearizable,
-    BudgetExceeded,
+    BudgetExceeded(BudgetReason),
+}
+
+enum EnterOutcome {
+    Linearizable,
+    NotLinearizable,
+    BudgetExceeded(BudgetReason),
+    PushedFrame,
 }
 
 #[derive(Debug, Clone)]
@@ -422,81 +492,316 @@ struct PreparedOp<'a> {
     is_complete: bool,
 }
 
+struct SearchFrame {
+    state: Option<String>,
+    complete_cursor: usize,
+    invoke_cursor: usize,
+    undo_start: usize,
+    chosen_op: Option<usize>,
+    candidates: Vec<usize>,
+    next_cand: usize,
+    frame_bytes: usize,
+}
+
 struct SearchCtx<'a> {
     ops: &'a [PreparedOp<'a>],
-    complete_indices: &'a [usize],
+    complete_count: usize,
+    invoke_order: &'a [usize],
+    limits: SearchLimits,
+    mask: Vec<u64>,
+    state: Option<String>,
+    complete_cursor: usize,
+    invoke_cursor: usize,
     visited: BTreeSet<(Vec<u64>, Option<String>)>,
+    visited_bytes: usize,
+    live_frame_bytes: usize,
+    undo_bits: Vec<usize>,
+    stack: Vec<SearchFrame>,
     expanded: usize,
-    max_nodes: usize,
 }
 
 impl<'a> SearchCtx<'a> {
-    fn dfs(&mut self, mask: &mut [u64], state: &Option<String>) -> SearchOutcome {
-        // Every completed op has been linearized; any remaining incomplete writes may be omitted.
-        let mut min_complete: Option<u64> = None;
-        for &idx in self.complete_indices {
-            if !bit_is_set(mask, idx) {
-                if let Some(done) = self.ops[idx].record.complete_ns {
-                    min_complete = Some(min_complete.map_or(done, |cur| cur.min(done)));
-                }
-            }
+    fn would_exceed_memory(&self, extra_bytes: usize) -> bool {
+        match self
+            .visited_bytes
+            .checked_add(self.live_frame_bytes)
+            .and_then(|used| used.checked_add(extra_bytes))
+        {
+            Some(total) => total > self.limits.max_memory_bytes,
+            None => true,
         }
-        let Some(min_complete) = min_complete else {
-            return SearchOutcome::Linearizable;
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.visited_bytes.saturating_add(self.live_frame_bytes)
+    }
+
+    fn advance_complete_cursor(&mut self) {
+        while self.complete_cursor < self.complete_count
+            && bit_is_set(&self.mask, self.complete_cursor)
+        {
+            self.complete_cursor += 1;
+        }
+    }
+
+    fn advance_invoke_cursor(&mut self) {
+        while self.invoke_cursor < self.invoke_order.len()
+            && bit_is_set(&self.mask, self.invoke_order[self.invoke_cursor])
+        {
+            self.invoke_cursor += 1;
+        }
+    }
+
+    fn rollback_undo(&mut self, undo_start: usize, chosen_op: Option<usize>) {
+        let removed = self.undo_bits.len() - undo_start;
+        for idx in self.undo_bits.drain(undo_start..) {
+            clear_bit(&mut self.mask, idx);
+        }
+        self.live_frame_bytes = self
+            .live_frame_bytes
+            .saturating_sub(removed.saturating_mul(8));
+        if let Some(bit) = chosen_op {
+            clear_bit(&mut self.mask, bit);
+        }
+    }
+
+    fn enter_state(&mut self, chosen_op: Option<usize>) -> EnterOutcome {
+        let undo_start = self.undo_bits.len();
+        self.advance_complete_cursor();
+
+        let candidates = loop {
+            if self.complete_cursor >= self.complete_count {
+                return EnterOutcome::Linearizable;
+            }
+            let Some(min_complete) = self.ops[self.complete_cursor].record.complete_ns else {
+                unreachable!("ops[0..complete_count] are all completed ops");
+            };
+
+            self.advance_invoke_cursor();
+            let mut eligible = Vec::new();
+            let mut p = self.invoke_cursor;
+            while p < self.invoke_order.len() {
+                let idx = self.invoke_order[p];
+                if self.ops[idx].record.invoke_ns > min_complete {
+                    break;
+                }
+                if !bit_is_set(&self.mask, idx) {
+                    eligible.push(idx);
+                }
+                p += 1;
+            }
+
+            if eligible.len() == 1 {
+                // `complete_cursor` is unlinearized and invoked `<= min_complete`, so it must be
+                // the sole eligible op and is strictly forced next.
+                let forced_idx = eligible[0];
+                debug_assert_eq!(forced_idx, self.complete_cursor);
+                if self.expanded >= self.limits.max_nodes {
+                    self.rollback_undo(undo_start, chosen_op);
+                    return EnterOutcome::BudgetExceeded(BudgetReason::States);
+                }
+                if self.would_exceed_memory(8) {
+                    let used_bytes = self.total_bytes();
+                    self.rollback_undo(undo_start, chosen_op);
+                    return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
+                }
+                self.expanded += 1;
+
+                let Some(next_state) = apply_checked(&self.state, &self.ops[forced_idx]) else {
+                    self.rollback_undo(undo_start, chosen_op);
+                    return EnterOutcome::NotLinearizable;
+                };
+                set_bit(&mut self.mask, forced_idx);
+                self.undo_bits.push(forced_idx);
+                self.live_frame_bytes = self.live_frame_bytes.saturating_add(8);
+                self.state = next_state;
+                self.advance_complete_cursor();
+                continue;
+            }
+
+            // Preserve historical deterministic order: completed ops (earliest completion first)
+            // before indeterminate writes (invoke order).
+            eligible.sort_unstable();
+            break eligible;
         };
 
-        if self.expanded >= self.max_nodes {
-            return SearchOutcome::BudgetExceeded;
+        if self.expanded >= self.limits.max_nodes {
+            self.rollback_undo(undo_start, chosen_op);
+            return EnterOutcome::BudgetExceeded(BudgetReason::States);
         }
-        if !self.visited.insert((mask.to_vec(), state.clone())) {
-            return SearchOutcome::NotLinearizable;
+
+        let trimmed_mask = trim_trailing_zeros(&self.mask);
+        let entry_bytes = visited_entry_bytes(&trimmed_mask, &self.state);
+        let frame_bytes = frame_cost_bytes(candidates.len(), &self.state);
+        let visit_key = (trimmed_mask, self.state.clone());
+
+        if self.visited.contains(&visit_key) {
+            self.rollback_undo(undo_start, chosen_op);
+            return EnterOutcome::NotLinearizable;
         }
+
+        let required_bytes = match entry_bytes.checked_add(frame_bytes) {
+            Some(b) => b,
+            None => {
+                let used_bytes = self.total_bytes();
+                self.rollback_undo(undo_start, chosen_op);
+                return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
+            }
+        };
+        if self.would_exceed_memory(required_bytes) {
+            let used_bytes = self.total_bytes();
+            self.rollback_undo(undo_start, chosen_op);
+            return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
+        }
+
+        self.visited.insert(visit_key);
+        self.visited_bytes = self.visited_bytes.saturating_add(entry_bytes);
         self.expanded += 1;
 
-        let mut hit_budget = false;
+        self.stack.push(SearchFrame {
+            state: self.state.clone(),
+            complete_cursor: self.complete_cursor,
+            invoke_cursor: self.invoke_cursor,
+            undo_start,
+            chosen_op,
+            candidates,
+            next_cand: 0,
+            frame_bytes,
+        });
+        self.live_frame_bytes = self.live_frame_bytes.saturating_add(frame_bytes);
+        EnterOutcome::PushedFrame
+    }
 
-        // `self.ops` is sorted by `(complete_ns.is_none(), complete_ns.unwrap_or(0), invoke_ns, op_id)`,
-        // so completed ops (including `u64::MAX`) are tried in earliest-completion order before incomplete writes.
-        for (idx, op) in self.ops.iter().enumerate() {
-            if bit_is_set(mask, idx) {
-                continue;
-            }
-            // Strict real-time order: cannot linearize an op invoked strictly after any
-            // still-unlinearized completed op finished.
-            if op.record.invoke_ns > min_complete {
-                continue;
-            }
-
-            let (next_state, model_result) = SingleKeyModel::apply(state, &op.record.cmd);
-            if op.is_complete {
-                if op.record.result.as_ref() != Some(&model_result) {
-                    continue;
-                }
-            } else if let KvCommand::Cas { .. } = op.record.cmd {
-                // Linearizing a failed indeterminate CAS is a no-op identical to skipping it.
-                if matches!(model_result, KvResult::CasResult { swapped: false, .. }) {
-                    continue;
-                }
-            }
-
-            set_bit(mask, idx);
-            match self.dfs(mask, &next_state) {
-                SearchOutcome::Linearizable => return SearchOutcome::Linearizable,
-                SearchOutcome::BudgetExceeded => hit_budget = true,
-                SearchOutcome::NotLinearizable => {}
-            }
-            clear_bit(mask, idx);
+    fn run(&mut self) -> SearchOutcome {
+        match self.enter_state(None) {
+            EnterOutcome::Linearizable => return SearchOutcome::Linearizable,
+            EnterOutcome::NotLinearizable => return SearchOutcome::NotLinearizable,
+            EnterOutcome::BudgetExceeded(reason) => return SearchOutcome::BudgetExceeded(reason),
+            EnterOutcome::PushedFrame => {}
         }
 
-        if hit_budget {
-            SearchOutcome::BudgetExceeded
-        } else {
-            SearchOutcome::NotLinearizable
+        while !self.stack.is_empty() {
+            let next_cand = {
+                let frame = self.stack.last_mut().expect("stack is non-empty");
+                if frame.next_cand >= frame.candidates.len() {
+                    None
+                } else {
+                    let idx = frame.candidates[frame.next_cand];
+                    frame.next_cand += 1;
+                    Some(idx)
+                }
+            };
+
+            let Some(cand_idx) = next_cand else {
+                let finished = self.stack.pop().expect("stack is non-empty");
+                self.live_frame_bytes = self.live_frame_bytes.saturating_sub(finished.frame_bytes);
+                self.rollback_undo(finished.undo_start, finished.chosen_op);
+
+                if let Some(parent) = self.stack.last() {
+                    self.state = parent.state.clone();
+                    self.complete_cursor = parent.complete_cursor;
+                    self.invoke_cursor = parent.invoke_cursor;
+                } else {
+                    debug_assert!(self.undo_bits.is_empty());
+                    debug_assert_eq!(self.live_frame_bytes, 0);
+                    return SearchOutcome::NotLinearizable;
+                }
+                continue;
+            };
+
+            let Some(next_state) = apply_checked(&self.state, &self.ops[cand_idx]) else {
+                continue;
+            };
+
+            set_bit(&mut self.mask, cand_idx);
+            self.state = next_state;
+            match self.enter_state(Some(cand_idx)) {
+                EnterOutcome::Linearizable => return SearchOutcome::Linearizable,
+                // Stop immediately once a deterministic state or memory limit is reached so the
+                // checker never burns exponential work scanning remaining sibling branches.
+                EnterOutcome::BudgetExceeded(reason) => {
+                    return SearchOutcome::BudgetExceeded(reason);
+                }
+                EnterOutcome::PushedFrame => {}
+                EnterOutcome::NotLinearizable => {
+                    let parent = self.stack.last().expect("parent frame exists");
+                    self.state = parent.state.clone();
+                    self.complete_cursor = parent.complete_cursor;
+                    self.invoke_cursor = parent.invoke_cursor;
+                }
+            }
+        }
+
+        unreachable!("search exits when the root frame pops")
+    }
+}
+
+fn apply_checked(state: &Option<String>, op: &PreparedOp<'_>) -> Option<Option<String>> {
+    let (next_state, model_result) = SingleKeyModel::apply(state, &op.record.cmd);
+    if op.is_complete {
+        if op.record.result.as_ref() != Some(&model_result) {
+            return None;
+        }
+    } else if let KvCommand::Cas { .. } = op.record.cmd {
+        // Linearizing a failed indeterminate CAS is a no-op identical to skipping it.
+        if matches!(model_result, KvResult::CasResult { swapped: false, .. }) {
+            return None;
+        }
+    }
+    Some(next_state)
+}
+
+fn opt_string_bytes(state: &Option<String>) -> usize {
+    match state {
+        None => 16,
+        Some(s) => 32usize.saturating_add(s.len()),
+    }
+}
+
+fn visited_entry_bytes(trimmed_mask: &[u64], state: &Option<String>) -> usize {
+    VISITED_ENTRY_OVERHEAD_BYTES
+        .saturating_add(trimmed_mask.len().saturating_mul(8))
+        .saturating_add(opt_string_bytes(state))
+}
+
+fn frame_cost_bytes(candidate_count: usize, state: &Option<String>) -> usize {
+    FRAME_OVERHEAD_BYTES
+        .saturating_add(candidate_count.saturating_mul(8))
+        .saturating_add(opt_string_bytes(state))
+}
+
+pub(crate) fn trim_trailing_zeros(mask: &[u64]) -> Vec<u64> {
+    let end = mask.iter().rposition(|&w| w != 0).map_or(0, |i| i + 1);
+    mask[..end].to_vec()
+}
+
+pub(crate) fn format_budget_message(
+    key: &str,
+    limits: &SearchLimits,
+    op_count: usize,
+    reason: BudgetReason,
+) -> String {
+    match reason {
+        BudgetReason::States => {
+            format!(
+                "Key '{key}': search budget ({} states) exceeded across {op_count} ops",
+                limits.max_nodes
+            )
+        }
+        BudgetReason::Memory { used_bytes } => {
+            format!(
+                "Key '{key}': search memory budget ({} bytes; used {used_bytes}) exceeded across {op_count} ops",
+                limits.max_memory_bytes
+            )
         }
     }
 }
 
-fn check_key_linearizability(key: &str, raw_ops: &[OpRecord], max_nodes: usize) -> KeyCheckOutcome {
+fn check_key_linearizability(
+    key: &str,
+    raw_ops: &[OpRecord],
+    limits: &SearchLimits,
+) -> KeyCheckOutcome {
     let mut relevant: Vec<OpRecord> = raw_ops
         .iter()
         .filter(|op| should_include_op(op))
@@ -511,9 +816,9 @@ fn check_key_linearizability(key: &str, raw_ops: &[OpRecord], max_nodes: usize) 
         )
     });
 
-    match verify_prepared_ops(&relevant, max_nodes) {
+    match verify_prepared_ops(&relevant, limits) {
         SearchOutcome::Linearizable => KeyCheckOutcome::Valid,
-        SearchOutcome::BudgetExceeded => {
+        SearchOutcome::BudgetExceeded(reason) => {
             let timestamp_ns = relevant
                 .iter()
                 .map(|op| op.complete_ns.unwrap_or(op.invoke_ns))
@@ -521,10 +826,7 @@ fn check_key_linearizability(key: &str, raw_ops: &[OpRecord], max_nodes: usize) 
                 .unwrap_or(0);
             KeyCheckOutcome::Inconclusive {
                 timestamp_ns,
-                message: format!(
-                    "Key '{key}': search budget ({max_nodes} states) exceeded across {} ops",
-                    relevant.len()
-                ),
+                message: format_budget_message(key, limits, relevant.len(), reason),
             }
         }
         SearchOutcome::NotLinearizable => {
@@ -621,10 +923,10 @@ fn referenced_values(ops: &[OpRecord]) -> BTreeSet<String> {
     values
 }
 
-fn verify_prepared_ops(ops: &[OpRecord], max_nodes: usize) -> SearchOutcome {
+fn verify_prepared_ops(ops: &[OpRecord], limits: &SearchLimits) -> SearchOutcome {
     let ref_vals = referenced_values(ops);
     let mut prepared = Vec::with_capacity(ops.len());
-    let mut complete_indices = Vec::new();
+    let mut complete_count = 0usize;
 
     for op in ops {
         let is_complete = op.complete_ns.is_some();
@@ -633,10 +935,13 @@ fn verify_prepared_ops(ops: &[OpRecord], max_nodes: usize) -> SearchOutcome {
             if !written.is_some_and(|v| ref_vals.contains(v)) {
                 continue;
             }
-        }
-        let idx = prepared.len();
-        if is_complete {
-            complete_indices.push(idx);
+        } else {
+            debug_assert_eq!(
+                prepared.len(),
+                complete_count,
+                "completed ops must precede indeterminate ops"
+            );
+            complete_count += 1;
         }
         prepared.push(PreparedOp {
             record: op,
@@ -644,20 +949,96 @@ fn verify_prepared_ops(ops: &[OpRecord], max_nodes: usize) -> SearchOutcome {
         });
     }
 
-    if complete_indices.is_empty() {
+    if complete_count == 0 {
         return SearchOutcome::Linearizable;
     }
 
-    let words = prepared.len().div_ceil(64);
-    let mut mask = vec![0u64; words];
+    let mut invoke_order: Vec<usize> = (0..prepared.len()).collect();
+    invoke_order.sort_by_key(|&idx| (prepared[idx].record.invoke_ns, idx));
+
+    // Phase 1: peel strictly forced single-op prefixes at the root without allocating mask/visited/stack.
+    let mut state: Option<String> = None;
+    let mut root_complete = 0usize;
+    let mut root_invoke = 0usize;
+    let mut expanded = 0usize;
+
+    while root_complete < complete_count {
+        let forced_op = &prepared[root_complete];
+        let Some(min_complete) = forced_op.record.complete_ns else {
+            unreachable!("prepared[0..complete_count] are all completed ops");
+        };
+        debug_assert!(forced_op.record.invoke_ns <= min_complete);
+
+        while root_invoke < invoke_order.len() && invoke_order[root_invoke] < root_complete {
+            root_invoke += 1;
+        }
+
+        let mut p = root_invoke;
+        let mut eligible_count = 0usize;
+        while p < invoke_order.len() {
+            let idx = invoke_order[p];
+            if prepared[idx].record.invoke_ns > min_complete {
+                break;
+            }
+            if idx >= root_complete {
+                eligible_count += 1;
+                if eligible_count > 1 {
+                    break;
+                }
+            }
+            p += 1;
+        }
+
+        if eligible_count != 1 {
+            break;
+        }
+
+        if expanded >= limits.max_nodes {
+            return SearchOutcome::BudgetExceeded(BudgetReason::States);
+        }
+        expanded += 1;
+
+        match apply_checked(&state, forced_op) {
+            Some(next_state) => {
+                state = next_state;
+                root_complete += 1;
+            }
+            None => return SearchOutcome::NotLinearizable,
+        }
+    }
+
+    if root_complete == complete_count {
+        return SearchOutcome::Linearizable;
+    }
+
+    // Phase 2: compact past the permanently linearized root prefix and run iterative frame-based DFS.
+    let active = &prepared[root_complete..];
+    let active_complete_count = complete_count - root_complete;
+    let active_invoke_order: Vec<usize> = invoke_order[root_invoke..]
+        .iter()
+        .copied()
+        .filter(|&idx| idx >= root_complete)
+        .map(|idx| idx - root_complete)
+        .collect();
+
+    let words = active.len().div_ceil(64);
     let mut ctx = SearchCtx {
-        ops: &prepared,
-        complete_indices: &complete_indices,
+        ops: active,
+        complete_count: active_complete_count,
+        invoke_order: &active_invoke_order,
+        limits: *limits,
+        mask: vec![0u64; words],
+        state,
+        complete_cursor: 0,
+        invoke_cursor: 0,
         visited: BTreeSet::new(),
-        expanded: 0,
-        max_nodes,
+        visited_bytes: 0,
+        live_frame_bytes: 0,
+        undo_bits: Vec::new(),
+        stack: Vec::new(),
+        expanded,
     };
-    ctx.dfs(&mut mask, &None)
+    ctx.run()
 }
 
 /// Shrinks a nonlinearizable single-key history down to a minimal conflicting subset while
@@ -666,6 +1047,11 @@ fn minimize_conflict(ops: &[OpRecord]) -> Vec<OpRecord> {
     if ops.len() <= 2 {
         return ops.to_vec();
     }
+
+    let trial_limits = SearchLimits {
+        max_nodes: MINIMIZE_TRIAL_MAX_NODES,
+        max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+    };
 
     // First narrow to the earliest failing completion cutoff while keeping all indeterminate
     // writes invoked at or before that cutoff (sorted after all completed ops, including `u64::MAX`).
@@ -681,7 +1067,7 @@ fn minimize_conflict(ops: &[OpRecord]) -> Vec<OpRecord> {
                 prefix.push(op.clone());
             }
         }
-        if verify_prepared_ops(&prefix, MINIMIZE_TRIAL_MAX_NODES) == SearchOutcome::NotLinearizable {
+        if verify_prepared_ops(&prefix, &trial_limits) == SearchOutcome::NotLinearizable {
             active = prefix;
             break;
         }
@@ -698,9 +1084,7 @@ fn minimize_conflict(ops: &[OpRecord]) -> Vec<OpRecord> {
         candidate.extend_from_slice(&active[..i]);
         candidate.extend_from_slice(&active[i + 1..]);
 
-        if verify_prepared_ops(&candidate, MINIMIZE_TRIAL_MAX_NODES)
-            == SearchOutcome::NotLinearizable
-        {
+        if verify_prepared_ops(&candidate, &trial_limits) == SearchOutcome::NotLinearizable {
             active = candidate;
         } else {
             i += 1;
@@ -1412,6 +1796,233 @@ mod tests {
         assert!(matches!(
             check_linearizability(&disjoint),
             LinearizabilityOutcome::Violation { .. }
+        ));
+    }
+
+    #[test]
+    fn sequential_20k_and_100k_reads_complete_without_abort() {
+        for n in [20_000u64, 100_000u64] {
+            let mut history = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                history.push(get_op(i + 1, "k0", i * 10, i * 10 + 5, None));
+            }
+            assert_eq!(
+                check_linearizability(&history),
+                LinearizabilityOutcome::Valid,
+                "n={n} sequential reads must pass without stack overflow"
+            );
+        }
+
+        // Prefix + small concurrent block + suffix exercises root compaction and mask trimming.
+        let mut sandwiched = Vec::with_capacity(20_005);
+        for i in 0..10_000u64 {
+            sandwiched.push(get_op(i + 1, "k0", i * 10, i * 10 + 5, None));
+        }
+        let base = 100_000u64;
+        sandwiched.push(put_op(10_001, "k0", "a", base, Some(base + 50)));
+        sandwiched.push(put_op(10_002, "k0", "b", base + 5, Some(base + 55)));
+        sandwiched.push(get_op(10_003, "k0", base + 60, base + 65, Some("a")));
+        for i in 0..10_000u64 {
+            let t = base + 70 + i * 10;
+            sandwiched.push(get_op(10_004 + i, "k0", t, t + 5, Some("a")));
+        }
+        assert_eq!(
+            check_linearizability(&sandwiched),
+            LinearizabilityOutcome::Valid
+        );
+    }
+
+    #[test]
+    fn word_boundaries_63_64_65_and_129_ops_preserve_full_mask() {
+        for n in [63usize, 64, 65, 129] {
+            // Keep active.len() == n by placing an unresolved write invoked at t=0
+            // whose value is observed by the final Get, spanning all n-2 earlier reads.
+            let mut valid = Vec::with_capacity(n);
+            valid.push(put_op(1, "k0", "late", 0, None));
+            for i in 0..(n - 2) {
+                let t = 10 + (i as u64) * 10;
+                valid.push(get_op((i + 2) as u64, "k0", t, t + 5, None));
+            }
+            let last_t = 10 + ((n - 2) as u64) * 10;
+            valid.push(get_op(n as u64, "k0", last_t, last_t + 5, Some("late")));
+            assert_eq!(
+                check_linearizability(&valid),
+                LinearizabilityOutcome::Valid,
+                "valid n={n} word-boundary history failed"
+            );
+
+            // Once the unresolved write is observed at step n-2, step n-1 cannot observe None.
+            let mut invalid = Vec::with_capacity(n);
+            invalid.push(put_op(1, "k0", "late", 0, None));
+            for i in 0..(n - 3) {
+                let t = 10 + (i as u64) * 10;
+                invalid.push(get_op((i + 2) as u64, "k0", t, t + 5, None));
+            }
+            let t_obs = 10 + ((n - 3) as u64) * 10;
+            invalid.push(get_op(
+                (n - 1) as u64,
+                "k0",
+                t_obs,
+                t_obs + 5,
+                Some("late"),
+            ));
+            let t_stale = t_obs + 10;
+            invalid.push(get_op(n as u64, "k0", t_stale, t_stale + 5, None));
+            assert!(
+                matches!(
+                    check_linearizability(&invalid),
+                    LinearizabilityOutcome::Violation { .. }
+                ),
+                "invalid n={n} word-boundary history must violate"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_rollback_restores_mask_state_and_forced_peels() {
+        // Branch 1 tries Put("a") -> Put("b") (state="b"), iteratively peels 3 forced ops
+        // (Get("b"), Get("b"), Put("x")), then fails on Get("a"). Rollback must clear all
+        // peeled bits and state so Branch 2 (Put("b") -> Put("a") -> forced chain) succeeds.
+        let history = vec![
+            put_op(1, "k0", "a", 0, Some(50)),
+            put_op(2, "k0", "b", 0, Some(50)),
+            get_op(3, "k0", 60, 70, Some("a")),
+            get_op(4, "k0", 80, 90, Some("a")),
+            put_op(5, "k0", "x", 100, Some(110)),
+            get_op(6, "k0", 120, 130, Some("x")),
+        ];
+        assert_eq!(
+            check_linearizability(&history),
+            LinearizabilityOutcome::Valid
+        );
+
+        // Branch 1 peels 3 forced ops (op 3 Put("x"), op 4 Get("x"), op 5 Get("x")) into
+        // `undo_bits`, fails at op 6 (Get("y")), rolls back all 3 bits + op 2, then Branch 2
+        // does the same and returns a conclusive Violation with `undo_bits` and `live_frame_bytes`
+        // asserted empty/zero on exit.
+        let multi_peel_rollback_viol = vec![
+            put_op(1, "k0", "a", 0, Some(50)),
+            put_op(2, "k0", "b", 0, Some(50)),
+            put_op(3, "k0", "x", 60, Some(70)),
+            get_op(4, "k0", 80, 90, Some("x")),
+            get_op(5, "k0", 100, 110, Some("x")),
+            get_op(6, "k0", 120, 130, Some("y")),
+        ];
+        assert!(matches!(
+            check_linearizability(&multi_peel_rollback_viol),
+            LinearizabilityOutcome::Violation { .. }
+        ));
+    }
+
+    #[test]
+    fn unresolved_writes_crossing_split_are_preserved() {
+        // Unresolved Put invoked at t=25 crosses [20..=30], [40..=50], and [60..=70].
+        let valid_put = vec![
+            put_op(1, "k0", "init", 0, Some(10)),
+            get_op(2, "k0", 20, 30, Some("init")),
+            put_op(3, "k0", "late", 25, None),
+            get_op(4, "k0", 40, 50, Some("init")),
+            get_op(5, "k0", 60, 70, Some("late")),
+        ];
+        assert_eq!(
+            check_linearizability(&valid_put),
+            LinearizabilityOutcome::Valid
+        );
+
+        // Once the unresolved Put is observed at [40..=50], [60..=70] cannot revert to "init".
+        let invalid_put = vec![
+            put_op(1, "k0", "init", 0, Some(10)),
+            put_op(2, "k0", "late", 25, None),
+            get_op(3, "k0", 40, 50, Some("late")),
+            get_op(4, "k0", 60, 70, Some("init")),
+        ];
+        assert!(matches!(
+            check_linearizability(&invalid_put),
+            LinearizabilityOutcome::Violation { .. }
+        ));
+
+        // Unresolved Cas crossing a split stays eligible until observed.
+        let valid_cas = vec![
+            put_op(1, "k0", "init", 0, Some(10)),
+            get_op(2, "k0", 20, 30, Some("init")),
+            cas_op(3, "k0", Some("init"), "mid", 25, None, None),
+            get_op(4, "k0", 40, 50, Some("init")),
+            get_op(5, "k0", 60, 70, Some("mid")),
+        ];
+        assert_eq!(
+            check_linearizability(&valid_cas),
+            LinearizabilityOutcome::Valid
+        );
+    }
+
+    #[test]
+    fn hostile_overlap_returns_inconclusive_under_state_and_memory_bounds() {
+        let mut hostile = Vec::with_capacity(25);
+        for i in 0..24u64 {
+            hostile.push(put_op(i + 1, "k0", &format!("v{i}"), 0, Some(100)));
+        }
+        hostile.push(get_op(25, "k0", 0, 100, Some("ghost")));
+
+        // 1. Default state budget catches combinatorial explosion without abort or false verdict.
+        match check_linearizability(&hostile) {
+            LinearizabilityOutcome::Inconclusive(inc) => {
+                assert_eq!(inc.key, "k0");
+                assert_eq!(inc.coverage, CheckCoverage::Unknown);
+                assert!(
+                    inc.message.contains("search budget"),
+                    "unexpected msg: {}",
+                    inc.message
+                );
+            }
+            other => panic!("expected Inconclusive (state budget), got {other:?}"),
+        }
+
+        // 2. Deterministic memory budget triggers cleanly even with a huge state limit.
+        let mem_limits = SearchLimits {
+            max_nodes: 1_000_000,
+            max_memory_bytes: 16 * 1024,
+        };
+        match check_linearizability_with_limits(&hostile, &mem_limits) {
+            LinearizabilityOutcome::Inconclusive(inc) => {
+                assert_eq!(inc.key, "k0");
+                assert!(
+                    inc.message.contains("search memory budget"),
+                    "unexpected msg: {}",
+                    inc.message
+                );
+            }
+            other => panic!("expected Inconclusive (memory budget), got {other:?}"),
+        }
+
+        // 3. Deep 5k-op concurrent overlap stays stack-safe and terminates via memory budget.
+        let mut deep = Vec::with_capacity(5_001);
+        for i in 0..5_000u64 {
+            deep.push(put_op(i + 1, "k0", &format!("d{i}"), 0, Some(10_000)));
+        }
+        deep.push(get_op(5_001, "k0", 0, 10_000, Some("ghost")));
+        let deep_limits = SearchLimits {
+            max_nodes: 200_000,
+            max_memory_bytes: 8 * 1024 * 1024,
+        };
+        assert!(matches!(
+            check_linearizability_with_limits(&deep, &deep_limits),
+            LinearizabilityOutcome::Inconclusive(inc)
+                if inc.message.contains("search memory budget")
+        ));
+
+        // 4. Zero memory cap rejects any branching history immediately.
+        let zero_mem = SearchLimits {
+            max_nodes: 100,
+            max_memory_bytes: 0,
+        };
+        let two_concurrent = vec![
+            put_op(1, "k0", "a", 0, Some(10)),
+            get_op(2, "k0", 0, 10, Some("a")),
+        ];
+        assert!(matches!(
+            check_linearizability_with_limits(&two_concurrent, &zero_mem),
+            LinearizabilityOutcome::Inconclusive(inc)
+                if inc.message.contains("search memory budget")
         ));
     }
 }

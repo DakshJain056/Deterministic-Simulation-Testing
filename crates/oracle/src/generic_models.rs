@@ -9,7 +9,9 @@
 //! (contrasting with V1 `raft-core`/`SingleKeyModel`, which remains unchanged per `ADR-013`).
 
 use crate::linearizability::{
-    CheckCoverage, KeyCheckSummary, LinearizabilityConfig, PartitionCheckOutcome,
+    format_budget_message, trim_trailing_zeros, BudgetReason, CheckCoverage, KeyCheckSummary,
+    LinearizabilityConfig, PartitionCheckOutcome, SearchLimits, DEFAULT_MAX_MEMORY_BYTES,
+    FRAME_OVERHEAD_BYTES, VISITED_ENTRY_OVERHEAD_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -342,7 +344,7 @@ pub fn check_generic_linearizability(
     history: &[HistoryOp],
     model: ModelKind,
 ) -> GenericLinearizabilityResult {
-    check_generic_linearizability_with_config(history, model, &LinearizabilityConfig::default())
+    check_generic_linearizability_with_limits(history, model, &SearchLimits::default())
 }
 
 /// Validates the entire `history`, then partitions by `key` via `BTreeMap` and checks every key
@@ -351,6 +353,16 @@ pub fn check_generic_linearizability_with_config(
     history: &[HistoryOp],
     model: ModelKind,
     config: &LinearizabilityConfig,
+) -> GenericLinearizabilityResult {
+    check_generic_linearizability_with_limits(history, model, &SearchLimits::from_config(config))
+}
+
+/// Validates the entire `history`, then checks every key partition independently via iterative
+/// Wing & Gong search with explicit deterministic state and memory limits.
+pub fn check_generic_linearizability_with_limits(
+    history: &[HistoryOp],
+    model: ModelKind,
+    limits: &SearchLimits,
 ) -> GenericLinearizabilityResult {
     if let Err(err) = validate_generic_history(history, model) {
         return GenericLinearizabilityResult::Invalid {
@@ -373,7 +385,7 @@ pub fn check_generic_linearizability_with_config(
     let mut first_inconclusive: Option<(String, String)> = None;
 
     for (key, ops) in by_key {
-        match check_key_status(&key, &ops, model, config.max_nodes) {
+        match check_key_status_with_limits(&key, &ops, model, limits) {
             KeyCheckStatus::Valid => {
                 has_conclusive = true;
                 checks.push(KeyCheckSummary {
@@ -726,7 +738,14 @@ fn is_mutating_op(op: &GenericOp) -> bool {
 enum SearchOutcome {
     Linearizable,
     NotLinearizable,
-    BudgetExceeded,
+    BudgetExceeded(BudgetReason),
+}
+
+enum EnterOutcome {
+    Linearizable,
+    NotLinearizable,
+    BudgetExceeded(BudgetReason),
+    PushedFrame,
 }
 
 #[derive(Debug, Clone)]
@@ -735,78 +754,288 @@ struct PreparedOp<'a> {
     is_complete: bool,
 }
 
+struct SearchFrame {
+    state: ModelState,
+    complete_cursor: usize,
+    invoke_cursor: usize,
+    undo_start: usize,
+    chosen_op: Option<usize>,
+    candidates: Vec<usize>,
+    next_cand: usize,
+    frame_bytes: usize,
+}
+
 struct SearchCtx<'a> {
     model: ModelKind,
     ops: &'a [PreparedOp<'a>],
-    complete_indices: &'a [usize],
+    complete_count: usize,
+    invoke_order: &'a [usize],
+    limits: SearchLimits,
+    mask: Vec<u64>,
+    state: ModelState,
+    complete_cursor: usize,
+    invoke_cursor: usize,
     visited: BTreeSet<(Vec<u64>, ModelState)>,
+    visited_bytes: usize,
+    live_frame_bytes: usize,
+    undo_bits: Vec<usize>,
+    stack: Vec<SearchFrame>,
     expanded: usize,
-    max_nodes: usize,
 }
 
 impl<'a> SearchCtx<'a> {
-    fn dfs(&mut self, mask: &mut [u64], state: &ModelState) -> SearchOutcome {
-        let mut min_complete: Option<u64> = None;
-        for &idx in self.complete_indices {
-            if !bit_is_set(mask, idx) {
-                if let Some(done) = self.ops[idx].record.complete_ns {
-                    min_complete = Some(min_complete.map_or(done, |cur| cur.min(done)));
-                }
-            }
+    fn would_exceed_memory(&self, extra_bytes: usize) -> bool {
+        match self
+            .visited_bytes
+            .checked_add(self.live_frame_bytes)
+            .and_then(|used| used.checked_add(extra_bytes))
+        {
+            Some(total) => total > self.limits.max_memory_bytes,
+            None => true,
         }
-        let Some(min_complete) = min_complete else {
-            return SearchOutcome::Linearizable;
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.visited_bytes.saturating_add(self.live_frame_bytes)
+    }
+
+    fn advance_complete_cursor(&mut self) {
+        while self.complete_cursor < self.complete_count
+            && bit_is_set(&self.mask, self.complete_cursor)
+        {
+            self.complete_cursor += 1;
+        }
+    }
+
+    fn advance_invoke_cursor(&mut self) {
+        while self.invoke_cursor < self.invoke_order.len()
+            && bit_is_set(&self.mask, self.invoke_order[self.invoke_cursor])
+        {
+            self.invoke_cursor += 1;
+        }
+    }
+
+    fn rollback_undo(&mut self, undo_start: usize, chosen_op: Option<usize>) {
+        let removed = self.undo_bits.len() - undo_start;
+        for idx in self.undo_bits.drain(undo_start..) {
+            clear_bit(&mut self.mask, idx);
+        }
+        self.live_frame_bytes = self
+            .live_frame_bytes
+            .saturating_sub(removed.saturating_mul(8));
+        if let Some(bit) = chosen_op {
+            clear_bit(&mut self.mask, bit);
+        }
+    }
+
+    fn enter_state(&mut self, chosen_op: Option<usize>) -> EnterOutcome {
+        let undo_start = self.undo_bits.len();
+        self.advance_complete_cursor();
+
+        let candidates = loop {
+            if self.complete_cursor >= self.complete_count {
+                return EnterOutcome::Linearizable;
+            }
+            let Some(min_complete) = self.ops[self.complete_cursor].record.complete_ns else {
+                unreachable!("ops[0..complete_count] are all completed ops");
+            };
+
+            self.advance_invoke_cursor();
+            let mut eligible = Vec::new();
+            let mut p = self.invoke_cursor;
+            while p < self.invoke_order.len() {
+                let idx = self.invoke_order[p];
+                if self.ops[idx].record.invoke_ns > min_complete {
+                    break;
+                }
+                if !bit_is_set(&self.mask, idx) {
+                    eligible.push(idx);
+                }
+                p += 1;
+            }
+
+            if eligible.len() == 1 {
+                // `complete_cursor` is unlinearized and invoked `<= min_complete`, so it must be
+                // the sole eligible op and is strictly forced next.
+                let forced_idx = eligible[0];
+                debug_assert_eq!(forced_idx, self.complete_cursor);
+                if self.expanded >= self.limits.max_nodes {
+                    self.rollback_undo(undo_start, chosen_op);
+                    return EnterOutcome::BudgetExceeded(BudgetReason::States);
+                }
+                if self.would_exceed_memory(8) {
+                    let used_bytes = self.total_bytes();
+                    self.rollback_undo(undo_start, chosen_op);
+                    return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
+                }
+                self.expanded += 1;
+
+                let Some(next_state) =
+                    apply_checked(self.model, &self.state, &self.ops[forced_idx])
+                else {
+                    self.rollback_undo(undo_start, chosen_op);
+                    return EnterOutcome::NotLinearizable;
+                };
+                set_bit(&mut self.mask, forced_idx);
+                self.undo_bits.push(forced_idx);
+                self.live_frame_bytes = self.live_frame_bytes.saturating_add(8);
+                self.state = next_state;
+                self.advance_complete_cursor();
+                continue;
+            }
+
+            // Preserve historical deterministic order: completed ops (earliest completion first)
+            // before indeterminate writes (invoke order).
+            eligible.sort_unstable();
+            break eligible;
         };
 
-        if self.expanded >= self.max_nodes {
-            return SearchOutcome::BudgetExceeded;
+        if self.expanded >= self.limits.max_nodes {
+            self.rollback_undo(undo_start, chosen_op);
+            return EnterOutcome::BudgetExceeded(BudgetReason::States);
         }
-        if !self.visited.insert((mask.to_vec(), state.clone())) {
-            return SearchOutcome::NotLinearizable;
+
+        let trimmed_mask = trim_trailing_zeros(&self.mask);
+        let entry_bytes = visited_entry_bytes(&trimmed_mask, &self.state);
+        let frame_bytes = frame_cost_bytes(candidates.len(), &self.state);
+        let visit_key = (trimmed_mask, self.state.clone());
+
+        if self.visited.contains(&visit_key) {
+            self.rollback_undo(undo_start, chosen_op);
+            return EnterOutcome::NotLinearizable;
         }
+
+        let required_bytes = match entry_bytes.checked_add(frame_bytes) {
+            Some(b) => b,
+            None => {
+                let used_bytes = self.total_bytes();
+                self.rollback_undo(undo_start, chosen_op);
+                return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
+            }
+        };
+        if self.would_exceed_memory(required_bytes) {
+            let used_bytes = self.total_bytes();
+            self.rollback_undo(undo_start, chosen_op);
+            return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
+        }
+
+        self.visited.insert(visit_key);
+        self.visited_bytes = self.visited_bytes.saturating_add(entry_bytes);
         self.expanded += 1;
 
-        let mut hit_budget = false;
+        self.stack.push(SearchFrame {
+            state: self.state.clone(),
+            complete_cursor: self.complete_cursor,
+            invoke_cursor: self.invoke_cursor,
+            undo_start,
+            chosen_op,
+            candidates,
+            next_cand: 0,
+            frame_bytes,
+        });
+        self.live_frame_bytes = self.live_frame_bytes.saturating_add(frame_bytes);
+        EnterOutcome::PushedFrame
+    }
 
-        for (idx, op) in self.ops.iter().enumerate() {
-            if bit_is_set(mask, idx) {
-                continue;
-            }
-            // Strict real-time order: cannot linearize an op invoked after any remaining
-            // completed op already returned.
-            if op.record.invoke_ns > min_complete {
-                continue;
-            }
+    fn run(&mut self) -> SearchOutcome {
+        match self.enter_state(None) {
+            EnterOutcome::Linearizable => return SearchOutcome::Linearizable,
+            EnterOutcome::NotLinearizable => return SearchOutcome::NotLinearizable,
+            EnterOutcome::BudgetExceeded(reason) => return SearchOutcome::BudgetExceeded(reason),
+            EnterOutcome::PushedFrame => {}
+        }
 
-            let Some((next_state, model_result)) = apply_model(self.model, state, &op.record.op)
+        while !self.stack.is_empty() {
+            let next_cand = {
+                let frame = self.stack.last_mut().expect("stack is non-empty");
+                if frame.next_cand >= frame.candidates.len() {
+                    None
+                } else {
+                    let idx = frame.candidates[frame.next_cand];
+                    frame.next_cand += 1;
+                    Some(idx)
+                }
+            };
+
+            let Some(cand_idx) = next_cand else {
+                let finished = self.stack.pop().expect("stack is non-empty");
+                self.live_frame_bytes = self.live_frame_bytes.saturating_sub(finished.frame_bytes);
+                self.rollback_undo(finished.undo_start, finished.chosen_op);
+
+                if let Some(parent) = self.stack.last() {
+                    self.state = parent.state.clone();
+                    self.complete_cursor = parent.complete_cursor;
+                    self.invoke_cursor = parent.invoke_cursor;
+                } else {
+                    debug_assert!(self.undo_bits.is_empty());
+                    debug_assert_eq!(self.live_frame_bytes, 0);
+                    return SearchOutcome::NotLinearizable;
+                }
+                continue;
+            };
+
+            let Some(next_state) = apply_checked(self.model, &self.state, &self.ops[cand_idx])
             else {
                 continue;
             };
 
-            if op.is_complete {
-                if op.record.result.as_ref() != Some(&model_result) {
-                    continue;
+            set_bit(&mut self.mask, cand_idx);
+            self.state = next_state;
+            match self.enter_state(Some(cand_idx)) {
+                EnterOutcome::Linearizable => return SearchOutcome::Linearizable,
+                // Stop immediately once a deterministic state or memory limit is reached so the
+                // checker never burns exponential work scanning remaining sibling branches.
+                EnterOutcome::BudgetExceeded(reason) => {
+                    return SearchOutcome::BudgetExceeded(reason);
                 }
-            } else if &next_state == state {
-                // An indeterminate op that leaves state unchanged is identical to omitting it.
-                continue;
+                EnterOutcome::PushedFrame => {}
+                EnterOutcome::NotLinearizable => {
+                    let parent = self.stack.last().expect("parent frame exists");
+                    self.state = parent.state.clone();
+                    self.complete_cursor = parent.complete_cursor;
+                    self.invoke_cursor = parent.invoke_cursor;
+                }
             }
-
-            set_bit(mask, idx);
-            match self.dfs(mask, &next_state) {
-                SearchOutcome::Linearizable => return SearchOutcome::Linearizable,
-                SearchOutcome::BudgetExceeded => hit_budget = true,
-                SearchOutcome::NotLinearizable => {}
-            }
-            clear_bit(mask, idx);
         }
 
-        if hit_budget {
-            SearchOutcome::BudgetExceeded
-        } else {
-            SearchOutcome::NotLinearizable
-        }
+        unreachable!("search exits when the root frame pops")
     }
+}
+
+fn apply_checked(model: ModelKind, state: &ModelState, op: &PreparedOp<'_>) -> Option<ModelState> {
+    let (next_state, model_result) = apply_model(model, state, &op.record.op)?;
+    if op.is_complete {
+        if op.record.result.as_ref() != Some(&model_result) {
+            return None;
+        }
+    } else if &next_state == state {
+        // An indeterminate op that leaves state unchanged is identical to omitting it.
+        return None;
+    }
+    Some(next_state)
+}
+
+fn model_state_bytes(state: &ModelState) -> usize {
+    match state {
+        ModelState::OptString(None) => 16,
+        ModelState::OptString(Some(s)) => 32usize.saturating_add(s.len()),
+        ModelState::Counter(_) => 16,
+        ModelState::Queue(q) => q.iter().fold(32usize, |acc, item| {
+            acc.saturating_add(32).saturating_add(item.len())
+        }),
+    }
+}
+
+fn visited_entry_bytes(trimmed_mask: &[u64], state: &ModelState) -> usize {
+    VISITED_ENTRY_OVERHEAD_BYTES
+        .saturating_add(trimmed_mask.len().saturating_mul(8))
+        .saturating_add(model_state_bytes(state))
+}
+
+fn frame_cost_bytes(candidate_count: usize, state: &ModelState) -> usize {
+    FRAME_OVERHEAD_BYTES
+        .saturating_add(candidate_count.saturating_mul(8))
+        .saturating_add(model_state_bytes(state))
 }
 
 pub(crate) fn check_key_status(
@@ -814,6 +1043,23 @@ pub(crate) fn check_key_status(
     raw_ops: &[HistoryOp],
     model: ModelKind,
     max_nodes: usize,
+) -> KeyCheckStatus {
+    check_key_status_with_limits(
+        key,
+        raw_ops,
+        model,
+        &SearchLimits {
+            max_nodes,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        },
+    )
+}
+
+fn check_key_status_with_limits(
+    key: &str,
+    raw_ops: &[HistoryOp],
+    model: ModelKind,
+    limits: &SearchLimits,
 ) -> KeyCheckStatus {
     for op in raw_ops {
         if let Err(err) = validate_op(op, model, None) {
@@ -835,12 +1081,11 @@ pub(crate) fn check_key_status(
         )
     });
 
-    match verify_prepared_ops(&relevant, model, max_nodes) {
+    match verify_prepared_ops(&relevant, model, limits) {
         SearchOutcome::Linearizable => KeyCheckStatus::Valid,
-        SearchOutcome::BudgetExceeded => KeyCheckStatus::BudgetExceeded(format!(
-            "Key '{key}': search budget ({max_nodes} states) exceeded across {} ops",
-            relevant.len()
-        )),
+        SearchOutcome::BudgetExceeded(reason) => {
+            KeyCheckStatus::BudgetExceeded(format_budget_message(key, limits, relevant.len(), reason))
+        }
         SearchOutcome::NotLinearizable => {
             let details: Vec<String> = relevant.iter().map(format_history_op).collect();
             KeyCheckStatus::NotLinearizable(format!(
@@ -934,10 +1179,10 @@ fn referenced_values(ops: &[HistoryOp], model: ModelKind) -> Option<BTreeSet<Str
     }
 }
 
-fn verify_prepared_ops(ops: &[HistoryOp], model: ModelKind, max_nodes: usize) -> SearchOutcome {
+fn verify_prepared_ops(ops: &[HistoryOp], model: ModelKind, limits: &SearchLimits) -> SearchOutcome {
     let ref_vals = referenced_values(ops, model);
     let mut prepared = Vec::with_capacity(ops.len());
-    let mut complete_indices = Vec::new();
+    let mut complete_count = 0usize;
 
     for op in ops {
         let is_complete = op.complete_ns.is_some();
@@ -956,10 +1201,13 @@ fn verify_prepared_ops(ops: &[HistoryOp], model: ModelKind, max_nodes: usize) ->
                     }
                 }
             }
-        }
-        let idx = prepared.len();
-        if is_complete {
-            complete_indices.push(idx);
+        } else {
+            debug_assert_eq!(
+                prepared.len(),
+                complete_count,
+                "completed ops must precede indeterminate ops"
+            );
+            complete_count += 1;
         }
         prepared.push(PreparedOp {
             record: op,
@@ -967,21 +1215,97 @@ fn verify_prepared_ops(ops: &[HistoryOp], model: ModelKind, max_nodes: usize) ->
         });
     }
 
-    if complete_indices.is_empty() {
+    if complete_count == 0 {
         return SearchOutcome::Linearizable;
     }
 
-    let words = prepared.len().div_ceil(64);
-    let mut mask = vec![0u64; words];
+    let mut invoke_order: Vec<usize> = (0..prepared.len()).collect();
+    invoke_order.sort_by_key(|&idx| (prepared[idx].record.invoke_ns, idx));
+
+    // Phase 1: peel strictly forced single-op prefixes at the root without allocating mask/visited/stack.
+    let mut state = ModelState::initial(model);
+    let mut root_complete = 0usize;
+    let mut root_invoke = 0usize;
+    let mut expanded = 0usize;
+
+    while root_complete < complete_count {
+        let forced_op = &prepared[root_complete];
+        let Some(min_complete) = forced_op.record.complete_ns else {
+            unreachable!("prepared[0..complete_count] are all completed ops");
+        };
+        debug_assert!(forced_op.record.invoke_ns <= min_complete);
+
+        while root_invoke < invoke_order.len() && invoke_order[root_invoke] < root_complete {
+            root_invoke += 1;
+        }
+
+        let mut p = root_invoke;
+        let mut eligible_count = 0usize;
+        while p < invoke_order.len() {
+            let idx = invoke_order[p];
+            if prepared[idx].record.invoke_ns > min_complete {
+                break;
+            }
+            if idx >= root_complete {
+                eligible_count += 1;
+                if eligible_count > 1 {
+                    break;
+                }
+            }
+            p += 1;
+        }
+
+        if eligible_count != 1 {
+            break;
+        }
+
+        if expanded >= limits.max_nodes {
+            return SearchOutcome::BudgetExceeded(BudgetReason::States);
+        }
+        expanded += 1;
+
+        match apply_checked(model, &state, forced_op) {
+            Some(next_state) => {
+                state = next_state;
+                root_complete += 1;
+            }
+            None => return SearchOutcome::NotLinearizable,
+        }
+    }
+
+    if root_complete == complete_count {
+        return SearchOutcome::Linearizable;
+    }
+
+    // Phase 2: compact past the permanently linearized root prefix and run iterative frame-based DFS.
+    let active = &prepared[root_complete..];
+    let active_complete_count = complete_count - root_complete;
+    let active_invoke_order: Vec<usize> = invoke_order[root_invoke..]
+        .iter()
+        .copied()
+        .filter(|&idx| idx >= root_complete)
+        .map(|idx| idx - root_complete)
+        .collect();
+
+    let words = active.len().div_ceil(64);
     let mut ctx = SearchCtx {
         model,
-        ops: &prepared,
-        complete_indices: &complete_indices,
+        ops: active,
+        complete_count: active_complete_count,
+        invoke_order: &active_invoke_order,
+        limits: *limits,
+        mask: vec![0u64; words],
+        state,
+        complete_cursor: 0,
+        invoke_cursor: 0,
         visited: BTreeSet::new(),
-        expanded: 0,
-        max_nodes,
+        visited_bytes: 0,
+        live_frame_bytes: 0,
+        undo_bits: Vec::new(),
+        stack: Vec::new(),
+        expanded,
     };
-    ctx.dfs(&mut mask, &ModelState::initial(model))
+    ctx.run()
 }
 
 #[inline]
@@ -2276,5 +2600,670 @@ mod tests {
             check_generic_linearizability(&kv_ops, ModelKind::Kv),
             GenericLinearizabilityResult::Valid
         );
+    }
+
+    #[test]
+    fn sequential_20k_and_100k_reads_complete_without_abort() {
+        for n in [20_000u64, 100_000u64] {
+            let mut history = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                history.push(mk_op(
+                    i + 1,
+                    1,
+                    "k0",
+                    i * 10,
+                    Some(i * 10 + 5),
+                    GenericOp::Get,
+                    Some(GenericResult::Value { value: None }),
+                ));
+            }
+            assert_eq!(
+                check_generic_linearizability(&history, ModelKind::Kv),
+                GenericLinearizabilityResult::Valid,
+                "n={n} sequential reads must pass without stack overflow"
+            );
+        }
+
+        // Prefix + small concurrent block + suffix exercises root compaction and mask trimming.
+        let mut sandwiched = Vec::with_capacity(20_005);
+        for i in 0..10_000u64 {
+            sandwiched.push(mk_op(
+                i + 1,
+                1,
+                "k0",
+                i * 10,
+                Some(i * 10 + 5),
+                GenericOp::Get,
+                Some(GenericResult::Value { value: None }),
+            ));
+        }
+        let base = 100_000u64;
+        sandwiched.push(mk_op(
+            10_001,
+            1,
+            "k0",
+            base,
+            Some(base + 50),
+            GenericOp::Put { value: "a".into() },
+            Some(GenericResult::Ok),
+        ));
+        sandwiched.push(mk_op(
+            10_002,
+            2,
+            "k0",
+            base + 5,
+            Some(base + 55),
+            GenericOp::Put { value: "b".into() },
+            Some(GenericResult::Ok),
+        ));
+        sandwiched.push(mk_op(
+            10_003,
+            3,
+            "k0",
+            base + 60,
+            Some(base + 65),
+            GenericOp::Get,
+            Some(GenericResult::Value {
+                value: Some("a".into()),
+            }),
+        ));
+        for i in 0..10_000u64 {
+            let t = base + 70 + i * 10;
+            sandwiched.push(mk_op(
+                10_004 + i,
+                1,
+                "k0",
+                t,
+                Some(t + 5),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("a".into()),
+                }),
+            ));
+        }
+        assert_eq!(
+            check_generic_linearizability(&sandwiched, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+    }
+
+    #[test]
+    fn word_boundaries_63_64_65_and_129_ops_preserve_full_mask() {
+        for n in [63usize, 64, 65, 129] {
+            let mut valid = Vec::with_capacity(n);
+            valid.push(mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                None,
+                GenericOp::Put {
+                    value: "late".into(),
+                },
+                None,
+            ));
+            for i in 0..(n - 2) {
+                let t = 10 + (i as u64) * 10;
+                valid.push(mk_op(
+                    (i + 2) as u64,
+                    2,
+                    "k0",
+                    t,
+                    Some(t + 5),
+                    GenericOp::Get,
+                    Some(GenericResult::Value { value: None }),
+                ));
+            }
+            let last_t = 10 + ((n - 2) as u64) * 10;
+            valid.push(mk_op(
+                n as u64,
+                3,
+                "k0",
+                last_t,
+                Some(last_t + 5),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("late".into()),
+                }),
+            ));
+            assert_eq!(
+                check_generic_linearizability(&valid, ModelKind::Kv),
+                GenericLinearizabilityResult::Valid,
+                "valid n={n} word-boundary history failed"
+            );
+
+            let mut invalid = Vec::with_capacity(n);
+            invalid.push(mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                None,
+                GenericOp::Put {
+                    value: "late".into(),
+                },
+                None,
+            ));
+            for i in 0..(n - 3) {
+                let t = 10 + (i as u64) * 10;
+                invalid.push(mk_op(
+                    (i + 2) as u64,
+                    2,
+                    "k0",
+                    t,
+                    Some(t + 5),
+                    GenericOp::Get,
+                    Some(GenericResult::Value { value: None }),
+                ));
+            }
+            let t_obs = 10 + ((n - 3) as u64) * 10;
+            invalid.push(mk_op(
+                (n - 1) as u64,
+                3,
+                "k0",
+                t_obs,
+                Some(t_obs + 5),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("late".into()),
+                }),
+            ));
+            let t_stale = t_obs + 10;
+            invalid.push(mk_op(
+                n as u64,
+                2,
+                "k0",
+                t_stale,
+                Some(t_stale + 5),
+                GenericOp::Get,
+                Some(GenericResult::Value { value: None }),
+            ));
+            assert!(
+                matches!(
+                    check_generic_linearizability(&invalid, ModelKind::Kv),
+                    GenericLinearizabilityResult::Violation { .. }
+                ),
+                "invalid n={n} word-boundary history must violate"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_rollback_restores_mask_state_and_forced_peels() {
+        let history = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                Some(50),
+                GenericOp::Put { value: "a".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k0",
+                0,
+                Some(50),
+                GenericOp::Put { value: "b".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                3,
+                3,
+                "k0",
+                60,
+                Some(70),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("a".into()),
+                }),
+            ),
+            mk_op(
+                4,
+                3,
+                "k0",
+                80,
+                Some(90),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("a".into()),
+                }),
+            ),
+            mk_op(
+                5,
+                4,
+                "k0",
+                100,
+                Some(110),
+                GenericOp::Put { value: "x".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                6,
+                3,
+                "k0",
+                120,
+                Some(130),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("x".into()),
+                }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&history, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+
+        // Branch 1 peels 3 forced ops (Put("x"), Get("x"), Get("x")), fails at Get("y"),
+        // rolls back all 3 `undo_bits`, and Branch 2 repeats before returning Violation.
+        let multi_peel_rollback_viol = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                Some(50),
+                GenericOp::Put { value: "a".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k0",
+                0,
+                Some(50),
+                GenericOp::Put { value: "b".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                3,
+                3,
+                "k0",
+                60,
+                Some(70),
+                GenericOp::Put { value: "x".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                4,
+                3,
+                "k0",
+                80,
+                Some(90),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("x".into()),
+                }),
+            ),
+            mk_op(
+                5,
+                3,
+                "k0",
+                100,
+                Some(110),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("x".into()),
+                }),
+            ),
+            mk_op(
+                6,
+                3,
+                "k0",
+                120,
+                Some(130),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("y".into()),
+                }),
+            ),
+        ];
+        assert!(matches!(
+            check_generic_linearizability(&multi_peel_rollback_viol, ModelKind::Kv),
+            GenericLinearizabilityResult::Violation { .. }
+        ));
+
+        // Ensure multi-step rollback works cleanly for Queue as well (non-trivial heap state).
+        let queue_rollback = vec![
+            mk_op(
+                1,
+                1,
+                "q",
+                0,
+                Some(50),
+                GenericOp::Enqueue { item: "a".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "q",
+                0,
+                Some(50),
+                GenericOp::Enqueue { item: "b".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                3,
+                3,
+                "q",
+                60,
+                Some(70),
+                GenericOp::Dequeue,
+                Some(GenericResult::Item {
+                    item: Some("b".into()),
+                }),
+            ),
+            mk_op(
+                4,
+                3,
+                "q",
+                80,
+                Some(90),
+                GenericOp::Dequeue,
+                Some(GenericResult::Item {
+                    item: Some("a".into()),
+                }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&queue_rollback, ModelKind::Queue),
+            GenericLinearizabilityResult::Valid
+        );
+    }
+
+    #[test]
+    fn unresolved_writes_crossing_split_are_preserved() {
+        let valid_put = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                Some(10),
+                GenericOp::Put {
+                    value: "init".into(),
+                },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k0",
+                20,
+                Some(30),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("init".into()),
+                }),
+            ),
+            mk_op(
+                3,
+                3,
+                "k0",
+                25,
+                None,
+                GenericOp::Put {
+                    value: "late".into(),
+                },
+                None,
+            ),
+            mk_op(
+                4,
+                2,
+                "k0",
+                40,
+                Some(50),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("init".into()),
+                }),
+            ),
+            mk_op(
+                5,
+                2,
+                "k0",
+                60,
+                Some(70),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("late".into()),
+                }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&valid_put, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+
+        let invalid_put = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                Some(10),
+                GenericOp::Put {
+                    value: "init".into(),
+                },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                3,
+                "k0",
+                25,
+                None,
+                GenericOp::Put {
+                    value: "late".into(),
+                },
+                None,
+            ),
+            mk_op(
+                3,
+                2,
+                "k0",
+                40,
+                Some(50),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("late".into()),
+                }),
+            ),
+            mk_op(
+                4,
+                2,
+                "k0",
+                60,
+                Some(70),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("init".into()),
+                }),
+            ),
+        ];
+        assert!(matches!(
+            check_generic_linearizability(&invalid_put, ModelKind::Kv),
+            GenericLinearizabilityResult::Violation { .. }
+        ));
+
+        // Unresolved Delete crossing a split must remain eligible to erase "init" later.
+        let valid_delete = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                Some(10),
+                GenericOp::Put {
+                    value: "init".into(),
+                },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k0",
+                20,
+                Some(30),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("init".into()),
+                }),
+            ),
+            mk_op(3, 3, "k0", 25, None, GenericOp::Delete, None),
+            mk_op(
+                4,
+                2,
+                "k0",
+                40,
+                Some(50),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("init".into()),
+                }),
+            ),
+            mk_op(
+                5,
+                2,
+                "k0",
+                60,
+                Some(70),
+                GenericOp::Get,
+                Some(GenericResult::Value { value: None }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&valid_delete, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+    }
+
+    #[test]
+    fn hostile_overlap_returns_inconclusive_under_state_and_memory_bounds() {
+        let mut hostile = Vec::with_capacity(25);
+        for i in 0..24u64 {
+            hostile.push(mk_op(
+                i + 1,
+                i + 1,
+                "k0",
+                0,
+                Some(100),
+                GenericOp::Put {
+                    value: format!("v{i}"),
+                },
+                Some(GenericResult::Ok),
+            ));
+        }
+        hostile.push(mk_op(
+            25,
+            25,
+            "k0",
+            0,
+            Some(100),
+            GenericOp::Get,
+            Some(GenericResult::Value {
+                value: Some("ghost".into()),
+            }),
+        ));
+
+        match check_generic_linearizability(&hostile, ModelKind::Kv) {
+            GenericLinearizabilityResult::Inconclusive {
+                key,
+                message,
+                coverage,
+                ..
+            } => {
+                assert_eq!(key, "k0");
+                assert_eq!(coverage, CheckCoverage::Unknown);
+                assert!(message.contains("search budget"), "unexpected msg: {message}");
+            }
+            other => panic!("expected Inconclusive (state budget), got {other:?}"),
+        }
+
+        let mem_limits = SearchLimits {
+            max_nodes: 1_000_000,
+            max_memory_bytes: 16 * 1024,
+        };
+        match check_generic_linearizability_with_limits(&hostile, ModelKind::Kv, &mem_limits) {
+            GenericLinearizabilityResult::Inconclusive { key, message, .. } => {
+                assert_eq!(key, "k0");
+                assert!(
+                    message.contains("search memory budget"),
+                    "unexpected msg: {message}"
+                );
+            }
+            other => panic!("expected Inconclusive (memory budget), got {other:?}"),
+        }
+
+        let mut deep = Vec::with_capacity(5_001);
+        for i in 0..5_000u64 {
+            deep.push(mk_op(
+                i + 1,
+                i + 1,
+                "k0",
+                0,
+                Some(10_000),
+                GenericOp::Put {
+                    value: format!("d{i}"),
+                },
+                Some(GenericResult::Ok),
+            ));
+        }
+        deep.push(mk_op(
+            5_001,
+            5_001,
+            "k0",
+            0,
+            Some(10_000),
+            GenericOp::Get,
+            Some(GenericResult::Value {
+                value: Some("ghost".into()),
+            }),
+        ));
+        let deep_limits = SearchLimits {
+            max_nodes: 200_000,
+            max_memory_bytes: 8 * 1024 * 1024,
+        };
+        assert!(matches!(
+            check_generic_linearizability_with_limits(&deep, ModelKind::Kv, &deep_limits),
+            GenericLinearizabilityResult::Inconclusive { message, .. }
+                if message.contains("search memory budget")
+        ));
+
+        let zero_mem = SearchLimits {
+            max_nodes: 100,
+            max_memory_bytes: 0,
+        };
+        let two_concurrent = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                Some(10),
+                GenericOp::Put { value: "a".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k0",
+                0,
+                Some(10),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("a".into()),
+                }),
+            ),
+        ];
+        assert!(matches!(
+            check_generic_linearizability_with_limits(&two_concurrent, ModelKind::Kv, &zero_mem),
+            GenericLinearizabilityResult::Inconclusive { message, .. }
+                if message.contains("search memory budget")
+        ));
     }
 }

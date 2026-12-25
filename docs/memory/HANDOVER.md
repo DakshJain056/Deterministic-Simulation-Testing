@@ -397,3 +397,29 @@
   - `TMPDIR="$(pwd)/.git/ticket-evidence/T26/tmp" ./scripts/check_determinism.sh 42 apocalypse 30s`: exit `0` — Run 1 & Run 2 Blake3: `00160bd3cd3e36e04a985c4ca6bbddb8379178160b17c0d420bf3a05c08a3fe9`.
 - **Evidence:** Local Git directory `.git/ticket-evidence/T26/` (`repro.log`, `repro.exit`, `test-oracle.log`, `test-oracle.exit`, `worktree-gate.log`, `worktree-gate.exit`, `determinism.log`, `determinism.exit`).
 - **Remaining uncertainty / open items:** Pass 0 (`T21`–`T26`) is now complete. `check_determinism.sh` covers only the CLI trace digest until `T40`, and executed WASM parity awaits `T39`. Next ticket: `T27` (`Make both search engines stack-safe`, Pass 1, suggested model Sol).
+
+## Handover — T27: Make both search engines stack-safe
+
+- **Date:** 2026-12-26
+- **Files:** `crates/oracle/src/linearizability.rs`, `crates/oracle/src/generic_models.rs`, `crates/oracle/src/lib.rs`, `specs/STATUS.md` (T27 row only), `docs/memory/DECISIONS.md`, `docs/memory/WORKAROUNDS_AND_GOTCHAS.md`, and this handover (`specs/tickets/T27.md` newly tracked unchanged on delivery).
+- **Decisions & Gotchas Logged:** `ADR-030`, `GOTCHA-025`.
+- **Regression (pre-fix):** Standalone release binary against pre-fix `oracle` (`.git/ticket-evidence/T27/repro_{v1,v2}_{20000,100000}.log`): `v1 20000` exited `0` (fit 8 MiB main stack), `v1 100000` exited `134` (`stack overflow`), `v2 20000` exited `134` (`stack overflow`), `v2 100000` exited `134` (`stack overflow`).
+- **Changes:** Replaced recursive `dfs` in both `linearizability.rs` and `generic_models.rs` with Phase 1 iterative forced-prefix peeling over `invoke_order` (charging `expanded += 1` to preserve `max_nodes: 1`/`2` inconclusive contracts, compacting past `root_complete` before allocating `mask`/`visited`/`stack`), plus Phase 2 explicit heap `SearchFrame` DFS with in-branch forced-prefix peeling, LIFO `undo_bits` rollback (`debug_assert!` empty/`0` on exit), `trim_trailing_zeros` canonical `visited` keys, fixed architecture-independent byte accounting (`DEFAULT_MAX_MEMORY_BYTES = 64 * 1024 * 1024`, zero wall-clock checks), and immediate return on `BudgetExceeded` (`GOTCHA-025`). Kept `LinearizabilityConfig` untouched and exported `SearchLimits`, `DEFAULT_MAX_MEMORY_BYTES`, `check_linearizability_with_limits`, and `check_generic_linearizability_with_limits` from `crates/oracle/src/lib.rs`. Added 5 tests per engine (`20k`/`100k` sequential + sandwiched prefix/block/suffix, `63`/`64`/`65`/`129` word-boundary valid+invalid histories, branch rollback with multi-op `undo_bits` and `Queue`, unresolved writes/`Cas`/`Delete` crossing splits, and hostile overlap returning `Inconclusive` under state/memory/deep/zero caps).
+- **Release elapsed time & peak RSS (`.git/ticket-evidence/T27/bench.log`, `os.wait4` `ru_maxrss`):**
+  - `v1 20000`: `exit=0`, `8.992 ms`, `maxrss=16,232 KiB` (`Valid`)
+  - `v1 100000`: `exit=0`, `47.608 ms`, `maxrss=72,528 KiB` (`Valid`)
+  - `v2 20000`: `exit=0`, `7.542 ms`, `maxrss=13,216 KiB` (`Valid`)
+  - `v2 100000`: `exit=0`, `42.123 ms`, `maxrss=56,280 KiB` (`Valid`)
+  - `v1 hostile` (24 overlapping `Put`s + `Get("ghost")`): `exit=0`, `649.208 ms`, `maxrss=31,380 KiB` (`Inconclusive`, `200000 states`)
+  - `v2 hostile` (24 overlapping `Put`s + `Get("ghost")`): `exit=0`, `636.801 ms`, `maxrss=33,640 KiB` (`Inconclusive`, `200000 states`)
+  - `v1 deep` (5,000 overlapping `Put`s + `Get("ghost")`): `exit=0`, `55.492 ms`, `maxrss=79,848 KiB` (`Inconclusive`, `67108864 bytes; used 67090938`)
+  - `v2 deep` (5,000 overlapping `Put`s + `Get("ghost")`): `exit=0`, `54.159 ms`, `maxrss=79,204 KiB` (`Inconclusive`, `67108864 bytes; used 67090938`)
+- **Exact verification commands & results:**
+  - `TMPDIR="$(pwd)/.git/ticket-evidence/T27/tmp" RUST_TEST_THREADS=1 cargo test --locked -p oracle`: exit `0` (`58` passed, `0` failed, `0` ignored, `11.46s`).
+  - `TMPDIR="$(pwd)/.git/ticket-evidence/T27/tmp" RUST_TEST_THREADS=1 cargo test --locked --release -p oracle`: exit `0` (`58` passed, `0` failed, `0` ignored, `2.99s`).
+  - `TMPDIR="$(pwd)/.git/ticket-evidence/T27/tmp" RUST_TEST_THREADS=1 CARGO_BUILD_JOBS=2 ./scripts/gate_ticket.sh`: exit `0` — `OK: raft-core is strictly Sans-IO.`, Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`), `PASS: All mechanical gates succeeded!`, `124` passed, `0` failed, `0` ignored (`chaos-cli`: 13 in `23.40s`, `chaos-proxy`: 13 in `0.09s`, `chaos-wasm`: 6 in `4.97s`, `oracle`: 58 in `11.25s`, `raft-core`: 19 in `0.01s`, `real-runtime`: 4 in `0.03s`, `sim-kernel` unit: 10 in `1.18s`, `phase2_cluster`: 1 in `31.11s`).
+  - `TMPDIR="$(pwd)/.git/ticket-evidence/T27/tmp" ./scripts/check_determinism.sh 42 apocalypse 30s`: exit `0` — Run 1 & Run 2 Blake3: `00160bd3cd3e36e04a985c4ca6bbddb8379178160b17c0d420bf3a05c08a3fe9`.
+  - `TMPDIR="$(pwd)/.git/ticket-evidence/T27/tmp" cargo check --locked --target wasm32-unknown-unknown -p chaos-wasm`: exit `0` (`0` warnings, `1.06s`).
+  - `git diff --check crates/ specs/STATUS.md`: `DIFF_CHECK_OK`.
+- **Evidence:** Local Git directory `.git/ticket-evidence/T27/` (`repro.rs`, `repro_{v1,v2}_{20000,100000}.log`, `bench.rs`, `bench.log`, `test-oracle-debug.log`, `test-oracle-release.log`, `worktree-gate.log`, `worktree-gate.exit`, `determinism.log`, `determinism.exit`, `wasm32-check.log`, `wasm32-check.exit`).
+- **Remaining uncertainty / open items:** Executed `wasm32` parity awaits `T39` (only compilation was checked here), and `check_determinism.sh` covers only the CLI trace digest until `T40`. `minimize_conflict` in `linearizability.rs` still iterates prefixes linearly (`MINIMIZE_TRIAL_MAX_NODES = 20_000`) though it is now stack-safe. Next ticket: `T28` (`Preserve the independent reference checker`, Pass 1, suggested model Sol).
