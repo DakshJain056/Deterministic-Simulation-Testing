@@ -141,3 +141,9 @@
 - **Root Cause:** Newer Clippy tightened `needless_range_loop` detection on `for id in 0..5 { cluster.nodes[id].snapshot(); }` where `id` is otherwise only interpolated into the `assert_eq!` message.
 - **Fix / Workaround:** Replaced the range loop with `for (id, node) in cluster.nodes.iter().enumerate() { let snap = node.snapshot(); ... }`.
 - **Rule for Future Agents:** **Prefer `.iter().enumerate()` over `for i in 0..N { slice[i] ... }` so newer CI Clippy versions never trip `needless_range_loop` under `-D warnings`.**
+
+## GOTCHA-019: A baseline replay exit can accompany a violation
+
+- **Ticket / Files:** T21 (`docs/backend/baseline.md`, frozen `chaos-cli replay`)
+- **Behavior:** The old replay command returns exit 0 when it completes a replay that reports an injected violation. This is the historical contract in [ADR-015 for T10](DECISIONS.md#adr-015-cli-metrics). T21 changed documentation and found no new runtime failure.
+- **Rule for Future Agents:** **Use the recorded verdict or trace violation field when comparing pre-remediation replays. Preserve known failures as data.**

@@ -25,3 +25,9 @@
 | `T18` | V2 Opt-4 | `chaos-wasm` | Hydrogen | DONE | Sans-IO `wasm-bindgen` bridge (`WasmChaosLab`, `wasm32-unknown-unknown` check exit `0`, 5 native unit tests, 88 workspace tests passed) |
 | `T19` | V2 Opt-4 | `viewer` | Helium | DONE | Dual-mode WASM Chaos Lab + Universal Inspector (`build_wasm_viewer.sh`, `TraceFile` + JSON/NDJSON `HistoryOp`, browser verified on `figure8.json`, `stale_leader_read.json`, `sample_buggy_lock.jsonl`, `sample_valid_kv.jsonl`, fallback banner; `88` tests passed; `wasm-pack` absent locally) |
 | `T20` | V2 Final | `.github`, `README.md` | Hydrogen | DONE | CI + Pages WASM deploy workflows (`YAML_OK`) + tool-positioned `README.md` (`28/28` `T13` lines preserved, `25/25` links OK); `gate_ticket.sh` (`88` passed), `check_determinism.sh` (`00160bd3...`), `wasm32` check & `verify` quickstarts PASS |
+
+## Backend queue
+
+| ID | State | Worker | Pass | Priority | Requires | Card |
+|---|---|---|---|---|---|---|
+| T21 | DONE | Luna | 0 | P0 | no earlier ticket | [Establish the baseline and ticket rules](tickets/T21.md) |

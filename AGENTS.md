@@ -4,7 +4,8 @@
 Build a dual-runtime, Sans-IO Raft cluster tested by a single-seed Deterministic Simulation Testing (DST) kernel, Jepsen-style linearizability checker, 5-bug mutation suite, and interactive Lamport trace viewer.
 
 ## Operating Mode (Optimized for Atomic Tickets)
-1. **Work strictly ONE ticket at a time** from `specs/tickets/T00.md` .. `T13.md`. Never expand scope beyond the active ticket's listed files.
+1. **Work strictly ONE ticket at a time** from `specs/tickets/` (historical T00–T20, backend T21–T68). Never expand scope beyond the active ticket's listed files.
+   - Use the [status board](specs/STATUS.md) for ticket state and the selected card for scope and acceptance checks.
 2. **Read Memory First (Mandatory):** Before writing any code, ALWAYS read:
    - `docs/memory/WORKAROUNDS_AND_GOTCHAS.md` (so you do not repeat solved bugs)
    - `docs/memory/HANDOVER.md` (last 2 entries for current repo state)

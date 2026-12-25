@@ -128,6 +128,8 @@
 - **Alternatives Considered:** Shortening `SimConfig::duration_ns` to `V.timestamp_ns + 500ms` inside `ddmin` (breaks `generate_fault_schedule` — see `GOTCHA-009`), or running only pairwise/single removal without chunk isolation (slower on long fault lists).
 - **Consequences / Notes for Later Agents:** `T10`'s `--shrink` flag can call `oracle::shrink(&cfg)` directly and serialize `result.trace_file`. Both `WhiteBoxOracle` and `Linearizability` violations are supported transparently via `run_with_oracles`.
 
+<a id="adr-015-cli-metrics"></a>
+
 ## ADR-015: `MetricsObserver` Wrapping, Trace-Hash CLI Contract & Exit-Code Semantics
 - **Date / Ticket:** 2026-12-25 / T10
 - **Status:** Accepted
@@ -135,6 +137,8 @@
 - **Decision:** Wrap `OracleObserver` (backed by `TraceRecorder::new().with_max_events(0)`) inside a CLI-local `MetricsObserver` that records leaderless failover gaps (`>=1 -> 0 -> >=1` live leaders after initial election, ignoring initial bootstrap and reporting `N/A` when zero failovers occur). Print `TraceRecorder::blake3_hash()` for `--print-hash-only` so it matches `TraceFile::metadata.blake3_hash`, isolate `std::time::Instant` in a single `WallTimer` struct with `#[allow(clippy::disallowed_types)]` (`ADR-001`), exit `1` from `fuzz` on any safety/linearizability/liveness failure (always picking the lowest failing seed deterministically), and exit `0` from `replay` (including `--shrink`/`--export-trace`) and `benchmark-mutations` when execution succeeds.
 - **Alternatives Considered:** Adding failover metrics inside `sim-kernel` (violates `T10`'s `crates/chaos-cli`-only ownership), printing `SimOutcome::blake3_hash` (would differ from `TraceFile::metadata.blake3_hash`), or exiting non-zero from `replay` on an intentionally replayed bug (breaks export pipelines).
 - **Consequences / Notes for Later Agents:** `T13` can run `chaos-cli fuzz`, `chaos-cli replay --shrink --export-trace`, and `chaos-cli benchmark-mutations` directly in `--release`. Note that `replay` exits `0` even when displaying a violation; check `fuzz` exit status or `TraceFile::violation` in automation.
+
+<a id="adr-015-real-runtime"></a>
 
 ## ADR-015: `PeerFrame` Envelope, Two-Phase `FileStore` & Self-Contained DST Baseline in `real-runtime`
 - **Date / Ticket:** 2026-12-25 / T11
@@ -207,3 +211,10 @@
 - **Decision:** Keep `.github/workflows/ci.yml` as a single cached job (`dtolnay/rust-toolchain@stable` with `clippy` + `wasm32-unknown-unknown`, `Swatinem/rust-cache@v2`) running `gate_ticket.sh`, `check_determinism.sh`, `cargo check --target wasm32-unknown-unknown -p chaos-wasm`, and `chaos-cli verify examples/sample_valid_kv.jsonl --model kv` (reusing the `--release` binary built by `check_determinism.sh`). In `.github/workflows/pages.yml`, install `wasm-pack` via the official RustWasm `init.sh` installer, invoke `./scripts/build_wasm_viewer.sh`, verify required `viewer/` assets, deploy `viewer/` directly at the site root (`https://dakshjain056.github.io/Deterministic-Simulation-Testing/`) with `pages: write` / `id-token: write` and `cancel-in-progress: false`, and run on `push` to `main` + `workflow_dispatch`. Upgrade `README.md` with the 3-in-1 tool pitch, honest comparison table, 30-second quickstarts (noting V2 pre-swap `Cas`), and verbatim preservation of all `T13` tables (`28/28` lines matched).
 - **Alternatives Considered:** Installing `wasm-pack` via `cargo install` (adds minutes of CI build time), deploying repo root instead of `viewer/` (exposes unrelated files and breaks `./pkg/chaos_wasm.js` resolution), or rewriting `T13` benchmark summaries (violates zero-trust preservation).
 - **Consequences / Notes for Later Agents:** In GitHub repository settings, ensure Pages **Source** is set to **GitHub Actions** once pushed so `deploy-pages@v4` publishes live at `https://dakshjain056.github.io/Deterministic-Simulation-Testing/`. All planned tickets `T00`–`T20` are complete.
+
+## ADR-024: Freeze the backend baseline and scope each ticket
+
+- **Date / Ticket:** 2026-12-26 / T21
+- **Status:** Accepted
+- **Decision:** Pin baseline evidence to the audited commit and lockfile. Record fresh runs separately from historical audit observations. Use the board for ownership and the selected card for the write scope and gates. Give the existing ADR-015 entries [CLI](#adr-015-cli-metrics) and [runtime](#adr-015-real-runtime) aliases while keeping their original headings and text.
+- **Alternatives considered:** Treating the historical audit observations as current checks would obscure unavailable artifacts. Renumbering either ADR-015 would change existing references. Shipping the full draft queue in T21 would exceed the selected card's scope.
