@@ -6,8 +6,8 @@
 
 use crate::bugs::BugConfig;
 use crate::rpc::{
-    Effect, Input, KvCommand, KvResult, LogIndex, NodeId, NodeSnapshot, PersistentState, RaftRpc,
-    Role, Term, TimerKind,
+    Effect, Input, KvCommand, KvResult, LogEntry, LogIndex, NodeId, NodeSnapshot, PersistentState,
+    RaftRpc, Role, Term, TimerKind,
 };
 use crate::state::{
     RaftLog, SplitMix64, ELECTION_TIMEOUT_MAX_NS, ELECTION_TIMEOUT_MIN_NS, HEARTBEAT_INTERVAL_NS,
@@ -151,7 +151,7 @@ impl RaftNode {
                 }
                 self.active_heartbeat_timer = None;
                 if self.role == Role::Leader {
-                    self.broadcast_heartbeats(out);
+                    self.broadcast_append_entries(out);
                     self.schedule_heartbeat_timer(out);
                 }
             }
@@ -174,16 +174,37 @@ impl RaftNode {
                 leader_id,
                 prev_log_index,
                 prev_log_term,
-                entries: _,
-                leader_commit: _,
+                entries,
+                leader_commit,
                 read_round,
-            } => self.handle_append_entries(from, term, leader_id, prev_log_index, prev_log_term, read_round, out),
-            RaftRpc::AppendEntriesReply { term, .. } => {
-                if term > self.current_term {
-                    self.step_down(term, out);
-                    self.emit_persist(out, true);
-                }
-            }
+            } => self.handle_append_entries(
+                from,
+                term,
+                leader_id,
+                prev_log_index,
+                prev_log_term,
+                entries,
+                leader_commit,
+                read_round,
+                out,
+            ),
+            RaftRpc::AppendEntriesReply {
+                term,
+                success,
+                match_index,
+                conflict_term,
+                conflict_index,
+                read_round,
+            } => self.handle_append_entries_reply(
+                from,
+                term,
+                success,
+                match_index,
+                conflict_term,
+                conflict_index,
+                read_round,
+                out,
+            ),
         }
     }
 
@@ -304,7 +325,9 @@ impl RaftNode {
         term: Term,
         leader_id: NodeId,
         prev_log_index: LogIndex,
-        _prev_log_term: Term,
+        prev_log_term: Term,
+        entries: Vec<LogEntry>,
+        leader_commit: LogIndex,
         read_round: u64,
         out: &mut Vec<Effect>,
     ) {
@@ -337,13 +360,132 @@ impl RaftNode {
         self.leader_id = Some(leader_id);
         self.reset_election_timer(out);
 
+        // ADR-007: echo rpc term under Bug 4 so the stale leader does not immediately step down.
         let reply_term = if is_stale_bug { term } else { self.current_term };
+
+        // Bug 5: skip prev_log_index/prev_log_term consistency check and prematurely apply entries.
+        if self.bugs.unordered_commit {
+            let mut max_idx = prev_log_index;
+            let mut log_modified = false;
+            for entry in entries {
+                max_idx = max_idx.max(entry.index);
+                self.apply_kv_command(&entry.cmd);
+                self.last_applied = self.last_applied.max(entry.index);
+                if entry.index <= self.log.last_log_index() {
+                    if self.log.term_at(entry.index) != Some(entry.term) {
+                        self.log.truncate_from(entry.index);
+                        self.log.push(entry);
+                        log_modified = true;
+                    }
+                } else if entry.index == self.log.last_log_index() + 1 {
+                    self.log.push(entry);
+                    log_modified = true;
+                }
+            }
+            if log_modified {
+                self.emit_persist(out, true);
+            }
+            if max_idx > self.commit_index {
+                self.commit_index = max_idx;
+            }
+            if leader_commit > self.commit_index {
+                self.commit_index = leader_commit;
+            }
+            out.push(Effect::Send {
+                to: from,
+                rpc: RaftRpc::AppendEntriesReply {
+                    term: reply_term,
+                    success: true,
+                    match_index: max_idx,
+                    conflict_term: None,
+                    conflict_index: 0,
+                    read_round,
+                },
+            });
+            return;
+        }
+
+        // Strict Raft §5.3 prefix check with O(terms) fast-backtracking hints.
+        match self.log.term_at(prev_log_index) {
+            None => {
+                out.push(Effect::Send {
+                    to: from,
+                    rpc: RaftRpc::AppendEntriesReply {
+                        term: reply_term,
+                        success: false,
+                        match_index: 0,
+                        conflict_term: None,
+                        conflict_index: self.log.last_log_index() + 1,
+                        read_round,
+                    },
+                });
+                return;
+            }
+            Some(local_term) if local_term != prev_log_term => {
+                let mut conflict_index = prev_log_index;
+                while conflict_index > 1 && self.log.term_at(conflict_index - 1) == Some(local_term)
+                {
+                    conflict_index -= 1;
+                }
+                out.push(Effect::Send {
+                    to: from,
+                    rpc: RaftRpc::AppendEntriesReply {
+                        term: reply_term,
+                        success: false,
+                        match_index: 0,
+                        conflict_term: Some(local_term),
+                        conflict_index,
+                        read_round,
+                    },
+                });
+                return;
+            }
+            Some(_) => {}
+        }
+
+        // Only truncate on an actual (index, term) conflict so stale duplicate RPCs stay harmless.
+        let last_new_index = prev_log_index + entries.len() as LogIndex;
+        let mut log_modified = false;
+        let mut iter = entries.into_iter();
+        while let Some(entry) = iter.next() {
+            if let Some(existing_term) = self.log.term_at(entry.index) {
+                if existing_term != entry.term {
+                    self.log.truncate_from(entry.index);
+                    self.log.push(entry);
+                    for remaining in iter {
+                        self.log.push(remaining);
+                    }
+                    log_modified = true;
+                    break;
+                }
+            } else {
+                self.log.push(entry);
+                for remaining in iter {
+                    self.log.push(remaining);
+                }
+                log_modified = true;
+                break;
+            }
+        }
+
+        if log_modified {
+            self.emit_persist(out, true);
+        }
+
+        // Raft Figure 2 step 5: clamp leader_commit by index of last new entry.
+        if leader_commit > self.commit_index {
+            let new_commit = leader_commit.min(last_new_index);
+            if new_commit > self.commit_index {
+                self.commit_index = new_commit;
+            }
+        }
+
         out.push(Effect::Send {
             to: from,
             rpc: RaftRpc::AppendEntriesReply {
                 term: reply_term,
                 success: true,
-                match_index: prev_log_index,
+                match_index: last_new_index,
                 conflict_term: None,
                 conflict_index: 0,
                 read_round,
@@ -351,25 +493,144 @@ impl RaftNode {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_append_entries_reply(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        success: bool,
+        match_index: LogIndex,
+        conflict_term: Option<Term>,
+        conflict_index: LogIndex,
+        _read_round: u64,
+        out: &mut Vec<Effect>,
+    ) {
+        if term > self.current_term {
+            self.step_down(term, out);
+            self.emit_persist(out, true);
+            return;
+        }
+        if self.role != Role::Leader || term < self.current_term {
+            return;
+        }
+
+        if !success {
+            let target_next = if let Some(c_term) = conflict_term {
+                if let Some(last_with_term) = self.find_last_index_with_term(c_term) {
+                    last_with_term + 1
+                } else {
+                    conflict_index
+                }
+            } else {
+                conflict_index
+            };
+            let min_next = self.match_index.get(&from).copied().unwrap_or(0) + 1;
+            let max_next = self.log.last_log_index() + 1;
+            let new_next = target_next.max(min_next).min(max_next);
+            let prev_next = self.next_index.get(&from).copied().unwrap_or(max_next);
+            if new_next < prev_next {
+                self.next_index.insert(from, new_next);
+                self.send_append_entries_to(from, out);
+            }
+            return;
+        }
+
+        let prev_match = self.match_index.get(&from).copied().unwrap_or(0);
+        if match_index > prev_match {
+            self.match_index.insert(from, match_index);
+            let next_idx = (match_index + 1).min(self.log.last_log_index() + 1);
+            self.next_index.insert(from, next_idx);
+            if next_idx <= self.log.last_log_index() {
+                self.send_append_entries_to(from, out);
+            }
+        }
+        self.advance_commit_index(out);
+    }
+
+    fn advance_commit_index(&mut self, _out: &mut Vec<Effect>) {
+        let quorum = self.quorum_size();
+        for n in (self.commit_index + 1..=self.log.last_log_index()).rev() {
+            let mut replicas = 1usize; // self
+            for &peer in &self.peers {
+                if self.match_index.get(&peer).copied().unwrap_or(0) >= n {
+                    replicas += 1;
+                }
+            }
+            if replicas >= quorum {
+                // Bug 1 (Figure 8): omit current-term check when bugs.figure8 is enabled.
+                if self.bugs.figure8 || self.log.term_at(n) == Some(self.current_term) {
+                    self.commit_index = n;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn find_last_index_with_term(&self, target_term: Term) -> Option<LogIndex> {
+        (1..=self.log.last_log_index())
+            .rev()
+            .find(|&idx| self.log.term_at(idx) == Some(target_term))
+    }
+
+    fn apply_kv_command(&mut self, cmd: &KvCommand) {
+        match cmd {
+            KvCommand::Put { key, value } => {
+                self.kv.insert(key.clone(), value.clone());
+            }
+            KvCommand::Cas {
+                key,
+                expected,
+                new_value,
+            } => {
+                let current = self.kv.get(key);
+                if current == expected.as_ref() {
+                    self.kv.insert(key.clone(), new_value.clone());
+                }
+            }
+            KvCommand::Get { .. } => {}
+        }
+    }
+
     fn handle_client_request(
         &mut self,
         req_id: u64,
         client_id: u64,
-        _cmd: KvCommand,
+        cmd: KvCommand,
         out: &mut Vec<Effect>,
     ) {
-        let result = if self.role != Role::Leader {
-            KvResult::NotLeader {
-                leader_hint: self.leader_id,
+        if self.role != Role::Leader {
+            out.push(Effect::ClientReply {
+                req_id,
+                client_id,
+                result: KvResult::NotLeader {
+                    leader_hint: self.leader_id,
+                },
+            });
+            return;
+        }
+
+        match cmd {
+            KvCommand::Put { .. } | KvCommand::Cas { .. } => {
+                let entry = LogEntry {
+                    index: self.log.last_log_index() + 1,
+                    term: self.current_term,
+                    req_id,
+                    client_id,
+                    cmd,
+                };
+                self.log.push(entry);
+                self.emit_persist(out, true);
+                self.broadcast_append_entries(out);
+                self.advance_commit_index(out);
             }
-        } else {
-            KvResult::Error("log replication not yet wired (T04/T05)".into())
-        };
-        out.push(Effect::ClientReply {
-            req_id,
-            client_id,
-            result,
-        });
+            KvCommand::Get { .. } => {
+                out.push(Effect::ClientReply {
+                    req_id,
+                    client_id,
+                    result: KvResult::Error("ReadIndex not yet implemented (T05)".into()),
+                });
+            }
+        }
     }
 
     fn become_leader(&mut self, out: &mut Vec<Effect>) {
@@ -385,28 +646,33 @@ impl RaftNode {
             self.match_index.insert(peer, 0);
         }
 
-        self.broadcast_heartbeats(out);
+        self.broadcast_append_entries(out);
         self.schedule_heartbeat_timer(out);
     }
 
-    fn broadcast_heartbeats(&self, out: &mut Vec<Effect>) {
+    fn broadcast_append_entries(&self, out: &mut Vec<Effect>) {
         for &peer in &self.peers {
-            let next_idx = self.next_index.get(&peer).copied().unwrap_or(1);
-            let prev_log_index = next_idx.saturating_sub(1);
-            let prev_log_term = self.log.term_at(prev_log_index).unwrap_or(0);
-            out.push(Effect::Send {
-                to: peer,
-                rpc: RaftRpc::AppendEntries {
-                    term: self.current_term,
-                    leader_id: self.id,
-                    prev_log_index,
-                    prev_log_term,
-                    entries: Vec::new(),
-                    leader_commit: self.commit_index,
-                    read_round: 0,
-                },
-            });
+            self.send_append_entries_to(peer, out);
         }
+    }
+
+    fn send_append_entries_to(&self, peer: NodeId, out: &mut Vec<Effect>) {
+        let next_idx = self.next_index.get(&peer).copied().unwrap_or(1).max(1);
+        let prev_log_index = next_idx.saturating_sub(1);
+        let prev_log_term = self.log.term_at(prev_log_index).unwrap_or(0);
+        let entries = self.log.slice_from(next_idx);
+        out.push(Effect::Send {
+            to: peer,
+            rpc: RaftRpc::AppendEntries {
+                term: self.current_term,
+                leader_id: self.id,
+                prev_log_index,
+                prev_log_term,
+                entries,
+                leader_commit: self.commit_index,
+                read_round: 0,
+            },
+        });
     }
 
     fn step_down(&mut self, new_term: Term, out: &mut Vec<Effect>) {
@@ -787,6 +1053,246 @@ mod tests {
                 rpc: RaftRpc::AppendEntriesReply {
                     term: 2,
                     success: true,
+                    ..
+                },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn lagging_follower_catches_up_in_at_most_three_rounds_via_fast_backtrack() {
+        let leader_state = PersistentState {
+            current_term: 3,
+            voted_for: Some(0),
+            log: vec![
+                make_entry(1, 1),
+                make_entry(2, 1),
+                make_entry(3, 1),
+                make_entry(4, 3),
+                make_entry(5, 3),
+            ],
+        };
+        // Follower diverges at index 3 with four stale entries from term 2.
+        let follower_state = PersistentState {
+            current_term: 2,
+            voted_for: Some(1),
+            log: vec![
+                make_entry(1, 1),
+                make_entry(2, 1),
+                make_entry(3, 2),
+                make_entry(4, 2),
+                make_entry(5, 2),
+                make_entry(6, 2),
+            ],
+        };
+
+        let mut leader = RaftNode::new(0, vec![0, 1, 2], leader_state, BugConfig::default(), 1);
+        leader.role = Role::Leader;
+        leader.leader_id = Some(0);
+        leader.next_index.insert(1, 6);
+        leader.match_index.insert(1, 0);
+        let mut follower =
+            RaftNode::new(1, vec![0, 1, 2], follower_state, BugConfig::default(), 2);
+
+        let mut out = Vec::new();
+        leader.send_append_entries_to(1, &mut out);
+
+        let mut rounds = 0usize;
+        let mut pending: Vec<(NodeId, NodeId, RaftRpc)> = out
+            .into_iter()
+            .filter_map(|e| match e {
+                Effect::Send { to, rpc } => Some((0, to, rpc)),
+                _ => None,
+            })
+            .collect();
+
+        while let Some((from, to, rpc)) = pending.pop() {
+            let effects = if to == 1 {
+                rounds += 1;
+                follower.step(Input::Message { from, rpc })
+            } else {
+                leader.step(Input::Message { from, rpc })
+            };
+            for eff in effects {
+                if let Effect::Send { to: next_to, rpc } = eff {
+                    pending.push((to, next_to, rpc));
+                }
+            }
+            if follower.log == leader.log {
+                break;
+            }
+            assert!(rounds <= 3, "fast backtracking took too many rounds ({rounds})");
+        }
+
+        assert_eq!(follower.log, leader.log);
+        assert!(rounds <= 3, "expected <= 3 rounds, took {rounds}");
+    }
+
+    #[test]
+    fn figure8_rule_blocks_prior_term_commit_unless_bug_enabled() {
+        let make_leader = |figure8: bool| {
+            let persisted = PersistentState {
+                current_term: 2,
+                voted_for: Some(0),
+                log: vec![make_entry(1, 1), make_entry(2, 2)],
+            };
+            let bugs = BugConfig {
+                figure8,
+                ..BugConfig::default()
+            };
+            let mut node = RaftNode::new(0, vec![0, 1, 2, 3, 4], persisted, bugs, 9);
+            node.role = Role::Leader;
+            node.leader_id = Some(0);
+            for peer in 1..5 {
+                node.next_index.insert(peer, 3);
+                node.match_index.insert(peer, 0);
+            }
+            node
+        };
+
+        // Prior-term entry 1 replicated on majority {0, 1, 2}, current-term entry 2 only on {0}.
+        let mut safe = make_leader(false);
+        safe.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 2,
+                success: true,
+                match_index: 1,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round: 0,
+            },
+        });
+        safe.step(Input::Message {
+            from: 2,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 2,
+                success: true,
+                match_index: 1,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round: 0,
+            },
+        });
+        assert_eq!(
+            safe.commit_index, 0,
+            "strict Raft must NOT commit prior-term entry by count alone"
+        );
+
+        // Once current-term entry 2 reaches majority {0, 1, 2}, commit advances to 2.
+        safe.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 2,
+                success: true,
+                match_index: 2,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round: 0,
+            },
+        });
+        safe.step(Input::Message {
+            from: 2,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 2,
+                success: true,
+                match_index: 2,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round: 0,
+            },
+        });
+        assert_eq!(safe.commit_index, 2);
+
+        // Bug 1 (figure8 = true) commits prior-term entry 1 immediately on majority count.
+        let mut buggy = make_leader(true);
+        buggy.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 2,
+                success: true,
+                match_index: 1,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round: 0,
+            },
+        });
+        buggy.step(Input::Message {
+            from: 2,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 2,
+                success: true,
+                match_index: 1,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round: 0,
+            },
+        });
+        assert_eq!(buggy.commit_index, 1);
+    }
+
+    #[test]
+    fn duplicate_stale_append_entries_never_truncates_matching_suffix() {
+        let persisted = PersistentState {
+            current_term: 2,
+            voted_for: None,
+            log: vec![make_entry(1, 2), make_entry(2, 2), make_entry(3, 2)],
+        };
+        let mut follower = RaftNode::new(1, vec![0, 1, 2], persisted, BugConfig::default(), 4);
+        let eff = follower.step(Input::Message {
+            from: 0,
+            rpc: RaftRpc::AppendEntries {
+                term: 2,
+                leader_id: 0,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![make_entry(1, 2)],
+                leader_commit: 0,
+                read_round: 0,
+            },
+        });
+        assert_eq!(follower.log.last_log_index(), 3);
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            Effect::Send {
+                rpc: RaftRpc::AppendEntriesReply {
+                    success: true,
+                    match_index: 1,
+                    ..
+                },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn unordered_commit_skips_prefix_check_and_mutates_kv() {
+        let bugs = BugConfig {
+            unordered_commit: true,
+            ..BugConfig::default()
+        };
+        let mut buggy = RaftNode::new(1, vec![0, 1, 2], empty_state(), bugs, 8);
+        let eff = buggy.step(Input::Message {
+            from: 0,
+            rpc: RaftRpc::AppendEntries {
+                term: 1,
+                leader_id: 0,
+                prev_log_index: 5, // huge gap on empty follower log
+                prev_log_term: 1,
+                entries: vec![make_entry(6, 1)],
+                leader_commit: 6,
+                read_round: 0,
+            },
+        });
+        assert_eq!(buggy.kv.get("k0").map(String::as_str), Some("v6"));
+        assert_eq!(buggy.last_applied, 6);
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            Effect::Send {
+                rpc: RaftRpc::AppendEntriesReply {
+                    success: true,
+                    match_index: 6,
                     ..
                 },
                 ..

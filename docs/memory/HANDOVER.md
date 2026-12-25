@@ -76,3 +76,13 @@
 - **Verification Output:**
   - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 11 passed, `sim-kernel`: 8 passed, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
 - **Notes for Next Ticket (`T04`):** `RaftNode::handle_append_entries` currently handles term-guard / Bug 4 and heartbeats. Extend it in `node.rs` (or a new `replication.rs` helper) with `prev_log_index`/`prev_log_term` matching, conflict backtracking hints, `unordered_commit` (Bug 5), `figure8` (Bug 1), strict commit advancement, and state-machine entry application hook (completed in `T05`). Preserve `reply_term = rpc_term` when `is_stale_bug` is true (`ADR-007`).
+
+## Handover — T04: Raft Log Replication, Fast-Backtracking & Strict Commit Rule
+- **Date / Model Used:** 2026-12-25 / Hydrogen
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/raft-core/src/node.rs` — full `AppendEntries` replication, O(terms) `conflict_term`/`conflict_index` fast-backtracking, non-destructive truncation, strict Figure 8 commit rule, wired Bugs 1 (`figure8`), 4 (`missing_term_guard`), and 5 (`unordered_commit`), plus 4 new unit tests
+- **Decisions & Gotchas Logged:** `ADR-008` (None for gotchas)
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 15 passed, `sim-kernel`: 8 passed, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
+- **Notes for Next Ticket (`T05`):** `Put`/`Cas` append, replicate, and advance `commit_index`; `apply_kv_command` exists in `node.rs`. In `T05`, add `apply_committed_entries(out)` (returning `KvResult::Ok` / `KvResult::CasResult` to the leader's pending client requests only), implement `ReadIndex` quorum confirmation for `Get` using `AppendEntries.read_round`, wire Bug 2 (`stale_leader_read`), and abort pending client requests/reads with `NotLeader` on `step_down` / role loss.
