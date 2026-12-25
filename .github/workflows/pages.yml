@@ -1,0 +1,70 @@
+name: Deploy WASM Viewer to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build chaos-wasm & Stage viewer/
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Build crates/chaos-wasm into viewer/pkg/
+        run: ./scripts/build_wasm_viewer.sh
+
+      - name: Verify staged WASM and viewer assets
+        run: |
+          test -f viewer/index.html
+          test -f viewer/pkg/chaos_wasm.js
+          test -f viewer/pkg/chaos_wasm_bg.wasm
+          test -f viewer/samples/figure8.json
+          test -f viewer/samples/stale_leader_read.json
+          ls -lh viewer/pkg/
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload viewer/ artifact for GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: viewer
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy artifact to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

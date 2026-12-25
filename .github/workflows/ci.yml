@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Gate, Determinism, WASM Check & CLI Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (clippy + wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run mechanical ticket gate (Sans-IO + Clippy -D warnings + workspace tests)
+        run: ./scripts/gate_ticket.sh
+
+      - name: Run dual-replay Blake3 determinism gate
+        run: ./scripts/check_determinism.sh
+
+      - name: Check chaos-wasm compiles for wasm32-unknown-unknown
+        run: cargo check --target wasm32-unknown-unknown -p chaos-wasm
+
+      - name: Smoke test chaos-cli verify on sample KV history
+        run: cargo run --release -p chaos-cli -- verify examples/sample_valid_kv.jsonl --model kv

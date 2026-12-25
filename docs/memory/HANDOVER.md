@@ -289,3 +289,22 @@
   - `./scripts/gate_ticket.sh` (prior to final 2-line `parsed.error`/text polish; re-run by `ship_ticket.sh`): exit `0` — Sans-IO OK; Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`); `88` tests passed, `0` failed (`chaos-cli`: 10, `chaos-proxy`: 9, `chaos-wasm`: 5, `oracle`: 30, `raft-core`: 19, `real-runtime`: 4, `sim-kernel` unit: 10, `phase2_cluster`: 1)
   - Note: `wasm-pack` is not installed locally in this environment, so live WASM execution in the browser awaits `T20` CI (`wasm-pack` install) or installing `wasm-pack` locally and running `./scripts/build_wasm_viewer.sh`.
 - **Notes for Next Ticket (`T20`):** Install `wasm-pack` in GitHub Actions and run `./scripts/build_wasm_viewer.sh` before publishing `viewer/` to GitHub Pages. `viewer/index.html` checks `parsed.error` on `shrink_and_export` and matches `crates/chaos-wasm/src/lib.rs` (`cc45e11`) verbatim.
+
+## Handover — T20: CI/Pages Automation, Tool Positioning & Final Portfolio README
+- **Date / Model Used:** 2026-12-25 / Gemini Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `.github/workflows/ci.yml` — single cached job on `push`/`pull_request` to `main` running `./scripts/gate_ticket.sh`, `./scripts/check_determinism.sh`, `cargo check --target wasm32-unknown-unknown -p chaos-wasm`, and `cargo run --release -p chaos-cli -- verify examples/sample_valid_kv.jsonl --model kv`
+  - `.github/workflows/pages.yml` — `build` + `deploy` jobs on `push` to `main` / `workflow_dispatch` installing `wasm-pack` via official installer, running `./scripts/build_wasm_viewer.sh`, checking staged `viewer/` assets (`index.html`, `pkg/chaos_wasm.js`, `pkg/chaos_wasm_bg.wasm`, `samples/*.json`), and deploying `viewer/` directly via `actions/upload-pages-artifact@v3` + `actions/deploy-pages@v4`
+  - `README.md` — CI/Pages badges, 3-in-1 developer toolkit lead pitch (`verify`, `proxy-test`, Live WASM Chaos Lab + Raft DST engine), Porcupine/Toxiproxy/Jepsen comparison table, 30-second quickstarts (CLI verify, `chaos.toml` proxy-test, CI snippet, local WASM lab), workspace crate table, preserved 100% of `T13` benchmark tables verbatim (`28/28` lines matched), updated Pages root URL to `https://dakshjain056.github.io/Deterministic-Simulation-Testing/`, and linked `DECISIONS.md` (`ADR-001`–`ADR-023`) + `WORKAROUNDS_AND_GOTCHAS.md` (`GOTCHA-001`–`GOTCHA-017`)
+  - `docs/memory/DECISIONS.md`, `docs/memory/HANDOVER.md`, `specs/STATUS.md` — `ADR-023` and final ticket closure
+- **Decisions & Gotchas Logged:** `ADR-023` (no new gotchas; `GOTCHA-003` benign `clippy.toml:13` warning, `GOTCHA-006` clean-tree check, and `GOTCHA-014` pre-swap `Cas` note respected)
+- **Verification Output:**
+  - YAML validation (`python3` `yaml.safe_load`): `YAML_OK` for both `.github/workflows/ci.yml` (`jobs=['verify']`) and `.github/workflows/pages.yml` (`jobs=['build', 'deploy']`); `actionlint` not installed locally
+  - Stub audit (`grep -rnE 'todo!\(|unimplemented!\(|allow\(dead_code\)' crates/`): `AUDIT_CLEAN`
+  - `README.md` audit: `T13_BENCHMARK_PRESERVED_OK: 28/28 lines matched verbatim`; `LINKS_OK: 25 markdown links checked (0 broken relative links)`
+  - `./scripts/gate_ticket.sh`: exit `0` — Sans-IO OK; Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`); `88` tests passed, `0` failed (`chaos-cli`: 10 in `4.12s`, `chaos-proxy`: 9 in `0.08s`, `chaos-wasm`: 5 in `5.13s`, `oracle`: 30 in `16.52s`, `raft-core`: 19 in `0.01s`, `real-runtime`: 4 in `0.06s`, `sim-kernel` unit: 10 in `3.06s`, `phase2_cluster`: 1 in `55.08s`)
+  - `./scripts/check_determinism.sh`: exit `0` — Run 1 & Run 2 Blake3 (`seed=42`, `apocalypse`, `30s`): `00160bd3cd3e36e04a985c4ca6bbddb8379178160b17c0d420bf3a05c08a3fe9`
+  - `cargo check --target wasm32-unknown-unknown -p chaos-wasm`: exit `0` (`0.09s`, 0 warnings)
+  - README quickstart smoke test: `chaos-cli verify examples/sample_valid_kv.jsonl --model kv` → `PASS: verified 5 ops across 1 keys in 0.01 ms` (`VALID_EXIT=0`); `chaos-cli verify examples/sample_buggy_lock.jsonl --model lock --shrink --html ... --json-out ...` → `Shrunk failing history: 5 ops -> 2 ops` (`BUGGY_EXIT=1`)
+- **Notes for Next Ticket:** All tickets `T00`–`T20` are now `DONE`. Confirm GitHub repository **Settings → Pages → Source** is set to **GitHub Actions** so `.github/workflows/pages.yml` publishes the live WASM Chaos Lab at `https://dakshjain056.github.io/Deterministic-Simulation-Testing/`.
