@@ -1,4 +1,1053 @@
 //! Multi-core fuzz runner, deterministic single-seed replayer, and mutation benchmark CLI.
-fn main() {
-    println!("chaos-cli stub — implement in T10");
+
+use clap::{Parser, Subcommand};
+use oracle::{
+    bug_label, check_linearizability, run_with_oracles, shrink, OracleObserver, TraceRecorder,
+};
+use raft_core::{BugConfig, KvCommand, NodeId, RaftNode, Role, TraceFile, ViolationReport};
+use rayon::prelude::*;
+use sim_kernel::{run_simulation_with_observer, ChaosProfile, SimConfig, SimObserver};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "chaos-cli",
+    about = "Deterministic Simulation Testing CLI for Sans-IO Raft"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run seeds 0..N in parallel via rayon and report throughput, latency, failover, and violations.
+    Fuzz {
+        /// Fault-injection profile: clean|flaky-wan|partition-storm|crash-recovery|apocalypse.
+        #[arg(long)]
+        profile: String,
+        /// Number of deterministic seeds to run (0..seeds).
+        #[arg(long)]
+        seeds: u64,
+        /// Virtual simulation duration per seed (e.g. 30s, 60s, 500ms, 2m).
+        #[arg(long, default_value = "60s")]
+        sim_duration: String,
+        /// Number of rayon worker threads (0 = auto-detect logical CPUs).
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
+        /// Optional Raft bug to inject (default: none).
+        #[arg(long, default_value = "none")]
+        inject_bug: String,
+    },
+    /// Deterministically replay a single seed with optional shrinking, trace export, or hash-only output.
+    Replay {
+        /// Simulation seed to replay.
+        #[arg(long)]
+        seed: u64,
+        /// Fault-injection profile: clean|flaky-wan|partition-storm|crash-recovery|apocalypse.
+        #[arg(long)]
+        profile: String,
+        /// Virtual simulation duration (e.g. 30s, 60s).
+        #[arg(long, default_value = "30s")]
+        sim_duration: String,
+        /// Optional Raft bug to inject (default: none).
+        #[arg(long, default_value = "none")]
+        inject_bug: String,
+        /// Run delta debugging (ddmin) to isolate a minimal failing fault mask.
+        #[arg(long)]
+        shrink: bool,
+        /// Export the recorded TraceFile JSON to this path.
+        #[arg(long)]
+        export_trace: Option<PathBuf>,
+        /// Print ONLY the final Blake3 hex digest to stdout (used by check_determinism.sh).
+        #[arg(long)]
+        print_hash_only: bool,
+    },
+    /// Run the 5-bug Raft mutation suite and print a Markdown benchmark table.
+    BenchmarkMutations {
+        /// Number of seeds (0..seeds) to run per injected bug.
+        #[arg(long)]
+        seeds: u64,
+        /// Fault-injection profile (default: apocalypse).
+        #[arg(long, default_value = "apocalypse")]
+        profile: String,
+        /// Virtual simulation duration per seed (default: 60s).
+        #[arg(long, default_value = "60s")]
+        sim_duration: String,
+        /// Number of rayon worker threads (0 = auto-detect logical CPUs).
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
+    },
+}
+
+/// Narrowly scoped wall-clock timer used strictly for CLI benchmark reporting (`ADR-001`).
+#[allow(clippy::disallowed_types)]
+struct WallTimer(std::time::Instant);
+
+impl WallTimer {
+    #[allow(clippy::disallowed_types)]
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    fn elapsed_secs_f64(&self) -> f64 {
+        self.0.elapsed().as_secs_f64()
+    }
+
+    fn elapsed_ms_f64(&self) -> f64 {
+        self.0.elapsed().as_secs_f64() * 1_000.0
+    }
+}
+
+/// Wraps `OracleObserver` to capture leaderless failover gaps without allocating trace event vectors.
+struct MetricsObserver {
+    inner: OracleObserver,
+    had_leader: bool,
+    leader_gap_start_ns: Option<u64>,
+    failover_times_ns: Vec<u64>,
+}
+
+impl MetricsObserver {
+    fn new(max_events: usize) -> Self {
+        Self {
+            inner: OracleObserver::new(TraceRecorder::new().with_max_events(max_events)),
+            had_leader: false,
+            leader_gap_start_ns: None,
+            failover_times_ns: Vec::new(),
+        }
+    }
+
+    fn record_leader_state(
+        &mut self,
+        timestamp_ns: u64,
+        nodes: &[RaftNode],
+        crashed: &BTreeSet<NodeId>,
+    ) {
+        let has_live_leader = nodes
+            .iter()
+            .any(|n| !crashed.contains(&n.id) && n.role == Role::Leader);
+
+        if has_live_leader {
+            if let Some(gap_start) = self.leader_gap_start_ns.take() {
+                self.failover_times_ns
+                    .push(timestamp_ns.saturating_sub(gap_start));
+            }
+            self.had_leader = true;
+        } else if self.had_leader && self.leader_gap_start_ns.is_none() {
+            self.leader_gap_start_ns = Some(timestamp_ns);
+        }
+    }
+}
+
+impl SimObserver for MetricsObserver {
+    fn on_rpc_sent(
+        &mut self,
+        timestamp_ns: u64,
+        from: NodeId,
+        to: NodeId,
+        rpc: &raft_core::RaftRpc,
+        delivered_ns: Option<u64>,
+        dropped: bool,
+    ) {
+        self.inner
+            .on_rpc_sent(timestamp_ns, from, to, rpc, delivered_ns, dropped);
+    }
+
+    fn on_node_crash(&mut self, timestamp_ns: u64, node: NodeId, crashed: bool) {
+        self.inner.on_node_crash(timestamp_ns, node, crashed);
+    }
+
+    fn on_partition_change(&mut self, timestamp_ns: u64, blocked_links: &[(NodeId, NodeId)]) {
+        self.inner
+            .on_partition_change(timestamp_ns, blocked_links);
+    }
+
+    fn on_client_op(
+        &mut self,
+        timestamp_ns: u64,
+        op_id: u64,
+        client_id: u64,
+        phase: &str,
+        target_node: NodeId,
+        summary: &str,
+    ) {
+        self.inner
+            .on_client_op(timestamp_ns, op_id, client_id, phase, target_node, summary);
+    }
+
+    fn on_step_complete(
+        &mut self,
+        timestamp_ns: u64,
+        nodes: &[RaftNode],
+        crashed: &BTreeSet<NodeId>,
+    ) -> Result<(), ViolationReport> {
+        self.record_leader_state(timestamp_ns, nodes, crashed);
+        self.inner.on_step_complete(timestamp_ns, nodes, crashed)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ViolationKind {
+    Safety(ViolationReport),
+    Linearizability(ViolationReport),
+}
+
+impl ViolationKind {
+    fn report(&self) -> &ViolationReport {
+        match self {
+            Self::Safety(r) | Self::Linearizability(r) => r,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SeedRunResult {
+    seed: u64,
+    duration_ns: u64,
+    events_processed: u64,
+    completed_ops: u64,
+    total_ops: u64,
+    write_latencies_ns: Vec<u64>,
+    failover_times_ns: Vec<u64>,
+    violation: Option<ViolationKind>,
+    liveness_error: Option<String>,
+    wall_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+struct FuzzSummary {
+    seeds: u64,
+    wall_secs: f64,
+    total_sim_ns: u128,
+    total_events: u64,
+    total_completed_ops: u64,
+    total_ops: u64,
+    p50_commit_ms: Option<f64>,
+    p99_commit_ms: Option<f64>,
+    mean_failover_ms: Option<f64>,
+    failover_count: usize,
+    safety_violations: u64,
+    linearizability_violations: u64,
+    liveness_violations: u64,
+    first_violation: Option<(u64, ViolationKind)>,
+    first_liveness: Option<(u64, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct BugBenchmarkRow {
+    bug_name: String,
+    detected: u64,
+    total_seeds: u64,
+    median_ttd_virtual_ms: Option<f64>,
+    median_ttd_wall_ms: Option<f64>,
+    triggering_oracle: String,
+    first_seed: Option<u64>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Commands::Fuzz {
+            profile,
+            seeds,
+            sim_duration,
+            workers,
+            inject_bug,
+        } => run_fuzz(&profile, seeds, &sim_duration, workers, &inject_bug),
+        Commands::Replay {
+            seed,
+            profile,
+            sim_duration,
+            inject_bug,
+            shrink: do_shrink,
+            export_trace,
+            print_hash_only,
+        } => run_replay(
+            seed,
+            &profile,
+            &sim_duration,
+            &inject_bug,
+            do_shrink,
+            export_trace.as_deref(),
+            print_hash_only,
+        ),
+        Commands::BenchmarkMutations {
+            seeds,
+            profile,
+            sim_duration,
+            workers,
+        } => run_benchmark_mutations(seeds, &profile, &sim_duration, workers),
+    };
+
+    match result {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_fuzz(
+    profile_str: &str,
+    seeds: u64,
+    duration_str: &str,
+    workers: usize,
+    bug_str: &str,
+) -> Result<ExitCode, String> {
+    let profile = ChaosProfile::from_cli_name(profile_str)?;
+    let duration_ns = parse_duration_ns(duration_str)?;
+    let bugs = BugConfig::from_cli_name(bug_str)?;
+    let pool = build_rayon_pool(workers)?;
+    let effective_workers = if workers == 0 {
+        rayon::current_num_threads()
+    } else {
+        workers
+    };
+
+    let timer = WallTimer::start();
+    let results: Vec<SeedRunResult> = pool.install(|| {
+        (0..seeds)
+            .into_par_iter()
+            .map(|seed| execute_seed_with_metrics(seed, profile, duration_ns, bugs))
+            .collect()
+    });
+    let wall_secs = timer.elapsed_secs_f64();
+
+    let summary = aggregate_fuzz_results(&results, wall_secs);
+    let safe_wall = summary.wall_secs.max(1e-9);
+    let events_per_sec = summary.total_events as f64 / safe_wall;
+    let ops_per_sec = summary.total_completed_ops as f64 / safe_wall;
+    let total_sim_secs = summary.total_sim_ns as f64 / 1_000_000_000.0;
+    let cluster_hours_per_min = total_sim_secs / (60.0 * safe_wall);
+
+    println!("=== chaos-cli fuzz summary ===");
+    println!(
+        "Profile: {} | Bug: {} | Seeds: {} | Sim/seed: {} | Workers: {} | Wall: {:.2}s",
+        profile.as_str(),
+        bug_label(&bugs),
+        summary.seeds,
+        duration_str,
+        effective_workers,
+        summary.wall_secs
+    );
+    println!(
+        "Throughput: {:.0} events/s | {:.1} completed ops/s ({} completed / {} total) | {:.2} cluster-hours/min",
+        events_per_sec,
+        ops_per_sec,
+        summary.total_completed_ops,
+        summary.total_ops,
+        cluster_hours_per_min
+    );
+    println!(
+        "Commit latency (Put/CAS): p50={} | p99={}",
+        format_opt_ms(summary.p50_commit_ms),
+        format_opt_ms(summary.p99_commit_ms)
+    );
+    if summary.failover_count > 0 {
+        println!(
+            "Mean leader failover time: {} ({} failovers)",
+            format_opt_ms(summary.mean_failover_ms),
+            summary.failover_count
+        );
+    } else {
+        println!("Mean leader failover time: N/A (0 failovers)");
+    }
+    println!(
+        "Violations: safety={} | linearizability={} | liveness={}",
+        summary.safety_violations, summary.linearizability_violations, summary.liveness_violations
+    );
+
+    if let Some((fail_seed, kind)) = &summary.first_violation {
+        let report = kind.report();
+        let bug_flag = if bugs == BugConfig::default() {
+            String::new()
+        } else {
+            format!(" --inject-bug {}", bug_label(&bugs))
+        };
+        println!(
+            "FIRST VIOLATION: seed={} oracle={} t={:.1}ms msg=\"{}\"",
+            fail_seed,
+            report.oracle,
+            report.timestamp_ns as f64 / 1_000_000.0,
+            report.message
+        );
+        println!(
+            "Reproduce: chaos-cli replay --seed {} --profile {} --sim-duration {}{}",
+            fail_seed,
+            profile.as_str(),
+            duration_str,
+            bug_flag
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+
+    if let Some((fail_seed, msg)) = &summary.first_liveness {
+        let bug_flag = if bugs == BugConfig::default() {
+            String::new()
+        } else {
+            format!(" --inject-bug {}", bug_label(&bugs))
+        };
+        println!("FIRST LIVENESS FAILURE: seed={fail_seed} msg=\"{msg}\"");
+        println!(
+            "Reproduce: chaos-cli replay --seed {} --profile {} --sim-duration {}{}",
+            fail_seed,
+            profile.as_str(),
+            duration_str,
+            bug_flag
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_replay(
+    seed: u64,
+    profile_str: &str,
+    duration_str: &str,
+    bug_str: &str,
+    do_shrink: bool,
+    export_path: Option<&Path>,
+    print_hash_only: bool,
+) -> Result<ExitCode, String> {
+    let profile = ChaosProfile::from_cli_name(profile_str)?;
+    let duration_ns = parse_duration_ns(duration_str)?;
+    let bugs = BugConfig::from_cli_name(bug_str)?;
+    let mut cfg = SimConfig::new(seed, profile, bugs);
+    cfg.duration_ns = duration_ns;
+
+    if do_shrink {
+        let result = shrink(&cfg)?;
+        let hash = result.trace_file.metadata.blake3_hash.clone();
+        if let Some(path) = export_path {
+            write_trace_json(path, &result.trace_file)?;
+        }
+        if print_hash_only {
+            println!("{hash}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        println!("=== chaos-cli replay (shrunk) ===");
+        println!(
+            "Seed: {} | Profile: {} | Bug: {} | Faults: {} -> {} | Blake3: {}",
+            seed,
+            profile.as_str(),
+            bug_label(&bugs),
+            result.original_fault_count,
+            result.minimal_fault_count,
+            hash
+        );
+        if let Some(v) = &result.trace_file.violation {
+            println!(
+                "Violation: oracle={} t={:.1}ms msg=\"{}\"",
+                v.oracle,
+                v.timestamp_ns as f64 / 1_000_000.0,
+                v.message
+            );
+        }
+        if let Some(path) = export_path {
+            println!(
+                "Exported {} events to {}",
+                result.trace_file.events.len(),
+                path.display()
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let keep_full_trace = export_path.is_some();
+    let (outcome, recorder, violation) = run_with_oracles(&cfg, keep_full_trace);
+    let trace_hash = recorder.blake3_hash();
+
+    if let Some(path) = export_path {
+        let trace_file = recorder.build_trace_file(
+            cfg.seed,
+            cfg.profile.as_str(),
+            &bug_label(&cfg.bugs),
+            cfg.node_count as usize,
+            outcome.duration_ns,
+            false,
+            violation.clone(),
+        );
+        write_trace_json(path, &trace_file)?;
+    }
+
+    if print_hash_only {
+        println!("{trace_hash}");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!("=== chaos-cli replay ===");
+    println!(
+        "Seed: {} | Profile: {} | Bug: {} | Sim: {:.1}ms | Events: {} | Ops: {}",
+        seed,
+        profile.as_str(),
+        bug_label(&bugs),
+        outcome.duration_ns as f64 / 1_000_000.0,
+        outcome.events_processed,
+        outcome.history.len()
+    );
+    println!("Blake3 (trace):  {trace_hash}");
+    println!("Blake3 (kernel): {}", outcome.blake3_hash);
+    if let Some(v) = &violation {
+        println!(
+            "Violation: oracle={} t={:.1}ms msg=\"{}\"",
+            v.oracle,
+            v.timestamp_ns as f64 / 1_000_000.0,
+            v.message
+        );
+    } else if let Some(msg) = &outcome.liveness_error {
+        println!("Liveness error: {msg}");
+    } else {
+        println!("Result: PASS (no safety, linearizability, or liveness violations)");
+    }
+    if let Some(path) = export_path {
+        println!(
+            "Exported {} events to {}",
+            recorder.events().len(),
+            path.display()
+        );
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_benchmark_mutations(
+    seeds: u64,
+    profile_str: &str,
+    duration_str: &str,
+    workers: usize,
+) -> Result<ExitCode, String> {
+    let profile = ChaosProfile::from_cli_name(profile_str)?;
+    let duration_ns = parse_duration_ns(duration_str)?;
+    let pool = build_rayon_pool(workers)?;
+    let effective_workers = if workers == 0 {
+        rayon::current_num_threads()
+    } else {
+        workers
+    };
+
+    let bench_timer = WallTimer::start();
+    let mut rows = Vec::new();
+    for bug_name in BugConfig::all_bug_names() {
+        let bugs = BugConfig::from_cli_name(bug_name)?;
+        let results: Vec<SeedRunResult> = pool.install(|| {
+            (0..seeds)
+                .into_par_iter()
+                .map(|seed| execute_seed_with_metrics(seed, profile, duration_ns, bugs))
+                .collect()
+        });
+        rows.push(summarize_bug_row(bug_name, seeds, &results));
+    }
+    let total_wall_secs = bench_timer.elapsed_secs_f64();
+
+    println!(
+        "Mutation benchmark (profile=`{}`, seeds={}, sim_duration=`{}`, workers={}, wall={:.2}s):",
+        profile.as_str(),
+        seeds,
+        duration_str,
+        effective_workers,
+        total_wall_secs
+    );
+    println!();
+    print!("{}", format_mutation_table(&rows));
+
+    let mut repros = Vec::new();
+    for row in &rows {
+        if let Some(seed) = row.first_seed {
+            repros.push(format!(
+                "- `{}`: `chaos-cli replay --seed {} --profile {} --sim-duration {} --inject-bug {}`",
+                row.bug_name,
+                seed,
+                profile.as_str(),
+                duration_str,
+                row.bug_name
+            ));
+        }
+    }
+    if !repros.is_empty() {
+        println!();
+        println!("First reproducible failing seeds:");
+        for line in repros {
+            println!("{line}");
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn execute_seed_with_metrics(
+    seed: u64,
+    profile: ChaosProfile,
+    duration_ns: u64,
+    bugs: BugConfig,
+) -> SeedRunResult {
+    let mut cfg = SimConfig::new(seed, profile, bugs);
+    cfg.duration_ns = duration_ns;
+
+    let timer = WallTimer::start();
+    let mut observer = MetricsObserver::new(0);
+    let outcome = run_simulation_with_observer(&cfg, &mut observer);
+    let violation = if let Some(report) = outcome.violation {
+        Some(ViolationKind::Safety(report))
+    } else {
+        check_linearizability(&outcome.history)
+            .err()
+            .map(ViolationKind::Linearizability)
+    };
+    let wall_ms = timer.elapsed_ms_f64();
+
+    let mut completed_ops = 0u64;
+    let mut write_latencies_ns = Vec::new();
+    for op in &outcome.history {
+        if let (Some(end_ns), Some(_)) = (op.complete_ns, op.result.as_ref()) {
+            completed_ops += 1;
+            if matches!(op.cmd, KvCommand::Put { .. } | KvCommand::Cas { .. }) {
+                write_latencies_ns.push(end_ns.saturating_sub(op.invoke_ns));
+            }
+        }
+    }
+
+    SeedRunResult {
+        seed,
+        duration_ns: outcome.duration_ns,
+        events_processed: outcome.events_processed,
+        completed_ops,
+        total_ops: outcome.history.len() as u64,
+        write_latencies_ns,
+        failover_times_ns: observer.failover_times_ns,
+        violation,
+        liveness_error: outcome.liveness_error,
+        wall_ms,
+    }
+}
+
+fn aggregate_fuzz_results(results: &[SeedRunResult], wall_secs: f64) -> FuzzSummary {
+    let mut total_sim_ns = 0u128;
+    let mut total_events = 0u64;
+    let mut total_completed_ops = 0u64;
+    let mut total_ops = 0u64;
+    let mut all_write_latencies = Vec::new();
+    let mut all_failovers = Vec::new();
+    let mut safety_violations = 0u64;
+    let mut linearizability_violations = 0u64;
+    let mut liveness_violations = 0u64;
+    let mut first_violation: Option<(u64, ViolationKind)> = None;
+    let mut first_liveness: Option<(u64, String)> = None;
+
+    for r in results {
+        total_sim_ns += u128::from(r.duration_ns);
+        total_events += r.events_processed;
+        total_completed_ops += r.completed_ops;
+        total_ops += r.total_ops;
+        all_write_latencies.extend_from_slice(&r.write_latencies_ns);
+        all_failovers.extend_from_slice(&r.failover_times_ns);
+
+        if let Some(kind) = &r.violation {
+            match kind {
+                ViolationKind::Safety(_) => safety_violations += 1,
+                ViolationKind::Linearizability(_) => linearizability_violations += 1,
+            }
+            if first_violation
+                .as_ref()
+                .is_none_or(|(best_seed, _)| r.seed < *best_seed)
+            {
+                first_violation = Some((r.seed, kind.clone()));
+            }
+        } else if let Some(msg) = &r.liveness_error {
+            liveness_violations += 1;
+            if first_liveness
+                .as_ref()
+                .is_none_or(|(best_seed, _)| r.seed < *best_seed)
+            {
+                first_liveness = Some((r.seed, msg.clone()));
+            }
+        }
+    }
+
+    all_write_latencies.sort_unstable();
+    let p50_commit_ms =
+        percentile_ns(&all_write_latencies, 0.50).map(|ns| ns as f64 / 1_000_000.0);
+    let p99_commit_ms =
+        percentile_ns(&all_write_latencies, 0.99).map(|ns| ns as f64 / 1_000_000.0);
+
+    let failover_count = all_failovers.len();
+    let mean_failover_ms = if failover_count == 0 {
+        None
+    } else {
+        let sum: u128 = all_failovers.iter().copied().map(u128::from).sum();
+        Some((sum as f64 / failover_count as f64) / 1_000_000.0)
+    };
+
+    FuzzSummary {
+        seeds: results.len() as u64,
+        wall_secs,
+        total_sim_ns,
+        total_events,
+        total_completed_ops,
+        total_ops,
+        p50_commit_ms,
+        p99_commit_ms,
+        mean_failover_ms,
+        failover_count,
+        safety_violations,
+        linearizability_violations,
+        liveness_violations,
+        first_violation,
+        first_liveness,
+    }
+}
+
+fn summarize_bug_row(bug_name: &str, total_seeds: u64, results: &[SeedRunResult]) -> BugBenchmarkRow {
+    let mut virtual_ttd_ms = Vec::new();
+    let mut wall_ttd_ms = Vec::new();
+    let mut oracle_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut first_seed: Option<u64> = None;
+
+    for r in results {
+        if let Some(kind) = &r.violation {
+            let report = kind.report();
+            virtual_ttd_ms.push(report.timestamp_ns as f64 / 1_000_000.0);
+            wall_ttd_ms.push(r.wall_ms);
+            *oracle_counts.entry(report.oracle.clone()).or_insert(0) += 1;
+            if first_seed.is_none_or(|best| r.seed < best) {
+                first_seed = Some(r.seed);
+            }
+        }
+    }
+
+    let detected = virtual_ttd_ms.len() as u64;
+    let triggering_oracle = format_oracle_breakdown(&oracle_counts);
+
+    BugBenchmarkRow {
+        bug_name: bug_name.to_string(),
+        detected,
+        total_seeds,
+        median_ttd_virtual_ms: median_f64(&mut virtual_ttd_ms),
+        median_ttd_wall_ms: median_f64(&mut wall_ttd_ms),
+        triggering_oracle,
+        first_seed,
+    }
+}
+
+fn format_oracle_breakdown(counts: &BTreeMap<String, u64>) -> String {
+    if counts.is_empty() {
+        return "—".to_string();
+    }
+    if counts.len() == 1 {
+        return counts.keys().next().cloned().unwrap_or_else(|| "—".into());
+    }
+    let mut pairs: Vec<(&String, &u64)> = counts.iter().collect();
+    pairs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    pairs
+        .into_iter()
+        .map(|(name, count)| format!("{name} ({count})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_mutation_table(rows: &[BugBenchmarkRow]) -> String {
+    let mut out = String::new();
+    out.push_str("| Injected Bug | Detection Rate | Median TTD (Virtual) | Median TTD (Wall) | Triggering Oracle | First Failing Seed |\n");
+    out.push_str("| :--- | :--- | :--- | :--- | :--- | :--- |\n");
+    for row in rows {
+        let rate_pct = if row.total_seeds == 0 {
+            0.0
+        } else {
+            (row.detected as f64 / row.total_seeds as f64) * 100.0
+        };
+        let rate = format!("{}/{} ({:.1}%)", row.detected, row.total_seeds, rate_pct);
+        let virt = format_opt_ms(row.median_ttd_virtual_ms);
+        let wall = format_opt_ms(row.median_ttd_wall_ms);
+        let seed = row
+            .first_seed
+            .map_or_else(|| "—".to_string(), |s| format!("`{s}`"));
+        out.push_str(&format!(
+            "| `{}` | {} | {} | {} | {} | {} |\n",
+            row.bug_name, rate, virt, wall, row.triggering_oracle, seed
+        ));
+    }
+    out
+}
+
+fn format_opt_ms(val: Option<f64>) -> String {
+    val.map_or_else(|| "N/A".to_string(), |ms| format!("{ms:.1} ms"))
+}
+
+fn percentile_ns(sorted: &[u64], p: f64) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let clamped = p.clamp(0.0, 1.0);
+    let idx = ((sorted.len() - 1) as f64 * clamped).round() as usize;
+    sorted.get(idx).copied()
+}
+
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some((values[mid - 1] + values[mid]) / 2.0)
+    }
+}
+
+fn parse_duration_ns(input: &str) -> Result<u64, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("Duration cannot be empty".to_string());
+    }
+    let (num_str, multiplier): (&str, u64) = if let Some(v) = s.strip_suffix("ns") {
+        (v, 1)
+    } else if let Some(v) = s.strip_suffix("us") {
+        (v, 1_000)
+    } else if let Some(v) = s.strip_suffix("ms") {
+        (v, 1_000_000)
+    } else if let Some(v) = s.strip_suffix('s') {
+        (v, 1_000_000_000)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 60 * 1_000_000_000)
+    } else if let Some(v) = s.strip_suffix('h') {
+        (v, 3_600 * 1_000_000_000)
+    } else {
+        return Err(format!(
+            "Invalid duration '{input}': expected integer followed by ns, us, ms, s, m, or h"
+        ));
+    };
+
+    let value: u64 = num_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid duration number in '{input}'"))?;
+    if value == 0 {
+        return Err(format!("Duration must be greater than zero: '{input}'"));
+    }
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("Duration overflows u64 nanoseconds: '{input}'"))
+}
+
+fn build_rayon_pool(workers: usize) -> Result<rayon::ThreadPool, String> {
+    let mut builder = rayon::ThreadPoolBuilder::new();
+    if workers > 0 {
+        builder = builder.num_threads(workers);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Failed to build rayon thread pool: {e}"))
+}
+
+fn write_trace_json(path: &Path, trace: &TraceFile) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create parent directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let json = TraceRecorder::to_json_pretty(trace)
+        .map_err(|e| format!("Failed to serialize trace JSON: {e}"))?;
+    fs::write(path, json)
+        .map_err(|e| format!("Failed to write trace file '{}': {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_duration_ns_handles_units_and_rejects_invalid() {
+        assert_eq!(parse_duration_ns("42ns").unwrap(), 42);
+        assert_eq!(parse_duration_ns("10us").unwrap(), 10_000);
+        assert_eq!(parse_duration_ns("500ms").unwrap(), 500_000_000);
+        assert_eq!(parse_duration_ns("30s").unwrap(), 30_000_000_000);
+        assert_eq!(parse_duration_ns("2m").unwrap(), 120_000_000_000);
+        assert_eq!(parse_duration_ns("1h").unwrap(), 3_600_000_000_000);
+        assert!(parse_duration_ns("").is_err());
+        assert!(parse_duration_ns("0s").is_err());
+        assert!(parse_duration_ns("30").is_err());
+        assert!(parse_duration_ns("abcms").is_err());
+    }
+
+    #[test]
+    fn percentile_and_median_calculations() {
+        assert_eq!(percentile_ns(&[], 0.50), None);
+        let samples = vec![10, 20, 30, 40, 50];
+        assert_eq!(percentile_ns(&samples, 0.0), Some(10));
+        assert_eq!(percentile_ns(&samples, 0.50), Some(30));
+        assert_eq!(percentile_ns(&samples, 0.99), Some(50));
+
+        let mut odd = vec![30.0, 10.0, 20.0];
+        assert_eq!(median_f64(&mut odd), Some(20.0));
+        let mut even = vec![40.0, 10.0, 30.0, 20.0];
+        assert_eq!(median_f64(&mut even), Some(25.0));
+        let mut empty: Vec<f64> = Vec::new();
+        assert_eq!(median_f64(&mut empty), None);
+    }
+
+    #[test]
+    fn metrics_observer_records_leader_failover_gap() {
+        let mut obs = MetricsObserver::new(0);
+        let ids = vec![0, 1, 2];
+        let mut nodes: Vec<RaftNode> = ids
+            .iter()
+            .map(|&id| {
+                let disk = raft_core::PersistentState {
+                    current_term: 0,
+                    voted_for: None,
+                    log: Vec::new(),
+                };
+                RaftNode::new(id, ids.clone(), disk, BugConfig::default(), 7)
+            })
+            .collect();
+        let crashed = BTreeSet::new();
+
+        // Initial leaderless startup must NOT count as a failover.
+        obs.record_leader_state(0, &nodes, &crashed);
+        assert!(obs.failover_times_ns.is_empty());
+
+        nodes[0].role = Role::Leader;
+        obs.record_leader_state(100_000_000, &nodes, &crashed);
+        assert!(obs.failover_times_ns.is_empty());
+
+        // Leader steps down / crashes -> gap starts at 200ms and ends at 450ms.
+        nodes[0].role = Role::Follower;
+        obs.record_leader_state(200_000_000, &nodes, &crashed);
+        obs.record_leader_state(300_000_000, &nodes, &crashed);
+        nodes[1].role = Role::Leader;
+        obs.record_leader_state(450_000_000, &nodes, &crashed);
+        assert_eq!(obs.failover_times_ns, vec![250_000_000]);
+    }
+
+    #[test]
+    fn fuzz_selects_lowest_failing_seed_and_classifies_oracles() {
+        let safety = ViolationReport {
+            timestamp_ns: 1_000_000,
+            oracle: "StateMachineSafety".into(),
+            message: "diverged".into(),
+        };
+        let lin = ViolationReport {
+            timestamp_ns: 2_000_000,
+            oracle: "Linearizability".into(),
+            message: "stale read".into(),
+        };
+        let results = vec![
+            SeedRunResult {
+                seed: 5,
+                duration_ns: 10_000_000_000,
+                events_processed: 100,
+                completed_ops: 20,
+                total_ops: 22,
+                write_latencies_ns: vec![5_000_000, 15_000_000],
+                failover_times_ns: vec![200_000_000],
+                violation: Some(ViolationKind::Linearizability(lin)),
+                liveness_error: None,
+                wall_ms: 12.0,
+            },
+            SeedRunResult {
+                seed: 2,
+                duration_ns: 10_000_000_000,
+                events_processed: 120,
+                completed_ops: 10,
+                total_ops: 12,
+                write_latencies_ns: vec![10_000_000],
+                failover_times_ns: vec![400_000_000],
+                violation: Some(ViolationKind::Safety(safety)),
+                liveness_error: None,
+                wall_ms: 8.0,
+            },
+            SeedRunResult {
+                seed: 0,
+                duration_ns: 10_000_000_000,
+                events_processed: 90,
+                completed_ops: 15,
+                total_ops: 15,
+                write_latencies_ns: vec![],
+                failover_times_ns: vec![],
+                violation: None,
+                liveness_error: Some("no leader".into()),
+                wall_ms: 5.0,
+            },
+        ];
+
+        let summary = aggregate_fuzz_results(&results, 2.0);
+        assert_eq!(summary.safety_violations, 1);
+        assert_eq!(summary.linearizability_violations, 1);
+        assert_eq!(summary.liveness_violations, 1);
+        assert_eq!(summary.first_violation.as_ref().unwrap().0, 2);
+        assert_eq!(
+            summary.first_violation.as_ref().unwrap().1.report().oracle,
+            "StateMachineSafety"
+        );
+        assert_eq!(summary.first_liveness.as_ref().unwrap().0, 0);
+        assert_eq!(summary.mean_failover_ms, Some(300.0));
+        assert_eq!(summary.p50_commit_ms, Some(10.0));
+    }
+
+    #[test]
+    fn replay_dual_hash_and_trace_export_roundtrip() {
+        let cfg = SimConfig {
+            duration_ns: 12_000_000_000,
+            ..SimConfig::new(7, ChaosProfile::Clean, BugConfig::default())
+        };
+        let (out_a, rec_a, viol_a) = run_with_oracles(&cfg, true);
+        let (_out_b, rec_b, viol_b) = run_with_oracles(&cfg, false);
+        assert!(viol_a.is_none());
+        assert!(viol_b.is_none());
+        assert_eq!(rec_a.blake3_hash(), rec_b.blake3_hash());
+
+        let trace = rec_a.build_trace_file(
+            cfg.seed,
+            cfg.profile.as_str(),
+            &bug_label(&cfg.bugs),
+            cfg.node_count as usize,
+            out_a.duration_ns,
+            false,
+            viol_a,
+        );
+        let json = TraceRecorder::to_json_pretty(&trace).unwrap();
+        let decoded: TraceFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.metadata.blake3_hash, rec_b.blake3_hash());
+        assert_eq!(decoded.metadata.seed, 7);
+        assert_eq!(decoded.metadata.profile, "clean");
+        assert!(decoded.violation.is_none());
+        assert!(!decoded.events.is_empty());
+    }
+
+    #[test]
+    fn mutation_table_formats_clean_markdown() {
+        let rows = vec![
+            BugBenchmarkRow {
+                bug_name: "figure8".into(),
+                detected: 18,
+                total_seeds: 20,
+                median_ttd_virtual_ms: Some(4125.5),
+                median_ttd_wall_ms: Some(32.1),
+                triggering_oracle: "StateMachineSafety".into(),
+                first_seed: Some(0),
+            },
+            BugBenchmarkRow {
+                bug_name: "missing-fsync-vote".into(),
+                detected: 0,
+                total_seeds: 20,
+                median_ttd_virtual_ms: None,
+                median_ttd_wall_ms: None,
+                triggering_oracle: "—".into(),
+                first_seed: None,
+            },
+        ];
+        let table = format_mutation_table(&rows);
+        assert!(table.contains("| `figure8` | 18/20 (90.0%) | 4125.5 ms | 32.1 ms | StateMachineSafety | `0` |"));
+        assert!(table.contains("| `missing-fsync-vote` | 0/20 (0.0%) | N/A | N/A | — | — |"));
+    }
 }

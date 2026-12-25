@@ -158,6 +158,22 @@
   - Observed real shrink run (`--nocapture`): `seed=1` (`PartitionStorm`, `stale-leader-read`, `oracle=Linearizability`) shrunk from `3 -> 2` faults, catching `Get(k0) => Value(Some("v16"))` after `Cas(k0: v16->c23)` and subsequent `Put`s up to `v80`.
 - **Notes for Next Ticket (`T10`):** Phase 4 (`oracle`) is complete. `chaos-cli` can wire `oracle::run_with_oracles` for `fuzz`/`replay` and `oracle::shrink` for `--shrink`. Tip: if `minimize_conflict` makes `stale-leader-read` shrinking slow on full 30s histories in debug mode (`~19s` on `seed=1`), run `chaos-cli` in `--release` (and optionally add a `skip_minimize` helper during intermediate `ddmin` trials if needed).
 
+## Handover — T10: Parallel Fuzz CLI & 5-Bug Mutation Benchmark Runner
+- **Date / Model Used:** 2026-12-25 / Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/chaos-cli/src/main.rs` — `clap` CLI (`fuzz`, `replay`, `benchmark-mutations`), `rayon` thread-pool execution, `WallTimer` (`ADR-001`), `MetricsObserver` (wrapping `OracleObserver` with `with_max_events(0)` and leaderless-gap failover tracking), duration parser, p50/p99 commit latency & cluster-hours/min reporting, `--shrink` / `--export-trace` / `--print-hash-only`, Markdown mutation benchmark table generator, and 6 unit tests
+- **Decisions & Gotchas Logged:** `ADR-015`, `GOTCHA-010`
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`chaos-cli`: 6 passed in `0.51s`, `oracle`: 18 passed in `27.18s`, `raft-core`: 17 passed, `sim-kernel` unit: 10 passed in `1.26s`, `phase2_cluster`: 1 passed in `69.01s`, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
+  - `./scripts/check_determinism.sh`: exit `0` — Run 1 & Run 2 Blake3 (`seed=42`, `apocalypse`, `30s`): `00160bd3cd3e36e04a985c4ca6bbddb8379178160b17c0d420bf3a05c08a3fe9`
+  - `./target/release/chaos-cli fuzz --profile clean --seeds 10 --sim-duration 30s --workers 4`: `26546 events/s | 1291.4 completed ops/s (12979/12979) | 0.37 cluster-hours/min | p50=5.4 ms | p99=7.8 ms | 0 violations` (`exit=0`, `10.05s`)
+  - `./target/release/chaos-cli fuzz --profile apocalypse --seeds 20 --sim-duration 30s --workers 4`: `104562 events/s | 4298.9 completed ops/s (7598/8144) | 4.24 cluster-hours/min | p50=30.1 ms | p99=206.9 ms | mean failover=932.0 ms (60 failovers) | 0 violations` (`exit=0`, `1.77s`)
+  - `./target/release/chaos-cli fuzz --profile apocalypse --seeds 5 --sim-duration 30s --workers 4 --inject-bug unordered-commit`: `safety=5`, `FIRST VIOLATION: seed=0 oracle=StateMachineSafety t=12249.8ms`, `EXIT_CODE=1`
+  - `./target/release/chaos-cli replay --seed 1 --profile partition-storm --sim-duration 30s --inject-bug stale-leader-read --shrink --export-trace /tmp/t10_smoke.json`: shrunk `3 -> 2` faults, `Blake3: a71dacd2a3a92417af332ab5538c11e02cb712eeb87b8c497efe8a1ecaad5c03`, exported `1830` events
+  - `./target/release/chaos-cli benchmark-mutations --seeds 20` (`apocalypse`, `60s`, `workers=8`, `wall=36.31s`, exit `0`): `figure8` `2/20 (10.0%)` `29150.3 ms` `Linearizability` seed `12`; `stale-leader-read` `13/20 (65.0%)` `5975.4 ms` `Linearizability` seed `1`; `missing-fsync-vote` `2/20 (10.0%)` `29150.3 ms` `Linearizability` seed `12`; `missing-term-guard` `19/20 (95.0%)` `9076.6 ms` `StateMachineSafety` seed `0`; `unordered-commit` `20/20 (100.0%)` `5496.9 ms` `StateMachineSafety (19), LogMatching (1)` seed `0`
+- **Notes for Next Ticket (`T11` / `T13`):** Investigate `GOTCHA-010` before `T13`: `seed=12` (`apocalypse`, `60s`, `--inject-bug none`) currently fails `Linearizability` with `op=732 Cas(k2: v711->c732) => CasResult(swapped=false, current=Some("c732"))` (non-idempotent client retry after `NotLeader`), which also masks the true `figure8` and `missing-fsync-vote` rates on 20-seed `60s` runs. Also note `clean` `10s`-per-10-seeds debug/release wall time reflects `GOTCHA-004` (`Effect::Persist` full-log cloning on longer un-crashed logs).
+
 ## Handover — T11: Thin Localhost TCP Runtime & DST-vs-TCP Benchmark
 - **Date / Model Used:** 2026-12-25 / Helium
 - **Status:** DONE

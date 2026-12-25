@@ -128,6 +128,14 @@
 - **Alternatives Considered:** Shortening `SimConfig::duration_ns` to `V.timestamp_ns + 500ms` inside `ddmin` (breaks `generate_fault_schedule` — see `GOTCHA-009`), or running only pairwise/single removal without chunk isolation (slower on long fault lists).
 - **Consequences / Notes for Later Agents:** `T10`'s `--shrink` flag can call `oracle::shrink(&cfg)` directly and serialize `result.trace_file`. Both `WhiteBoxOracle` and `Linearizability` violations are supported transparently via `run_with_oracles`.
 
+## ADR-015: `MetricsObserver` Wrapping, Trace-Hash CLI Contract & Exit-Code Semantics
+- **Date / Ticket:** 2026-12-25 / T10
+- **Status:** Accepted
+- **Context:** `chaos-cli` must run parallel multi-seed fuzzing and 5-bug mutation benchmarks with low memory overhead while measuring leader failover times, commit latencies, and both white-box/black-box oracles without modifying `sim-kernel` or `oracle`, and must expose a deterministic `--print-hash-only` contract for `./scripts/check_determinism.sh`.
+- **Decision:** Wrap `OracleObserver` (backed by `TraceRecorder::new().with_max_events(0)`) inside a CLI-local `MetricsObserver` that records leaderless failover gaps (`>=1 -> 0 -> >=1` live leaders after initial election, ignoring initial bootstrap and reporting `N/A` when zero failovers occur). Print `TraceRecorder::blake3_hash()` for `--print-hash-only` so it matches `TraceFile::metadata.blake3_hash`, isolate `std::time::Instant` in a single `WallTimer` struct with `#[allow(clippy::disallowed_types)]` (`ADR-001`), exit `1` from `fuzz` on any safety/linearizability/liveness failure (always picking the lowest failing seed deterministically), and exit `0` from `replay` (including `--shrink`/`--export-trace`) and `benchmark-mutations` when execution succeeds.
+- **Alternatives Considered:** Adding failover metrics inside `sim-kernel` (violates `T10`'s `crates/chaos-cli`-only ownership), printing `SimOutcome::blake3_hash` (would differ from `TraceFile::metadata.blake3_hash`), or exiting non-zero from `replay` on an intentionally replayed bug (breaks export pipelines).
+- **Consequences / Notes for Later Agents:** `T13` can run `chaos-cli fuzz`, `chaos-cli replay --shrink --export-trace`, and `chaos-cli benchmark-mutations` directly in `--release`. Note that `replay` exits `0` even when displaying a violation; check `fuzz` exit status or `TraceFile::violation` in automation.
+
 ## ADR-015: `PeerFrame` Envelope, Two-Phase `FileStore` & Self-Contained DST Baseline in `real-runtime`
 - **Date / Ticket:** 2026-12-25 / T11
 - **Status:** Accepted
