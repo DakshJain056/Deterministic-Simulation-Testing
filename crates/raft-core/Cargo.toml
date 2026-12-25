@@ -7,3 +7,6 @@ edition.workspace = true
 # NEVER add tokio, std::net, std::fs, std::thread, or wall-clock crates here.
 [dependencies]
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -27,3 +27,17 @@
 - **Decisions & Gotchas Logged:** `ADR-001`, `ADR-002`, `ADR-003`, `GOTCHA-001`, `GOTCHA-002`.
 - **Verification Output:** Ready for user to run `chmod +x scripts/*.sh` and start `T00`.
 - **Notes for Next Ticket (`T00`):** Start by implementing all shared contract types in `crates/raft-core/src/rpc.rs`, `bugs.rs`, and `types.rs` matching `specs/contracts.md` verbatim.
+
+## Handover — T00: Shared Contracts & Wire Types
+- **Date / Model Used:** 2026-12-25 / Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/raft-core/Cargo.toml` — added `serde_json` under `[dev-dependencies]`
+  - `crates/raft-core/src/rpc.rs` — core IDs, `KvCommand`, `KvResult`, `LogEntry`, `RaftRpc`, `TimerKind`, `Role`, `PersistentState`, `Input`, `Effect`, `NodeSnapshot`, `OpRecord`
+  - `crates/raft-core/src/bugs.rs` — `BugConfig`, `from_cli_name`, `all_bug_names`
+  - `crates/raft-core/src/trace_schema.rs` — `TraceFile`, `TraceMetadata`, `ViolationReport`, `TraceEvent`, `TraceEventKind` (`#[serde(tag = "type")]`)
+  - `crates/raft-core/src/lib.rs` — module declarations, re-exports, and 4 serde round-trip unit tests
+- **Decisions & Gotchas Logged:** `ADR-004` (None for gotchas)
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 4 passed, 0 failed; all other crates: 0 tests; 0 clippy warnings)
+- **Notes for Next Ticket (`T01`):** All locked contract types are re-exported from `raft_core::*`. `TraceEventKind` uses `#[serde(tag = "type")]`, `delivered_ns` is `Option<u64>`, and `violation` is `Option<ViolationReport>`.

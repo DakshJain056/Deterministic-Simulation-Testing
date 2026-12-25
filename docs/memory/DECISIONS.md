@@ -39,3 +39,11 @@
 - **Decision:** Because `Put`, `Get`, and `CAS` operate on single keys independently, partition `OpRecord` histories by `key` and run memoized Wing & Gong DFS independently per key over a small high-contention keyspace (`k0..k4`).
 - **Alternatives Considered:** Global multi-key checker. Rejected due to exponential runtime blowup with zero extra bug-finding power for single-key KV ops.
 - **Consequences / Notes for Later Agents:** Keep client workloads concentrated on 3–5 keys (`k0..k4`) so concurrency bugs collide frequently while keeping per-key verification fast (milliseconds).
+
+## ADR-004: Nullable Trace Fields & Canonical Bug Name Ordering
+- **Date / Ticket:** 2026-12-25 / T00
+- **Status:** Accepted
+- **Context:** `specs/contracts.md` Section 4 shows a failing, delivered-RPC trace example, while downstream crates (`oracle`, `chaos-cli`, `viewer`) also need to serialize dropped RPCs and passing traces. `BugConfig` also needed an iterable list of injectable bugs for mutation runners.
+- **Decision:** Model `TraceEventKind::RpcSent::delivered_ns` as `Option<u64>`, `TraceFile::violation` as `Option<ViolationReport>`, `PartitionChange::blocked_links` as `Vec<(NodeId, NodeId)>`, and expose `BugConfig::all_bug_names()` returning the 5 injectable bug names (excluding `"none"`).
+- **Alternatives Considered:** Using sentinel `0` for undelivered timestamps or omitting `violation` with `skip_serializing_if`. Rejected because JSON `null` is unambiguous for `viewer/index.html` while `Some(...)` matches the exact schema in `specs/contracts.md`.
+- **Consequences / Notes for Later Agents:** Downstream crates should emit `delivered_ns: None` when `dropped == true` and `violation: None` for passing traces. `BugConfig::all_bug_names()` is safe to iterate directly in mutation suites.
