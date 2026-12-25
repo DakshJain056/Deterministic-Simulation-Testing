@@ -2,10 +2,13 @@
 //! ASCII interval timeline renderer, and standalone zero-server HTML counterexample report.
 
 use crate::WallTimer;
+use oracle::generic_models::{
+    parse_jsonl_history_with_lines, validate_generic_history_with_lines,
+};
 use oracle::{
-    check_generic_linearizability_with_config, parse_jsonl_history, shrink_history_with_config,
-    CheckCoverage, GenericLinearizabilityResult, GenericOp, GenericResult, HistoryOp,
-    LinearizabilityConfig, ModelKind,
+    check_generic_linearizability_with_config, shrink_history_with_config, CheckCoverage,
+    GenericLinearizabilityResult, GenericOp, GenericResult, HistoryOp, LinearizabilityConfig,
+    ModelKind,
 };
 use std::collections::BTreeSet;
 use std::fs;
@@ -73,7 +76,7 @@ pub(crate) fn execute_verify_with_config(
         }
     };
 
-    let ops = match parse_jsonl_history(&raw) {
+    let indexed_ops = match parse_jsonl_history_with_lines(&raw) {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!(
@@ -83,6 +86,28 @@ pub(crate) fn execute_verify_with_config(
             return 2;
         }
     };
+
+    if indexed_ops.is_empty() {
+        eprintln!(
+            "error: invalid history '{}': history contains no operations",
+            input_path.display()
+        );
+        return 2;
+    }
+
+    if let Err(err) = validate_generic_history_with_lines(&indexed_ops, model) {
+        let op_part = err
+            .op_id
+            .map_or_else(String::new, |id| format!(", op={id}"));
+        let line_part = err.line.map_or_else(String::new, |ln| format!(", line={ln}"));
+        eprintln!(
+            "error: invalid history (key='{}'{op_part}{line_part}): {}",
+            err.key, err.message
+        );
+        return 2;
+    }
+
+    let ops: Vec<HistoryOp> = indexed_ops.into_iter().map(|(_, op)| op).collect();
 
     let key_count = ops
         .iter()
@@ -231,7 +256,14 @@ pub(crate) fn render_ascii_timeline(key: &str, ops: &[HistoryOp]) -> String {
     }
 
     let mut sorted: Vec<&HistoryOp> = ops.iter().collect();
-    sorted.sort_by_key(|op| (op.invoke_ns, op.complete_ns.unwrap_or(u64::MAX), op.op_id));
+    sorted.sort_by_key(|op| {
+        (
+            op.invoke_ns,
+            op.complete_ns.is_none(),
+            op.complete_ns.unwrap_or(0),
+            op.op_id,
+        )
+    });
 
     let min_t = sorted.iter().map(|op| op.invoke_ns).min().unwrap_or(0);
     let max_t = sorted
@@ -584,7 +616,14 @@ pub(crate) fn render_html_report(
   }}
   const rawNode = document.getElementById("history-data");
   const ops = JSON.parse(rawNode.textContent || "[]");
-  ops.sort((a, b) => (a.invoke_ns - b.invoke_ns) || ((a.complete_ns ?? Number.MAX_SAFE_INTEGER) - (b.complete_ns ?? Number.MAX_SAFE_INTEGER)) || (a.op_id - b.op_id));
+  ops.sort((a, b) => {{
+    if (a.invoke_ns !== b.invoke_ns) return a.invoke_ns - b.invoke_ns;
+    const aIndet = a.complete_ns === null || a.complete_ns === undefined;
+    const bIndet = b.complete_ns === null || b.complete_ns === undefined;
+    if (aIndet !== bIndet) return aIndet ? 1 : -1;
+    if (!aIndet && a.complete_ns !== b.complete_ns) return a.complete_ns - b.complete_ns;
+    return a.op_id - b.op_id;
+  }});
   const minT = ops.length ? Math.min(...ops.map((o) => o.invoke_ns)) : 0;
   const maxT = ops.length ? Math.max(...ops.map((o) => o.complete_ns ?? o.invoke_ns)) : 0;
   const span = Math.max(1, maxT - minT);
@@ -916,5 +955,92 @@ mod tests {
         assert!(html.contains("partial (inconclusive: a_big)"));
         let _ = fs::remove_file(&partial_file);
         let _ = fs::remove_file(&partial_html);
+    }
+
+    #[test]
+    fn cli_verify_rejects_empty_and_admits_bounds_and_documented_examples() {
+        // 1. Empty and whitespace-only inputs fail with exit 2 (never PASS 0 ops).
+        let empty_file = unique_tmp_path("empty.jsonl");
+        fs::write(&empty_file, "").unwrap();
+        assert_eq!(execute_verify(&empty_file, "kv", false, None, None), 2);
+        fs::write(&empty_file, "  \n\t\n").unwrap();
+        assert_eq!(execute_verify(&empty_file, "kv", false, None, None), 2);
+        let _ = fs::remove_file(&empty_file);
+
+        // 2. Legal indeterminate-only mutation passes (exit 0).
+        let indet_file = unique_tmp_path("indet_only.jsonl");
+        fs::write(
+            &indet_file,
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":10,\"complete_ns\":null,\"op\":{\"type\":\"Put\",\"value\":\"v\"},\"result\":null}\n",
+        )
+        .unwrap();
+        assert_eq!(execute_verify(&indet_file, "kv", false, None, None), 0);
+        let _ = fs::remove_file(&indet_file);
+
+        // 3. Impossible reads fail with exit 1 at both t=2 and t=u64::MAX.
+        let max_file = unique_tmp_path("impossible_max.jsonl");
+        fs::write(
+            &max_file,
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":2,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"ghost\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(execute_verify(&max_file, "kv", false, None, None), 1);
+        fs::write(
+            &max_file,
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":18446744073709551615,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"ghost\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(execute_verify(&max_file, "kv", false, None, None), 1);
+        let _ = fs::remove_file(&max_file);
+
+        // 4. Null completion with result, wrong result variant, and duplicate op_id return exit 2.
+        let bad_cases = [
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":null,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"ghost\"}}\n",
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"a\"},\"result\":{\"type\":\"Ok\"}}\n{\"op_id\":1,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":20,\"complete_ns\":30,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"a\"}}\n",
+        ];
+        let bad_file = unique_tmp_path("admission_bad.jsonl");
+        for content in bad_cases {
+            fs::write(&bad_file, content).unwrap();
+            assert_eq!(execute_verify(&bad_file, "kv", false, None, None), 2);
+        }
+        let _ = fs::remove_file(&bad_file);
+
+        // 5. Documented contracts_v2.md lock example verifies with exit 0.
+        let contracts_v2 = include_str!("../../../specs/contracts_v2.md");
+        let start = contracts_v2.find("```json\n").unwrap() + "```json\n".len();
+        let end = contracts_v2[start..].find("```").unwrap();
+        let doc_lock = unique_tmp_path("doc_lock.jsonl");
+        fs::write(&doc_lock, &contracts_v2[start..start + end]).unwrap();
+        assert_eq!(execute_verify(&doc_lock, "lock", false, None, None), 0);
+        let _ = fs::remove_file(&doc_lock);
+
+        // 6. ASCII timeline sorts completed u64::MAX op strictly before indeterminate None.
+        let ops = vec![
+            HistoryOp {
+                op_id: 2,
+                client_id: 2,
+                key: "k".into(),
+                invoke_ns: 0,
+                complete_ns: None,
+                op: GenericOp::Put { value: "b".into() },
+                result: None,
+            },
+            HistoryOp {
+                op_id: 1,
+                client_id: 1,
+                key: "k".into(),
+                invoke_ns: 0,
+                complete_ns: Some(u64::MAX),
+                op: GenericOp::Get,
+                result: Some(GenericResult::Value {
+                    value: Some("ghost".into()),
+                }),
+            },
+        ];
+        let rendered = render_ascii_timeline("k", &ops);
+        let pos_done = rendered.find("op=1 c=1").expect("u64::MAX op present");
+        let pos_indet = rendered.find("op=2 c=2").expect("indeterminate op present");
+        assert!(pos_done < pos_indet, "timeline:\n{rendered}");
     }
 }

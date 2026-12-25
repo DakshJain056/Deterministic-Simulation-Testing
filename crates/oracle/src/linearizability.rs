@@ -184,22 +184,79 @@ impl SingleKeyModel {
 }
 
 /// Validates every record in `history` before any per-key search begins.
+///
+/// An empty slice is accepted as vacuously valid at the library boundary (e.g. pre-traffic
+/// interactive simulation steps).
 pub fn validate_history(history: &[OpRecord]) -> Result<(), InvalidHistoryError> {
+    let mut seen_op_ids = BTreeSet::new();
     for op in history {
-        if let Some(end) = op.complete_ns {
-            if end < op.invoke_ns {
-                return Err(InvalidHistoryError {
-                    key: op.key.clone(),
-                    op_id: op.op_id,
-                    message: format!(
-                        "Key '{}': op {} ({}) has complete_ns < invoke_ns",
-                        op.key,
-                        op.op_id,
-                        format_op(op)
-                    ),
-                });
+        let command_key = cmd_key(&op.cmd);
+        if op.key != command_key {
+            return Err(InvalidHistoryError {
+                key: op.key.clone(),
+                op_id: op.op_id,
+                message: format!(
+                    "Key '{}': op {} ({}) has command key '{}' which does not match record key '{}'",
+                    op.key,
+                    op.op_id,
+                    format_op(op),
+                    command_key,
+                    op.key
+                ),
+            });
+        }
+        if !seen_op_ids.insert(op.op_id) {
+            return Err(InvalidHistoryError {
+                key: op.key.clone(),
+                op_id: op.op_id,
+                message: format!(
+                    "Key '{}': duplicate op_id {} ({})",
+                    op.key,
+                    op.op_id,
+                    format_op(op)
+                ),
+            });
+        }
+        match (op.complete_ns, &op.result) {
+            (Some(end), Some(res)) => {
+                if end < op.invoke_ns {
+                    return Err(InvalidHistoryError {
+                        key: op.key.clone(),
+                        op_id: op.op_id,
+                        message: format!(
+                            "Key '{}': op {} ({}) has complete_ns < invoke_ns",
+                            op.key,
+                            op.op_id,
+                            format_op(op)
+                        ),
+                    });
+                }
+                if !is_result_valid_for_cmd(&op.cmd, res) {
+                    return Err(InvalidHistoryError {
+                        key: op.key.clone(),
+                        op_id: op.op_id,
+                        message: format!(
+                            "Key '{}': op {} ({}) has mismatched result variant for command",
+                            op.key,
+                            op.op_id,
+                            format_op(op)
+                        ),
+                    });
+                }
             }
-            if op.result.is_none() {
+            (Some(end), None) => {
+                if end < op.invoke_ns {
+                    return Err(InvalidHistoryError {
+                        key: op.key.clone(),
+                        op_id: op.op_id,
+                        message: format!(
+                            "Key '{}': op {} ({}) has complete_ns < invoke_ns",
+                            op.key,
+                            op.op_id,
+                            format_op(op)
+                        ),
+                    });
+                }
                 return Err(InvalidHistoryError {
                     key: op.key.clone(),
                     op_id: op.op_id,
@@ -211,9 +268,40 @@ pub fn validate_history(history: &[OpRecord]) -> Result<(), InvalidHistoryError>
                     ),
                 });
             }
+            (None, Some(_)) => {
+                return Err(InvalidHistoryError {
+                    key: op.key.clone(),
+                    op_id: op.op_id,
+                    message: format!(
+                        "Key '{}': indeterminate op {} ({}) has complete_ns=None with present result",
+                        op.key,
+                        op.op_id,
+                        format_op(op)
+                    ),
+                });
+            }
+            (None, None) => {}
         }
     }
     Ok(())
+}
+
+fn cmd_key(cmd: &KvCommand) -> &str {
+    match cmd {
+        KvCommand::Put { key, .. } | KvCommand::Get { key } | KvCommand::Cas { key, .. } => {
+            key.as_str()
+        }
+    }
+}
+
+fn is_result_valid_for_cmd(cmd: &KvCommand, result: &KvResult) -> bool {
+    matches!(
+        (cmd, result),
+        (_, KvResult::NotLeader { .. } | KvResult::Error(_))
+            | (KvCommand::Put { .. }, KvResult::Ok)
+            | (KvCommand::Get { .. }, KvResult::Value(_))
+            | (KvCommand::Cas { .. }, KvResult::CasResult { .. })
+    )
 }
 
 /// Checks whether `history` is linearizable under [`LinearizabilityConfig::default`].
@@ -345,18 +433,17 @@ struct SearchCtx<'a> {
 impl<'a> SearchCtx<'a> {
     fn dfs(&mut self, mask: &mut [u64], state: &Option<String>) -> SearchOutcome {
         // Every completed op has been linearized; any remaining incomplete writes may be omitted.
-        let mut min_complete = u64::MAX;
+        let mut min_complete: Option<u64> = None;
         for &idx in self.complete_indices {
             if !bit_is_set(mask, idx) {
-                let done = self.ops[idx].record.complete_ns.unwrap_or(u64::MAX);
-                if done < min_complete {
-                    min_complete = done;
+                if let Some(done) = self.ops[idx].record.complete_ns {
+                    min_complete = Some(min_complete.map_or(done, |cur| cur.min(done)));
                 }
             }
         }
-        if min_complete == u64::MAX {
+        let Some(min_complete) = min_complete else {
             return SearchOutcome::Linearizable;
-        }
+        };
 
         if self.expanded >= self.max_nodes {
             return SearchOutcome::BudgetExceeded;
@@ -368,8 +455,8 @@ impl<'a> SearchCtx<'a> {
 
         let mut hit_budget = false;
 
-        // `self.ops` is sorted by `(complete_ns.unwrap_or(u64::MAX), invoke_ns, op_id)`,
-        // so completed ops are tried in earliest-completion order before incomplete writes.
+        // `self.ops` is sorted by `(complete_ns.is_none(), complete_ns.unwrap_or(0), invoke_ns, op_id)`,
+        // so completed ops (including `u64::MAX`) are tried in earliest-completion order before incomplete writes.
         for (idx, op) in self.ops.iter().enumerate() {
             if bit_is_set(mask, idx) {
                 continue;
@@ -415,7 +502,14 @@ fn check_key_linearizability(key: &str, raw_ops: &[OpRecord], max_nodes: usize) 
         .filter(|op| should_include_op(op))
         .cloned()
         .collect();
-    relevant.sort_by_key(|op| (op.complete_ns.unwrap_or(u64::MAX), op.invoke_ns, op.op_id));
+    relevant.sort_by_key(|op| {
+        (
+            op.complete_ns.is_none(),
+            op.complete_ns.unwrap_or(0),
+            op.invoke_ns,
+            op.op_id,
+        )
+    });
 
     match verify_prepared_ops(&relevant, max_nodes) {
         SearchOutcome::Linearizable => KeyCheckOutcome::Valid,
@@ -574,7 +668,7 @@ fn minimize_conflict(ops: &[OpRecord]) -> Vec<OpRecord> {
     }
 
     // First narrow to the earliest failing completion cutoff while keeping all indeterminate
-    // writes invoked at or before that cutoff (since they are sorted to the tail at u64::MAX).
+    // writes invoked at or before that cutoff (sorted after all completed ops, including `u64::MAX`).
     let mut active = ops.to_vec();
     for len in 1..=ops.len() {
         let Some(cutoff_ns) = ops[len - 1].complete_ns else {
@@ -1093,5 +1187,231 @@ mod tests {
             }
             other => panic!("expected Violation with Partial coverage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn impossible_reads_fail_at_both_2_and_u64_max() {
+        for done in [2u64, u64::MAX] {
+            let history = vec![get_op(1, "k0", 0, done, Some("ghost"))];
+            match check_linearizability(&history) {
+                LinearizabilityOutcome::Violation { report, .. } => {
+                    assert_eq!(report.timestamp_ns, done);
+                    assert!(report.message.contains("op=1"), "msg: {}", report.message);
+                }
+                other => panic!("expected Violation at complete_ns={done}, got {other:?}"),
+            }
+        }
+
+        // Zero-length impossible read at u64::MAX must also fail.
+        let zero_at_max = vec![get_op(1, "k0", u64::MAX, u64::MAX, Some("ghost"))];
+        assert!(matches!(
+            check_linearizability(&zero_at_max),
+            LinearizabilityOutcome::Violation { report, .. } if report.timestamp_ns == u64::MAX
+        ));
+
+        // Indeterminate Put invoked at u64::MAX can still justify a Get at [u64::MAX..=u64::MAX].
+        let indet_at_max = vec![
+            put_op(1, "k0", "v", u64::MAX, None),
+            get_op(2, "k0", u64::MAX, u64::MAX, Some("v")),
+        ];
+        assert_eq!(
+            check_linearizability(&indet_at_max),
+            LinearizabilityOutcome::Valid
+        );
+    }
+
+    #[test]
+    fn validates_key_mismatch_result_pairs_variants_and_op_identity() {
+        // V1 key A vs command key B mismatch.
+        for cmd in [
+            KvCommand::Get { key: "B".into() },
+            KvCommand::Put {
+                key: "B".into(),
+                value: "v".into(),
+            },
+            KvCommand::Cas {
+                key: "B".into(),
+                expected: None,
+                new_value: "v".into(),
+            },
+        ] {
+            let result = match &cmd {
+                KvCommand::Get { .. } => KvResult::Value(None),
+                KvCommand::Put { .. } => KvResult::Ok,
+                KvCommand::Cas { .. } => KvResult::CasResult {
+                    swapped: true,
+                    current: Some("v".into()),
+                },
+            };
+            let mismatch = vec![OpRecord {
+                op_id: 1,
+                client_id: 1,
+                key: "A".into(),
+                invoke_ns: 0,
+                complete_ns: Some(10),
+                cmd,
+                result: Some(result),
+            }];
+            assert!(matches!(
+                check_linearizability(&mismatch),
+                LinearizabilityOutcome::Invalid(err)
+                    if err.key == "A" && err.op_id == 1 && err.message.contains("does not match")
+            ));
+        }
+
+        // Null completion with any result is invalid (including NotLeader/Error).
+        for bad_res in [
+            KvResult::Ok,
+            KvResult::Value(None),
+            KvResult::NotLeader { leader_hint: None },
+            KvResult::Error("err".into()),
+        ] {
+            let null_with_res = vec![OpRecord {
+                op_id: 7,
+                client_id: 1,
+                key: "k".into(),
+                invoke_ns: 0,
+                complete_ns: None,
+                cmd: KvCommand::Put {
+                    key: "k".into(),
+                    value: "v".into(),
+                },
+                result: Some(bad_res),
+            }];
+            assert!(matches!(
+                check_linearizability(&null_with_res),
+                LinearizabilityOutcome::Invalid(err)
+                    if err.op_id == 7 && err.message.contains("complete_ns=None")
+            ));
+        }
+
+        // Result variant mismatches are rejected before DFS.
+        let wrong_variants = vec![
+            (
+                KvCommand::Put {
+                    key: "k".into(),
+                    value: "v".into(),
+                },
+                KvResult::Value(Some("v".into())),
+            ),
+            (KvCommand::Get { key: "k".into() }, KvResult::Ok),
+            (
+                KvCommand::Cas {
+                    key: "k".into(),
+                    expected: None,
+                    new_value: "v".into(),
+                },
+                KvResult::Ok,
+            ),
+            (
+                KvCommand::Cas {
+                    key: "k".into(),
+                    expected: None,
+                    new_value: "v".into(),
+                },
+                KvResult::Value(None),
+            ),
+        ];
+        for (idx, (cmd, result)) in wrong_variants.into_iter().enumerate() {
+            let ops = vec![OpRecord {
+                op_id: (idx + 1) as u64,
+                client_id: 1,
+                key: "k".into(),
+                invoke_ns: 0,
+                complete_ns: Some(5),
+                cmd,
+                result: Some(result),
+            }];
+            assert!(matches!(
+                check_linearizability(&ops),
+                LinearizabilityOutcome::Invalid(err) if err.message.contains("mismatched result variant")
+            ));
+        }
+
+        // Completed NotLeader/Error replies remain valid and ignored.
+        let non_linearized = vec![
+            OpRecord {
+                op_id: 1,
+                client_id: 1,
+                key: "k".into(),
+                invoke_ns: 0,
+                complete_ns: Some(5),
+                cmd: KvCommand::Get { key: "k".into() },
+                result: Some(KvResult::NotLeader {
+                    leader_hint: Some(2),
+                }),
+            },
+            OpRecord {
+                op_id: 2,
+                client_id: 1,
+                key: "k".into(),
+                invoke_ns: 6,
+                complete_ns: Some(10),
+                cmd: KvCommand::Put {
+                    key: "k".into(),
+                    value: "v".into(),
+                },
+                result: Some(KvResult::Error("aborted".into())),
+            },
+        ];
+        assert_eq!(
+            check_linearizability(&non_linearized),
+            LinearizabilityOutcome::Valid
+        );
+
+        // Duplicate op_id (even across different keys) is rejected.
+        let dup_id = vec![
+            put_op(42, "a", "1", 0, Some(10)),
+            put_op(42, "b", "2", 0, Some(10)),
+        ];
+        assert!(matches!(
+            check_linearizability(&dup_id),
+            LinearizabilityOutcome::Invalid(err)
+                if err.key == "b" && err.op_id == 42 && err.message.contains("duplicate op_id")
+        ));
+
+        // Empty slice remains vacuously valid at the library boundary.
+        assert_eq!(check_linearizability(&[]), LinearizabilityOutcome::Valid);
+    }
+
+    #[test]
+    fn handles_zero_length_and_touching_intervals() {
+        // Zero-length Put and Get at t=0 and t=10.
+        let zero_len = vec![
+            put_op(1, "k", "a", 0, Some(0)),
+            get_op(2, "k", 10, 10, Some("a")),
+        ];
+        assert_eq!(
+            check_linearizability(&zero_len),
+            LinearizabilityOutcome::Valid
+        );
+
+        // Touching closed intervals [0..=10] and [10..=20] overlap at instant 10.
+        let touching_before = vec![
+            put_op(1, "k", "a", 0, Some(10)),
+            get_op(2, "k", 10, 20, None),
+        ];
+        assert_eq!(
+            check_linearizability(&touching_before),
+            LinearizabilityOutcome::Valid
+        );
+        let touching_after = vec![
+            put_op(1, "k", "a", 0, Some(10)),
+            get_op(2, "k", 10, 10, Some("a")),
+        ];
+        assert_eq!(
+            check_linearizability(&touching_after),
+            LinearizabilityOutcome::Valid
+        );
+
+        // Strictly disjoint [0..=10] then [11..=20] forbids reading stale None.
+        let disjoint = vec![
+            put_op(1, "k", "a", 0, Some(10)),
+            get_op(2, "k", 11, 20, None),
+        ];
+        assert!(matches!(
+            check_linearizability(&disjoint),
+            LinearizabilityOutcome::Violation { .. }
+        ));
     }
 }

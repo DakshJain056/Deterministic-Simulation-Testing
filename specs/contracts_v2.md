@@ -9,8 +9,8 @@
 Each line of an `.jsonl` file is one JSON object (`HistoryOp`) logged by *any* client in *any* language (Python, Go, Java, TS, Rust):
 
 ```json
-{"op_id":1,"client_id":10,"key":"lock:orders","invoke_ns":1000,"complete_ns":2500,"op":{"type":"Acquire"},"result":{"type":"Acquired","ok":true}}
-{"op_id":2,"client_id":11,"key":"lock:orders","invoke_ns":1200,"complete_ns":null,"op":{"type":"Acquire"},"result":null}
+{"op_id":1,"client_id":10,"key":"lock:orders","invoke_ns":1000,"complete_ns":2500,"op":{"type":"Acquire","owner":"worker-A"},"result":{"type":"Bool","ok":true}}
+{"op_id":2,"client_id":11,"key":"lock:orders","invoke_ns":1200,"complete_ns":null,"op":{"type":"Acquire","owner":"worker-B"},"result":null}
 ```
 
 ### Rust Representation (`crates/oracle/src/generic_models.rs`)

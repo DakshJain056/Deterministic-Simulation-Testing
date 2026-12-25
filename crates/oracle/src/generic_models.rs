@@ -180,23 +180,65 @@ impl GenericLinearizabilityResult {
     }
 }
 
+/// Validates every `(1-based line, op)` pair in `history` against `model` before any per-key
+/// search begins, preserving source line numbers on failure.
+pub fn validate_generic_history_with_lines(
+    history: &[(usize, HistoryOp)],
+    model: ModelKind,
+) -> Result<(), InvalidGenericHistory> {
+    validate_generic_history_iter(history.iter().map(|(line, op)| (Some(*line), op)), model)
+}
+
 /// Validates every operation in `history` against `model` before any per-key search begins.
+///
+/// An empty slice is accepted as vacuously valid at the library boundary so session wrappers
+/// (e.g. `proxy-test`) can apply their own empty-session lifecycle rules; `chaos-cli verify`
+/// rejects empty files explicitly.
 pub fn validate_generic_history(
     history: &[HistoryOp],
     model: ModelKind,
 ) -> Result<(), InvalidGenericHistory> {
-    for op in history {
-        validate_op(op, model)?;
+    validate_generic_history_iter(history.iter().map(|op| (None, op)), model)
+}
+
+fn validate_generic_history_iter<'a>(
+    history: impl IntoIterator<Item = (Option<usize>, &'a HistoryOp)>,
+    model: ModelKind,
+) -> Result<(), InvalidGenericHistory> {
+    let mut seen_op_ids: BTreeMap<u64, Option<usize>> = BTreeMap::new();
+    for (line, op) in history {
+        validate_op(op, model, line)?;
+        if let Some(prev_line) = seen_op_ids.insert(op.op_id, line) {
+            let prev_desc = match prev_line {
+                Some(ln) => format!(" (already seen at line {ln})"),
+                None => String::new(),
+            };
+            return Err(InvalidGenericHistory {
+                key: op.key.clone(),
+                op_id: Some(op.op_id),
+                line,
+                message: format!(
+                    "Key '{}': duplicate op_id {} ({}){prev_desc}",
+                    op.key,
+                    op.op_id,
+                    format_history_op(op)
+                ),
+            });
+        }
     }
     Ok(())
 }
 
-fn validate_op(op: &HistoryOp, model: ModelKind) -> Result<(), InvalidGenericHistory> {
+fn validate_op(
+    op: &HistoryOp,
+    model: ModelKind,
+    line: Option<usize>,
+) -> Result<(), InvalidGenericHistory> {
     if !is_op_supported(model, &op.op) {
         return Err(InvalidGenericHistory {
             key: op.key.clone(),
             op_id: Some(op.op_id),
-            line: None,
+            line,
             message: format!(
                 "Key '{}': operation {} is not supported by model '{}'",
                 op.key,
@@ -205,24 +247,51 @@ fn validate_op(op: &HistoryOp, model: ModelKind) -> Result<(), InvalidGenericHis
             ),
         });
     }
-    if let Some(end) = op.complete_ns {
-        if end < op.invoke_ns {
-            return Err(InvalidGenericHistory {
-                key: op.key.clone(),
-                op_id: Some(op.op_id),
-                line: None,
-                message: format!(
-                    "Key '{}': operation {} has complete_ns < invoke_ns",
-                    op.key,
-                    format_history_op(op)
-                ),
-            });
+    match (op.complete_ns, &op.result) {
+        (Some(end), Some(res)) => {
+            if end < op.invoke_ns {
+                return Err(InvalidGenericHistory {
+                    key: op.key.clone(),
+                    op_id: Some(op.op_id),
+                    line,
+                    message: format!(
+                        "Key '{}': operation {} has complete_ns < invoke_ns",
+                        op.key,
+                        format_history_op(op)
+                    ),
+                });
+            }
+            if !is_result_valid_for_op(model, &op.op, res) {
+                return Err(InvalidGenericHistory {
+                    key: op.key.clone(),
+                    op_id: Some(op.op_id),
+                    line,
+                    message: format!(
+                        "Key '{}': operation {} has mismatched result variant for model '{}'",
+                        op.key,
+                        format_history_op(op),
+                        model.as_str()
+                    ),
+                });
+            }
         }
-        if op.result.is_none() {
+        (Some(end), None) => {
+            if end < op.invoke_ns {
+                return Err(InvalidGenericHistory {
+                    key: op.key.clone(),
+                    op_id: Some(op.op_id),
+                    line,
+                    message: format!(
+                        "Key '{}': operation {} has complete_ns < invoke_ns",
+                        op.key,
+                        format_history_op(op)
+                    ),
+                });
+            }
             return Err(InvalidGenericHistory {
                 key: op.key.clone(),
                 op_id: Some(op.op_id),
-                line: None,
+                line,
                 message: format!(
                     "Key '{}': completed op {} has missing result",
                     op.key,
@@ -230,12 +299,26 @@ fn validate_op(op: &HistoryOp, model: ModelKind) -> Result<(), InvalidGenericHis
                 ),
             });
         }
+        (None, Some(_)) => {
+            return Err(InvalidGenericHistory {
+                key: op.key.clone(),
+                op_id: Some(op.op_id),
+                line,
+                message: format!(
+                    "Key '{}': indeterminate op {} has complete_ns=None with present result",
+                    op.key,
+                    format_history_op(op)
+                ),
+            });
+        }
+        (None, None) => {}
     }
     Ok(())
 }
 
-/// Parses an NDJSON history string, skipping blank lines and reporting 1-based line numbers on error.
-pub fn parse_jsonl_history(input: &str) -> Result<Vec<HistoryOp>, String> {
+/// Parses an NDJSON history string into `(1-based line number, HistoryOp)` pairs, skipping blank
+/// lines and reporting 1-based line numbers on JSON parse errors.
+pub fn parse_jsonl_history_with_lines(input: &str) -> Result<Vec<(usize, HistoryOp)>, String> {
     let mut ops = Vec::new();
     for (idx, line) in input.lines().enumerate() {
         let trimmed = line.trim();
@@ -244,9 +327,14 @@ pub fn parse_jsonl_history(input: &str) -> Result<Vec<HistoryOp>, String> {
         }
         let op: HistoryOp = serde_json::from_str(trimmed)
             .map_err(|err| format!("Line {}: failed to parse HistoryOp JSON: {err}", idx + 1))?;
-        ops.push(op);
+        ops.push((idx + 1, op));
     }
     Ok(ops)
+}
+
+/// Parses an NDJSON history string, skipping blank lines and reporting 1-based line numbers on error.
+pub fn parse_jsonl_history(input: &str) -> Result<Vec<HistoryOp>, String> {
+    parse_jsonl_history_with_lines(input).map(|pairs| pairs.into_iter().map(|(_, op)| op).collect())
 }
 
 /// Verifies `history` against `model` using [`LinearizabilityConfig::default`].
@@ -572,6 +660,61 @@ fn is_op_supported(model: ModelKind, op: &GenericOp) -> bool {
     )
 }
 
+fn is_result_valid_for_op(model: ModelKind, op: &GenericOp, result: &GenericResult) -> bool {
+    matches!(
+        (model, op, result),
+        (ModelKind::Kv, GenericOp::Put { .. }, GenericResult::Ok)
+            | (ModelKind::Kv, GenericOp::Get, GenericResult::Value { .. })
+            | (ModelKind::Kv, GenericOp::Delete, GenericResult::Ok)
+            | (
+                ModelKind::Kv,
+                GenericOp::Cas { .. },
+                GenericResult::CasResult { .. }
+            )
+            | (ModelKind::Register, GenericOp::Put { .. }, GenericResult::Ok)
+            | (
+                ModelKind::Register,
+                GenericOp::Get,
+                GenericResult::Value { .. }
+            )
+            | (
+                ModelKind::Lock,
+                GenericOp::Acquire { .. },
+                GenericResult::Bool { .. }
+            )
+            | (
+                ModelKind::Lock,
+                GenericOp::Release { .. },
+                GenericResult::Bool { .. }
+            )
+            | (
+                ModelKind::Lock,
+                GenericOp::CurrentOwner,
+                GenericResult::Owner { .. }
+            )
+            | (
+                ModelKind::Counter,
+                GenericOp::Inc { .. },
+                GenericResult::Int { .. }
+            )
+            | (
+                ModelKind::Counter,
+                GenericOp::ReadCounter,
+                GenericResult::Int { .. }
+            )
+            | (
+                ModelKind::Queue,
+                GenericOp::Enqueue { .. },
+                GenericResult::Ok
+            )
+            | (
+                ModelKind::Queue,
+                GenericOp::Dequeue,
+                GenericResult::Item { .. }
+            )
+    )
+}
+
 fn is_mutating_op(op: &GenericOp) -> bool {
     !matches!(
         op,
@@ -603,18 +746,17 @@ struct SearchCtx<'a> {
 
 impl<'a> SearchCtx<'a> {
     fn dfs(&mut self, mask: &mut [u64], state: &ModelState) -> SearchOutcome {
-        let mut min_complete = u64::MAX;
+        let mut min_complete: Option<u64> = None;
         for &idx in self.complete_indices {
             if !bit_is_set(mask, idx) {
-                let done = self.ops[idx].record.complete_ns.unwrap_or(u64::MAX);
-                if done < min_complete {
-                    min_complete = done;
+                if let Some(done) = self.ops[idx].record.complete_ns {
+                    min_complete = Some(min_complete.map_or(done, |cur| cur.min(done)));
                 }
             }
         }
-        if min_complete == u64::MAX {
+        let Some(min_complete) = min_complete else {
             return SearchOutcome::Linearizable;
-        }
+        };
 
         if self.expanded >= self.max_nodes {
             return SearchOutcome::BudgetExceeded;
@@ -674,7 +816,7 @@ pub(crate) fn check_key_status(
     max_nodes: usize,
 ) -> KeyCheckStatus {
     for op in raw_ops {
-        if let Err(err) = validate_op(op, model) {
+        if let Err(err) = validate_op(op, model, None) {
             return KeyCheckStatus::Malformed(err);
         }
     }
@@ -684,7 +826,14 @@ pub(crate) fn check_key_status(
         .filter(|op| should_include_op(op))
         .cloned()
         .collect();
-    relevant.sort_by_key(|op| (op.complete_ns.unwrap_or(u64::MAX), op.invoke_ns, op.op_id));
+    relevant.sort_by_key(|op| {
+        (
+            op.complete_ns.is_none(),
+            op.complete_ns.unwrap_or(0),
+            op.invoke_ns,
+            op.op_id,
+        )
+    });
 
     match verify_prepared_ops(&relevant, model, max_nodes) {
         SearchOutcome::Linearizable => KeyCheckStatus::Valid,
@@ -1776,5 +1925,356 @@ mod tests {
                 panic!("sample_buggy_lock.jsonl must fail Lock linearizability, got {other:?}");
             }
         }
+    }
+
+    #[test]
+    fn impossible_reads_fail_at_both_2_and_u64_max() {
+        for done in [2u64, u64::MAX] {
+            let history = vec![mk_op(
+                1,
+                1,
+                "k0",
+                0,
+                Some(done),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("ghost".into()),
+                }),
+            )];
+            assert!(
+                matches!(
+                    check_generic_linearizability(&history, ModelKind::Kv),
+                    GenericLinearizabilityResult::Violation { key, .. } if key == "k0"
+                ),
+                "expected Violation at complete_ns={done}"
+            );
+        }
+
+        let zero_at_max = vec![mk_op(
+            1,
+            1,
+            "k0",
+            u64::MAX,
+            Some(u64::MAX),
+            GenericOp::Get,
+            Some(GenericResult::Value {
+                value: Some("ghost".into()),
+            }),
+        )];
+        assert!(matches!(
+            check_generic_linearizability(&zero_at_max, ModelKind::Kv),
+            GenericLinearizabilityResult::Violation { key, .. } if key == "k0"
+        ));
+
+        let counter_at_max = vec![mk_op(
+            1,
+            1,
+            "cnt",
+            0,
+            Some(u64::MAX),
+            GenericOp::ReadCounter,
+            Some(GenericResult::Int { value: 99 }),
+        )];
+        assert!(matches!(
+            check_generic_linearizability(&counter_at_max, ModelKind::Counter),
+            GenericLinearizabilityResult::Violation { key, .. } if key == "cnt"
+        ));
+
+        // Legal indeterminate mutation invoked at u64::MAX justifies read at [u64::MAX..=u64::MAX].
+        let indet_at_max = vec![
+            mk_op(
+                1,
+                1,
+                "k0",
+                u64::MAX,
+                None,
+                GenericOp::Put { value: "v".into() },
+                None,
+            ),
+            mk_op(
+                2,
+                2,
+                "k0",
+                u64::MAX,
+                Some(u64::MAX),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("v".into()),
+                }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&indet_at_max, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+    }
+
+    #[test]
+    fn validates_absent_pairs_result_variants_identity_and_line_numbers() {
+        // Null completion with present result is invalid.
+        let null_with_res = vec![mk_op(
+            1,
+            1,
+            "k0",
+            0,
+            None,
+            GenericOp::Get,
+            Some(GenericResult::Value { value: None }),
+        )];
+        assert!(matches!(
+            check_generic_linearizability(&null_with_res, ModelKind::Kv),
+            GenericLinearizabilityResult::Invalid { op_id: Some(1), message, .. }
+                if message.contains("complete_ns=None")
+        ));
+
+        // Mismatched result variants rejected across all 5 models.
+        let wrong_variants: Vec<(ModelKind, GenericOp, GenericResult)> = vec![
+            (
+                ModelKind::Kv,
+                GenericOp::Put { value: "v".into() },
+                GenericResult::Value { value: None },
+            ),
+            (ModelKind::Kv, GenericOp::Get, GenericResult::Ok),
+            (
+                ModelKind::Kv,
+                GenericOp::Delete,
+                GenericResult::Bool { ok: true },
+            ),
+            (
+                ModelKind::Kv,
+                GenericOp::Cas {
+                    expected: None,
+                    new_value: "v".into(),
+                },
+                GenericResult::Value { value: None },
+            ),
+            (
+                ModelKind::Register,
+                GenericOp::Put { value: "v".into() },
+                GenericResult::Value { value: None },
+            ),
+            (ModelKind::Register, GenericOp::Get, GenericResult::Ok),
+            (
+                ModelKind::Lock,
+                GenericOp::Acquire { owner: "a".into() },
+                GenericResult::Owner { owner: None },
+            ),
+            (
+                ModelKind::Lock,
+                GenericOp::Release { owner: "a".into() },
+                GenericResult::Ok,
+            ),
+            (
+                ModelKind::Lock,
+                GenericOp::CurrentOwner,
+                GenericResult::Bool { ok: false },
+            ),
+            (
+                ModelKind::Counter,
+                GenericOp::Inc { delta: 1 },
+                GenericResult::Ok,
+            ),
+            (
+                ModelKind::Counter,
+                GenericOp::ReadCounter,
+                GenericResult::Value { value: None },
+            ),
+            (
+                ModelKind::Queue,
+                GenericOp::Enqueue { item: "x".into() },
+                GenericResult::Item { item: None },
+            ),
+            (ModelKind::Queue, GenericOp::Dequeue, GenericResult::Ok),
+        ];
+        for (idx, (model, op, res)) in wrong_variants.into_iter().enumerate() {
+            let history = vec![mk_op(
+                (idx + 1) as u64,
+                1,
+                "k",
+                0,
+                Some(10),
+                op,
+                Some(res),
+            )];
+            assert!(
+                matches!(
+                    check_generic_linearizability(&history, model),
+                    GenericLinearizabilityResult::Invalid { message, .. }
+                        if message.contains("mismatched result variant")
+                ),
+                "expected Invalid for model={} idx={idx}",
+                model.as_str()
+            );
+        }
+
+        // Line numbers survive blank lines for reversed intervals, absent pairs, and duplicates.
+        let reversed_jsonl = "\n{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"a\"},\"result\":{\"type\":\"Ok\"}}\n\n{\"op_id\":2,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":50,\"complete_ns\":10,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":null}}\n";
+        let pairs = parse_jsonl_history_with_lines(reversed_jsonl).expect("must parse");
+        let err = validate_generic_history_with_lines(&pairs, ModelKind::Kv)
+            .expect_err("line 4 reversed interval must fail");
+        assert_eq!(err.line, Some(4));
+        assert_eq!(err.op_id, Some(2));
+        assert!(err.message.contains("complete_ns < invoke_ns"));
+
+        let dup_jsonl = "\n{\"op_id\":7,\"client_id\":1,\"key\":\"a\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"x\"},\"result\":{\"type\":\"Ok\"}}\n\n\n{\"op_id\":7,\"client_id\":2,\"key\":\"b\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"y\"},\"result\":{\"type\":\"Ok\"}}\n";
+        let dup_pairs = parse_jsonl_history_with_lines(dup_jsonl).expect("must parse");
+        let dup_err = validate_generic_history_with_lines(&dup_pairs, ModelKind::Kv)
+            .expect_err("duplicate op_id across keys must fail");
+        assert_eq!(dup_err.key, "b");
+        assert_eq!(dup_err.op_id, Some(7));
+        assert_eq!(dup_err.line, Some(5));
+        assert!(dup_err.message.contains("already seen at line 2"));
+
+        let empty_ok: Vec<HistoryOp> = Vec::new();
+        assert_eq!(
+            check_generic_linearizability(&empty_ok, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+    }
+
+    #[test]
+    fn handles_zero_length_and_touching_intervals() {
+        let zero_len = vec![
+            mk_op(
+                1,
+                1,
+                "k",
+                0,
+                Some(0),
+                GenericOp::Put { value: "a".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k",
+                10,
+                Some(10),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("a".into()),
+                }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&zero_len, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+
+        let touching_before = vec![
+            mk_op(
+                1,
+                1,
+                "k",
+                0,
+                Some(10),
+                GenericOp::Put { value: "a".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k",
+                10,
+                Some(20),
+                GenericOp::Get,
+                Some(GenericResult::Value { value: None }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&touching_before, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+
+        let touching_after = vec![
+            mk_op(
+                1,
+                1,
+                "k",
+                0,
+                Some(10),
+                GenericOp::Put { value: "a".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k",
+                10,
+                Some(10),
+                GenericOp::Get,
+                Some(GenericResult::Value {
+                    value: Some("a".into()),
+                }),
+            ),
+        ];
+        assert_eq!(
+            check_generic_linearizability(&touching_after, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+
+        let disjoint = vec![
+            mk_op(
+                1,
+                1,
+                "k",
+                0,
+                Some(10),
+                GenericOp::Put { value: "a".into() },
+                Some(GenericResult::Ok),
+            ),
+            mk_op(
+                2,
+                2,
+                "k",
+                11,
+                Some(20),
+                GenericOp::Get,
+                Some(GenericResult::Value { value: None }),
+            ),
+        ];
+        assert!(matches!(
+            check_generic_linearizability(&disjoint, ModelKind::Kv),
+            GenericLinearizabilityResult::Violation { .. }
+        ));
+    }
+
+    #[test]
+    fn contracts_v2_lock_example_and_readme_kv_example_validate() {
+        let contracts_v2 = include_str!("../../../specs/contracts_v2.md");
+        let start = contracts_v2
+            .find("```json\n")
+            .expect("contracts_v2.md must contain a json example block")
+            + "```json\n".len();
+        let rest = &contracts_v2[start..];
+        let end = rest.find("```").expect("json fence must close");
+        let lock_block = &rest[..end];
+        let lock_pairs = parse_jsonl_history_with_lines(lock_block)
+            .expect("contracts_v2.md lock example must parse");
+        assert_eq!(lock_pairs.len(), 2);
+        validate_generic_history_with_lines(&lock_pairs, ModelKind::Lock)
+            .expect("contracts_v2.md lock example must pass validation");
+        let lock_ops: Vec<HistoryOp> = lock_pairs.into_iter().map(|(_, op)| op).collect();
+        assert_eq!(
+            check_generic_linearizability(&lock_ops, ModelKind::Lock),
+            GenericLinearizabilityResult::Valid
+        );
+
+        let readme = include_str!("../../../README.md");
+        let kv_lines: String = readme
+            .lines()
+            .filter(|l| l.starts_with("{\"op_id\":"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let kv_pairs =
+            parse_jsonl_history_with_lines(&kv_lines).expect("README KV example must parse");
+        assert!(!kv_pairs.is_empty());
+        validate_generic_history_with_lines(&kv_pairs, ModelKind::Kv)
+            .expect("README KV example must pass validation");
+        let kv_ops: Vec<HistoryOp> = kv_pairs.into_iter().map(|(_, op)| op).collect();
+        assert_eq!(
+            check_generic_linearizability(&kv_ops, ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
     }
 }
