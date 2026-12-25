@@ -127,3 +127,10 @@
 - **Root Cause:** Tokio deprecated `set_linger` because non-zero linger timeouts block the async worker thread on drop, while `std::net::TcpStream::set_linger` remains nightly-only (issue #88494).
 - **Fix / Workaround:** Scoped `#[allow(deprecated)]` strictly to `reset_stream(stream: TcpStream)` calling `stream.set_linger(Some(Duration::ZERO))`, which sends an immediate TCP RST without blocking or adding a `socket2` dependency.
 - **Rule for Future Agents:** **Use a tightly scoped `#[allow(deprecated)]` helper when setting `Duration::ZERO` linger on `tokio::net::TcpStream` rather than attempting `std::net::TcpStream::set_linger`.**
+
+## GOTCHA-017: `replaceChildren(null)` Renders Literal `"null"` & Narrow Bar Labels Overflow Neighbors
+- **Ticket / Files:** T19 (`viewer/index.html`)
+- **Symptom:** Live browser testing caught (1) a literal unstyled `null` chip inside the header metadata strip on `sample_buggy_lock.jsonl` when `indeterminateCount === 0`, and (2) interval bar labels for narrow bars (`#4 Cas(...)` and `#5 Get()` on `sample_valid_kv.jsonl`) overflowing right across adjacent bars on the same track.
+- **Root Cause:** Unlike our `el()` helper (which skips `null`/`false`), native `Element.prototype.replaceChildren(...)` converts `null` arguments into `"null"` text nodes. Separately, `drawHistoryTimeline()` fell back to drawing labels at `x2 + 6` whenever `innerW < 54` without checking the next bar's `invoke_ns` on the same `(laneId, trackIdx)`.
+- **Fix / Workaround:** Changed both `dom.metaStrip.replaceChildren(...)` calls to `dom.metaStrip.replaceChildren(...[...].filter(Boolean))`, precomputed `nextStartByOpIdx` per `(laneId, trackIdx)`, used progressive inside-bar truncation (`full` -> `#id op` -> `#id`) down to `innerW >= 30`, and restricted right-overflow labels strictly to open gaps `>= 44 px`. Also removed literal backticks from the `HISTORY` banner text.
+- **Rule for Future Agents:** **Always `.filter(Boolean)` before spreading conditional nodes into native `replaceChildren(...)`, and always bound Canvas bar-overflow labels against the next neighbor on the same track.**

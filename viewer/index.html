@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>chaos-sim — Lamport Space-Time Trace Viewer</title>
+  <title>chaos-sim — WASM Chaos Lab &amp; Universal Inspector</title>
   <style>
     :root {
       --bg-page: #f4efe6;
@@ -853,6 +853,343 @@
       font-size: 10.5px;
     }
 
+    .brand .tag.source-wasm {
+      background: #dcfce7;
+      border-color: #16a34a;
+      color: #166534;
+    }
+
+    .brand .tag.source-history {
+      background: #ede9fe;
+      border-color: #6d28d9;
+      color: #4c1d95;
+    }
+
+    /* Mode Tabs */
+    .mode-tabs {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      border-radius: 6px;
+      background: var(--bg-chip);
+      border: 1px solid var(--border-strong);
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .mode-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--ink-muted);
+      cursor: pointer;
+    }
+
+    .mode-tab:hover {
+      background: rgba(255, 255, 255, 0.55);
+      color: var(--ink);
+      border-color: transparent;
+    }
+
+    .mode-tab.active {
+      background: var(--bg-panel);
+      color: var(--ink);
+      border-color: var(--border-strong);
+      box-shadow: 0 1px 2px rgba(28, 34, 40, 0.08);
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #d97706;
+      flex-shrink: 0;
+    }
+
+    .status-dot.ready {
+      background: #16a34a;
+    }
+
+    .status-dot.loading {
+      background: #0284c7;
+    }
+
+    /* Live WASM Chaos Lab Bar */
+    .lab-bar {
+      display: none;
+      flex-direction: column;
+      gap: 7px;
+      padding: 8px 14px;
+      background: #f6f1e8;
+      border-bottom: 1px solid var(--border-strong);
+      flex-shrink: 0;
+    }
+
+    .lab-bar.visible {
+      display: flex;
+    }
+
+    .wasm-fallback {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      padding: 7px 11px;
+      border-radius: 5px;
+      background: #fef9e7;
+      border: 1px solid #d97706;
+      color: #7c3f05;
+      font-size: 12px;
+    }
+
+    .wasm-fallback.visible {
+      display: flex;
+    }
+
+    .wasm-fallback-text {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .wasm-fallback code {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: rgba(146, 64, 14, 0.10);
+      border: 1px solid rgba(146, 64, 14, 0.22);
+      color: #5c2d04;
+    }
+
+    .wasm-fallback-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .lab-controls-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+    }
+
+    .lab-field {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink-muted);
+    }
+
+    .lab-field input[type="number"] {
+      width: 82px;
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 3px 6px;
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      background: #ffffff;
+      color: var(--ink);
+    }
+
+    .lab-field input[type="range"] {
+      width: 100px;
+      accent-color: var(--ae);
+      cursor: pointer;
+    }
+
+    .lab-actions {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    button.btn-primary {
+      background: var(--ae);
+      color: #ffffff;
+      border-color: #0b5c56;
+      font-weight: 600;
+    }
+
+    button.btn-primary:hover {
+      background: #0d625c;
+      border-color: #094a45;
+    }
+
+    button.btn-danger {
+      background: #fef2f2;
+      color: #991b1b;
+      border-color: #dc2626;
+      font-weight: 600;
+    }
+
+    button.btn-danger:hover {
+      background: #fee2e2;
+    }
+
+    button.btn-node-kill {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 7px;
+      min-width: 32px;
+    }
+
+    button.btn-node-kill.killed {
+      background: #991b1b;
+      color: #fef2f2;
+      border-color: #7f1d1d;
+    }
+
+    button.btn-node-kill.killed:hover {
+      background: #7f1d1d;
+    }
+
+    .kill-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 2px 5px;
+      border-radius: 5px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+    }
+
+    .kill-group .kg-lbl {
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-muted);
+      margin-right: 2px;
+    }
+
+    /* Banner info variant (honest HistoryOp summary) */
+    .banner.info {
+      background: #eef2ff;
+      color: #312e81;
+      border-bottom-color: #c7d2fe;
+    }
+
+    .banner.info .oracle-badge {
+      background: #e0e7ff;
+      border-color: #a5b4fc;
+      color: #3730a3;
+    }
+
+    /* Op / Status Badges in History Inspector */
+    .op-badge {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 3px;
+      border: 1px solid transparent;
+    }
+
+    .op-badge.completed {
+      color: #166534;
+      background: #dcfce7;
+      border-color: #86efac;
+    }
+
+    .op-badge.rejected {
+      color: #991b1b;
+      background: #fef2f2;
+      border-color: #fca5a5;
+    }
+
+    .op-badge.indeterminate {
+      color: #92400e;
+      background: #fef3c7;
+      border-color: #f59e0b;
+    }
+
+    .clickable-row {
+      cursor: pointer;
+    }
+
+    .clickable-row:hover td {
+      background: #f3ede2;
+    }
+
+    .clickable-row.selected td {
+      background: #e0e7ff;
+    }
+
+    .overlap-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .overlap-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      width: 100%;
+      text-align: left;
+      padding: 4px 7px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      background: #faf7f2;
+      border: 1px solid var(--border);
+    }
+
+    .overlap-item:hover {
+      background: #ece4d6;
+      border-color: var(--border-strong);
+    }
+
+    .seg-toggle {
+      display: inline-flex;
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+
+    .seg-toggle button {
+      border: none;
+      border-radius: 0;
+      padding: 2px 8px;
+      font-size: 11px;
+    }
+
+    .seg-toggle button + button {
+      border-left: 1px solid var(--border-strong);
+    }
+
+    .loader-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      padding: 6px 14px;
+      background: #f3ece0;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .loader-bar.visible {
+      display: flex;
+    }
+
     @media (max-width: 960px) {
       .workspace {
         flex-direction: column;
@@ -868,30 +1205,118 @@
 </head>
 <body>
   <div class="app">
-    <!-- Top Header & Trace Loader -->
+    <!-- Top Header & Mode Switcher -->
     <header class="topbar">
       <div class="brand">
-        <h1>chaos-sim Lamport Viewer</h1>
+        <h1>chaos-sim</h1>
         <span id="sourceBadge" class="tag source-demo">Demo Fallback</span>
       </div>
 
-      <div id="metaStrip" class="meta-strip"></div>
+      <nav class="mode-tabs" role="tablist" aria-label="Viewer mode">
+        <button id="tabLab" class="mode-tab" role="tab" aria-selected="false" type="button">
+          <span id="wasmStatusDot" class="status-dot loading"></span>
+          Live WASM Chaos Lab
+        </button>
+        <button id="tabInspector" class="mode-tab active" role="tab" aria-selected="true" type="button">
+          Universal Inspector
+        </button>
+      </nav>
 
-      <div class="loader-controls">
-        <label class="file-btn" title="Load an exported TraceFile JSON (specs/contracts.md Section 4)">
-          Open trace.json
-          <input id="fileInput" type="file" accept=".json,application/json">
+      <div id="metaStrip" class="meta-strip"></div>
+    </header>
+
+    <!-- Tab 1: Live WASM Chaos Lab Controls -->
+    <section id="labBar" class="lab-bar" aria-label="Live WASM Chaos Lab Controls">
+      <div id="wasmFallbackBanner" class="wasm-fallback visible">
+        <div class="wasm-fallback-text">
+          <strong>WASM module unavailable.</strong>
+          <span id="wasmFallbackReason">Loading optional ./pkg/chaos_wasm.js…</span>
+          <code>./scripts/build_wasm_viewer.sh</code>
+        </div>
+        <div class="wasm-fallback-actions">
+          <button id="btnRetryWasm" type="button">Retry WASM Load</button>
+          <button id="btnFallbackToSamples" class="btn-primary" type="button">Switch to Sample Traces</button>
+        </div>
+      </div>
+
+      <div class="lab-controls-row">
+        <label class="lab-field">
+          Seed
+          <input id="labSeed" type="number" min="0" step="1" value="423">
         </label>
-        <select id="sampleSelect" aria-label="Sample trace selector">
-          <option value="samples/figure8.json">samples/figure8.json</option>
-          <option value="samples/stale_leader_read.json">samples/stale_leader_read.json</option>
+        <button id="btnLabRandomSeed" type="button" title="Pick a random seed">Randomize</button>
+
+        <label class="lab-field">
+          Profile
+          <select id="labProfile" aria-label="Chaos profile">
+            <option value="clean">clean</option>
+            <option value="flaky-wan">flaky-wan</option>
+            <option value="partition-storm">partition-storm</option>
+            <option value="crash-recovery">crash-recovery</option>
+            <option value="apocalypse" selected>apocalypse</option>
+          </select>
+        </label>
+
+        <label class="lab-field">
+          Bug
+          <select id="labBug" aria-label="Injected Raft bug">
+            <option value="none">none</option>
+            <option value="figure8" selected>figure8</option>
+            <option value="stale-leader-read">stale-leader-read</option>
+            <option value="missing-fsync-vote">missing-fsync-vote</option>
+            <option value="missing-term-guard">missing-term-guard</option>
+            <option value="unordered-commit">unordered-commit</option>
+          </select>
+        </label>
+
+        <label class="lab-field">
+          Duration
+          <input id="labDuration" type="range" min="5" max="30" step="1" value="15">
+          <span id="labDurationReadout" class="chip" style="padding:1px 6px;">15s</span>
+        </label>
+      </div>
+
+      <div class="lab-actions">
+        <button id="btnLabRun" class="btn-primary" type="button" disabled>Run Simulation</button>
+        <button id="btnLabStep" type="button" disabled>Step +500ms</button>
+        <button id="btnLabIsolate" type="button" disabled>Isolate Leader</button>
+        <div class="kill-group" role="group" aria-label="Kill or restart individual nodes">
+          <span class="kg-lbl">Kill Node</span>
+          <button class="btn-node-kill" data-kill-node="0" type="button" title="Kill Node 0 (click again to restart)" disabled>0</button>
+          <button class="btn-node-kill" data-kill-node="1" type="button" title="Kill Node 1 (click again to restart)" disabled>1</button>
+          <button class="btn-node-kill" data-kill-node="2" type="button" title="Kill Node 2 (click again to restart)" disabled>2</button>
+          <button class="btn-node-kill" data-kill-node="3" type="button" title="Kill Node 3 (click again to restart)" disabled>3</button>
+          <button class="btn-node-kill" data-kill-node="4" type="button" title="Kill Node 4 (click again to restart)" disabled>4</button>
+        </div>
+        <button id="btnLabHeal" type="button" disabled>Heal All</button>
+        <button id="btnLabShrink" class="btn-danger" type="button" disabled>Shrink Failure</button>
+        <span id="labStatusText" style="font-family:var(--mono);font-size:11px;color:var(--ink-muted);margin-left:auto;"></span>
+      </div>
+    </section>
+
+    <!-- Tab 2: Universal Trace & History Loader Bar -->
+    <section id="inspectorLoaderBar" class="loader-bar visible" aria-label="Universal Trace and History Loader">
+      <div class="loader-controls">
+        <label class="file-btn" title="Load a Raft TraceFile (.json) or Option 2 HistoryOp file (.json / .jsonl)">
+          Open Trace / JSONL
+          <input id="fileInput" type="file" accept=".json,.jsonl,application/json,application/x-ndjson,text/plain">
+        </label>
+        <select id="sampleSelect" aria-label="Sample trace or history selector">
+          <option value="samples/figure8.json">Raft: samples/figure8.json</option>
+          <option value="samples/stale_leader_read.json">Raft: samples/stale_leader_read.json</option>
+          <option value="../examples/sample_buggy_lock.jsonl">History: examples/sample_buggy_lock.jsonl</option>
+          <option value="../examples/sample_valid_kv.jsonl">History: examples/sample_valid_kv.jsonl</option>
           <option value="builtin:figure8">Built-in: Figure 8 Demo</option>
           <option value="builtin:stale_leader_read">Built-in: Stale Read Demo</option>
+          <option value="builtin:sample_buggy_lock">Built-in: Buggy Lock History Demo</option>
+          <option value="builtin:sample_valid_kv">Built-in: Valid KV History Demo</option>
         </select>
-        <button id="btnSampleFig8" class="sample-btn" title="Quick-load viewer/samples/figure8.json (falls back to built-in demo if missing or file://)">figure8.json</button>
-        <button id="btnSampleStale" class="sample-btn" title="Quick-load viewer/samples/stale_leader_read.json (falls back to built-in demo if missing or file://)">stale_leader_read.json</button>
+        <button id="btnSampleFig8" class="sample-btn" type="button" title="Quick-load viewer/samples/figure8.json">figure8.json</button>
+        <button id="btnSampleStale" class="sample-btn" type="button" title="Quick-load viewer/samples/stale_leader_read.json">stale_leader_read.json</button>
+        <button id="btnSampleLock" class="sample-btn" type="button" title="Quick-load examples/sample_buggy_lock.jsonl (falls back to built-in verbatim demo if serving viewer/ only)">sample_buggy_lock.jsonl</button>
       </div>
-    </header>
+      <span style="font-size:11px;color:var(--ink-muted);">Supports Raft <code>TraceFile</code> JSON &amp; <code>HistoryOp</code> JSON / NDJSON (<code>.jsonl</code>)</span>
+    </section>
 
     <!-- Violation or Pass Banner -->
     <div id="banner" class="banner clean">
@@ -900,7 +1325,7 @@
         <span id="bannerMsg" class="banner-msg">No trace loaded.</span>
       </div>
       <span id="bannerTime" class="banner-time"></span>
-      <button id="btnJumpViolation" class="banner-jump" style="display:none;">Jump to Violation</button>
+      <button id="btnJumpViolation" class="banner-jump" style="display:none;" type="button">Jump to Violation</button>
     </div>
 
     <!-- Subtle Fallback Notice -->
@@ -912,14 +1337,14 @@
     <!-- Navigation & Filter Bar -->
     <div class="controls-bar">
       <div class="ctrl-group">
-        <button id="btnZoomOut" title="Zoom out (-)">−</button>
+        <button id="btnZoomOut" title="Zoom out (-)" type="button">−</button>
         <span id="zoomReadout" class="zoom-readout">1.0×</span>
-        <button id="btnZoomIn" title="Zoom in (+)">+</button>
-        <button id="btnFit" title="Fit entire trace (0)">Fit</button>
+        <button id="btnZoomIn" title="Zoom in (+)" type="button">+</button>
+        <button id="btnFit" title="Fit entire timeline (0)" type="button">Fit</button>
         <span class="sep"></span>
-        <button id="btnPrevEvent" title="Previous event ([)">◀ Event</button>
-        <button id="btnNextEvent" title="Next event (])">Event ▶</button>
-        <button id="btnPlay" title="Auto-step through events (Space)">Play</button>
+        <button id="btnPrevEvent" title="Previous event ([)" type="button">◀ Event</button>
+        <button id="btnNextEvent" title="Next event (])" type="button">Event ▶</button>
+        <button id="btnPlay" title="Auto-step through events (Space)" type="button">Play</button>
       </div>
 
       <div class="ctrl-group" id="filterBar">
@@ -932,6 +1357,18 @@
         <span class="filter-chip" data-filter="labels">Labels</span>
       </div>
 
+      <div class="ctrl-group" id="historyFilterBar" style="display:none;">
+        <div class="seg-toggle" role="group" aria-label="Group history swimlanes">
+          <button id="btnGroupKey" class="active" type="button">By Key</button>
+          <button id="btnGroupClient" type="button">By Client</button>
+        </div>
+        <select id="historyKeySelect" aria-label="Filter history by key">
+          <option value="__all__">All keys</option>
+        </select>
+        <span class="filter-chip" data-hfilter="indeterminate"><span class="swatch dashed"></span>Indeterminate</span>
+        <span class="filter-chip" data-hfilter="labels">Labels</span>
+      </div>
+
       <div id="cursorClock" class="cursor-clock">t = 0.00 ms</div>
     </div>
 
@@ -941,13 +1378,13 @@
         <div id="canvasWrap" class="canvas-wrap">
           <canvas id="timelineCanvas"></canvas>
           <div id="tooltip" class="tooltip"></div>
-          <div id="dropOverlay" class="drop-overlay">Drop trace.json to inspect</div>
+          <div id="dropOverlay" class="drop-overlay">Drop trace.json or ops.jsonl to inspect</div>
         </div>
         <div id="minimapWrap" class="minimap-wrap" title="Click or drag to jump along the virtual timeline">
           <canvas id="minimapCanvas"></canvas>
         </div>
         <footer class="legend-bar">
-          <div class="legend-items">
+          <div id="traceLegend" class="legend-items">
             <span class="legend-item"><span class="legend-line" style="border-top-color:var(--vote)"></span>RequestVote</span>
             <span class="legend-item"><span class="legend-line" style="border-top-color:var(--ae)"></span>AppendEntries</span>
             <span class="legend-item"><span class="legend-line" style="border-top-color:var(--client)"></span>ClientOp</span>
@@ -955,7 +1392,14 @@
             <span class="legend-item"><span class="legend-box" style="background:rgba(225,86,65,0.28);border:1px solid rgba(198,63,44,0.65)"></span>Partition</span>
             <span class="legend-item"><span class="legend-box" style="background:#334155"></span>Crashed</span>
           </div>
-          <span class="legend-hint">Drag: pan · Wheel: zoom · Click lifeline: snapshot · V: violation · 0: fit</span>
+          <div id="historyLegend" class="legend-items" style="display:none;">
+            <span class="legend-item"><span class="legend-box" style="background:rgba(3,105,161,0.22);border:1px solid #0369a1"></span>Read / Query</span>
+            <span class="legend-item"><span class="legend-box" style="background:rgba(67,56,202,0.20);border:1px solid #4338ca"></span>Write / Mutate</span>
+            <span class="legend-item"><span class="legend-box" style="background:rgba(184,98,9,0.22);border:1px solid #b86209"></span>Atomic / Lock</span>
+            <span class="legend-item"><span class="legend-box" style="background:rgba(185,28,28,0.12);border:1px solid #b91c1c"></span>Rejected (false)</span>
+            <span class="legend-item"><span class="legend-box" style="background:rgba(217,119,6,0.14);border:1px dashed #b91c1c"></span>Indeterminate ?</span>
+          </div>
+          <span class="legend-hint">Drag: pan · Wheel: zoom · Click lane/bar: inspect · V: violation · 0: fit</span>
         </footer>
       </section>
 
@@ -1307,12 +1751,39 @@
       };
     }
 
+    // Verbatim fallback copies of examples/*.jsonl when serving viewer/ only or file://.
+    function makeBuiltInBuggyLockHistory() {
+      return [
+        { op_id: 1, client_id: 1, key: "lock:billing", invoke_ns: 100, complete_ns: 200, op: { type: "Acquire", owner: "c1" }, result: { type: "Bool", ok: true } },
+        { op_id: 2, client_id: 1, key: "lock:billing", invoke_ns: 250, complete_ns: 350, op: { type: "Release", owner: "c1" }, result: { type: "Bool", ok: true } },
+        { op_id: 3, client_id: 2, key: "lock:billing", invoke_ns: 400, complete_ns: 500, op: { type: "Acquire", owner: "c2" }, result: { type: "Bool", ok: true } },
+        { op_id: 4, client_id: 10, key: "lock:orders", invoke_ns: 100, complete_ns: 200, op: { type: "Acquire", owner: "worker-A" }, result: { type: "Bool", ok: true } },
+        { op_id: 5, client_id: 11, key: "lock:orders", invoke_ns: 210, complete_ns: 290, op: { type: "Acquire", owner: "worker-B" }, result: { type: "Bool", ok: false } },
+        { op_id: 6, client_id: 10, key: "lock:orders", invoke_ns: 300, complete_ns: 400, op: { type: "Release", owner: "worker-A" }, result: { type: "Bool", ok: true } },
+        { op_id: 7, client_id: 11, key: "lock:orders", invoke_ns: 500, complete_ns: 650, op: { type: "Acquire", owner: "worker-B" }, result: { type: "Bool", ok: true } },
+        { op_id: 8, client_id: 12, key: "lock:orders", invoke_ns: 700, complete_ns: 850, op: { type: "Acquire", owner: "worker-C" }, result: { type: "Bool", ok: true } },
+        { op_id: 9, client_id: 3, key: "lock:emails", invoke_ns: 900, complete_ns: 950, op: { type: "Acquire", owner: "c3" }, result: { type: "Bool", ok: true } },
+      ];
+    }
+
+    function makeBuiltInValidKvHistory() {
+      return [
+        { op_id: 1, client_id: 1, key: "k0", invoke_ns: 100, complete_ns: 250, op: { type: "Put", value: "v1" }, result: { type: "Ok" } },
+        { op_id: 2, client_id: 2, key: "k0", invoke_ns: 150, complete_ns: 300, op: { type: "Get" }, result: { type: "Value", value: "v1" } },
+        { op_id: 3, client_id: 3, key: "k0", invoke_ns: 320, complete_ns: null, op: { type: "Put", value: "v2" }, result: null },
+        { op_id: 4, client_id: 1, key: "k0", invoke_ns: 400, complete_ns: 500, op: { type: "Cas", expected: "v2", new_value: "v3" }, result: { type: "CasResult", swapped: true, current: "v2" } },
+        { op_id: 5, client_id: 2, key: "k0", invoke_ns: 550, complete_ns: 620, op: { type: "Get" }, result: { type: "Value", value: "v3" } },
+      ];
+    }
+
     // =========================================================================
     // 2. Formatting & Contract Parsing Helpers
     // =========================================================================
     function formatNs(ns) {
       if (ns === null || ns === undefined || Number.isNaN(ns)) return "—";
       if (ns === 0) return "0.0 ms";
+      const absNs = Math.abs(ns);
+      if (absNs < 1000) return `${Math.round(ns)} ns`;
       const ms = ns / 1e6;
       if (Math.abs(ms) >= 1000) return `${(ms / 1000).toFixed(3)} s`;
       if (Math.abs(ms) >= 1) return `${ms.toFixed(ms >= 100 ? 1 : 2)} ms`;
@@ -1320,6 +1791,8 @@
     }
 
     function formatRulerTick(ns, stepNs) {
+      if (stepNs < 1000) return `${Math.round(ns)} ns`;
+      if (stepNs < 1e4) return `${(ns / 1e3).toFixed(stepNs % 1000 === 0 ? 0 : 1)} µs`;
       const ms = ns / 1e6;
       if (stepNs >= 1e9) return `${(ms / 1000).toFixed(stepNs % 1e9 === 0 ? 0 : 1)}s`;
       if (stepNs >= 1e6) return `${ms.toFixed(0)} ms`;
@@ -1360,6 +1833,305 @@
         throw new Error("`violation` must be an object or null.");
       }
       return raw;
+    }
+
+    // Option 2 HistoryOp (specs/contracts_v2.md Section 1) parsing & formatting.
+    function formatGenericOp(op) {
+      if (!op || typeof op !== "object") return "—";
+      const t = op.type;
+      switch (t) {
+        case "Put": return `Put(${JSON.stringify(op.value)})`;
+        case "Get": return "Get()";
+        case "Delete": return "Delete()";
+        case "Cas": {
+          const exp = op.expected === null || op.expected === undefined ? "None" : JSON.stringify(op.expected);
+          return `Cas(${exp} → ${JSON.stringify(op.new_value)})`;
+        }
+        case "Acquire": return `Acquire(${op.owner})`;
+        case "Release": return `Release(${op.owner})`;
+        case "CurrentOwner": return "CurrentOwner()";
+        case "Inc": return `Inc(${op.delta >= 0 ? "+" : ""}${op.delta})`;
+        case "ReadCounter": return "ReadCounter()";
+        case "Enqueue": return `Enqueue(${JSON.stringify(op.item)})`;
+        case "Dequeue": return "Dequeue()";
+        default: return JSON.stringify(op);
+      }
+    }
+
+    function formatGenericResult(res) {
+      if (res === null || res === undefined) return "indeterminate (?)";
+      if (typeof res !== "object") return String(res);
+      switch (res.type) {
+        case "Ok": return "Ok";
+        case "Value": return res.value === null || res.value === undefined ? "None" : JSON.stringify(res.value);
+        case "CasResult": {
+          const cur = res.current === null || res.current === undefined ? "None" : JSON.stringify(res.current);
+          return `swapped=${res.swapped} cur=${cur}`;
+        }
+        case "Bool": return res.ok ? "ok=true" : "ok=false";
+        case "Owner": return res.owner === null || res.owner === undefined ? "None" : String(res.owner);
+        case "Int": return String(res.value);
+        case "Item": return res.item === null || res.item === undefined ? "None" : JSON.stringify(res.item);
+        default: return JSON.stringify(res);
+      }
+    }
+
+    function classifyGenericOp(op) {
+      const t = op && op.type;
+      if (t === "Get" || t === "CurrentOwner" || t === "ReadCounter") return "read";
+      if (t === "Cas" || t === "Acquire" || t === "Release" || t === "Dequeue") return "atomic";
+      return "write";
+    }
+
+    function isRejectedResult(res) {
+      if (!res || typeof res !== "object") return false;
+      if (res.type === "Bool" && res.ok === false) return true;
+      if (res.type === "CasResult" && res.swapped === false) return true;
+      return false;
+    }
+
+    function inferModelKind(ops) {
+      const types = new Set(ops.map((o) => o.op && o.op.type));
+      if (types.has("Acquire") || types.has("Release") || types.has("CurrentOwner")) return "lock";
+      if (types.has("Inc") || types.has("ReadCounter")) return "counter";
+      if (types.has("Enqueue") || types.has("Dequeue")) return "queue";
+      if (types.has("Cas") || types.has("Delete")) return "kv";
+      if (types.has("Put") || types.has("Get")) return "kv/register";
+      return "generic";
+    }
+
+    function validateHistoryOp(item, lineLabel) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new Error(`${lineLabel}: expected a HistoryOp JSON object.`);
+      }
+      if (item.op_id === undefined || item.op_id === null || !Number.isFinite(Number(item.op_id))) {
+        throw new Error(`${lineLabel}: missing numeric field \`op_id\`.`);
+      }
+      if (item.client_id === undefined || item.client_id === null || !Number.isFinite(Number(item.client_id))) {
+        throw new Error(`${lineLabel}: missing numeric field \`client_id\`.`);
+      }
+      if (typeof item.key !== "string" || item.key.length === 0) {
+        throw new Error(`${lineLabel}: missing string field \`key\`.`);
+      }
+      if (item.invoke_ns === undefined || item.invoke_ns === null || !Number.isFinite(Number(item.invoke_ns))) {
+        throw new Error(`${lineLabel}: missing numeric field \`invoke_ns\`.`);
+      }
+      if (item.complete_ns !== null && item.complete_ns !== undefined && !Number.isFinite(Number(item.complete_ns))) {
+        throw new Error(`${lineLabel}: \`complete_ns\` must be a number or null.`);
+      }
+      if (!item.op || typeof item.op !== "object" || typeof item.op.type !== "string") {
+        throw new Error(`${lineLabel}: missing tagged object \`op.type\`.`);
+      }
+      if (item.result !== null && item.result !== undefined && (typeof item.result !== "object" || typeof item.result.type !== "string")) {
+        throw new Error(`${lineLabel}: \`result\` must be a tagged object or null.`);
+      }
+      const invokeNs = Number(item.invoke_ns);
+      const completeNs = (item.complete_ns === null || item.complete_ns === undefined) ? null : Number(item.complete_ns);
+      return {
+        op_id: Number(item.op_id),
+        client_id: Number(item.client_id),
+        key: item.key,
+        invoke_ns: invokeNs,
+        complete_ns: completeNs !== null ? Math.max(invokeNs, completeNs) : null,
+        op: item.op,
+        result: (item.result === undefined) ? null : item.result,
+      };
+    }
+
+    /** Auto-detects Raft TraceFile JSON, HistoryOp[] JSON, or NDJSON (.jsonl). */
+    function parseInputContent(text) {
+      const trimmed = String(text ?? "").trim();
+      if (!trimmed) {
+        throw new Error("Input file is empty.");
+      }
+      // Try parsing as a single JSON value first.
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.metadata && Array.isArray(parsed.events)) {
+          return { mode: "trace", data: validateTrace(parsed) };
+        }
+        if (Array.isArray(parsed)) {
+          if (parsed.length === 0) throw new Error("HistoryOp JSON array is empty.");
+          const ops = parsed.map((item, idx) => validateHistoryOp(item, `item[${idx}]`));
+          return { mode: "history", data: ops };
+        }
+        // Single-line NDJSON object (e.g., 1-op .jsonl file)
+        if (parsed && typeof parsed === "object" && "op_id" in parsed && "invoke_ns" in parsed && "op" in parsed) {
+          return { mode: "history", data: [validateHistoryOp(parsed, "line 1")] };
+        }
+        throw new Error("JSON must be a Raft TraceFile object or a HistoryOp array.");
+      } catch (singleErr) {
+        // Fallback: parse as NDJSON (.jsonl) if multiple non-empty lines exist or line looks like JSONL.
+        const lines = trimmed.split(/\r?\n/);
+        const ops = [];
+        let sawLine = false;
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i].trim();
+          if (!line) continue;
+          sawLine = true;
+          let obj;
+          try {
+            obj = JSON.parse(line);
+          } catch (lineErr) {
+            // If there was only one line, rethrow the clearer single-JSON error when appropriate.
+            if (lines.length === 1) throw singleErr;
+            throw new Error(`Invalid NDJSON at line ${i + 1}: ${lineErr.message}`);
+          }
+          ops.push(validateHistoryOp(obj, `line ${i + 1}`));
+        }
+        if (!sawLine) throw new Error("No JSON records found.");
+        return { mode: "history", data: ops };
+      }
+    }
+
+    /** Compiles HistoryOp[] into lane-packed interval bars sorted by virtual time. */
+    function compileHistory(rawOps) {
+      if (!Array.isArray(rawOps) || rawOps.length === 0) {
+        throw new Error("History must contain at least one HistoryOp.");
+      }
+      const ops = rawOps.map((o, i) => ({
+        idx: i,
+        op_id: o.op_id,
+        client_id: o.client_id,
+        key: o.key,
+        invoke_ns: o.invoke_ns,
+        complete_ns: o.complete_ns,
+        indeterminate: o.complete_ns === null || o.result === null,
+        op: o.op,
+        result: o.result,
+        category: classifyGenericOp(o.op),
+        rejected: isRejectedResult(o.result),
+        opText: formatGenericOp(o.op),
+        resultText: formatGenericResult(o.result),
+      })).sort((a, b) =>
+        (a.invoke_ns - b.invoke_ns) ||
+        ((a.complete_ns ?? Infinity) - (b.complete_ns ?? Infinity)) ||
+        (a.op_id - b.op_id)
+      );
+
+      ops.forEach((o, i) => { o.idx = i; });
+
+      const keySet = new Set();
+      const clientSet = new Set();
+      let minTs = Infinity;
+      let maxTs = 0;
+      let indeterminateCount = 0;
+
+      for (const o of ops) {
+        keySet.add(o.key);
+        clientSet.add(o.client_id);
+        minTs = Math.min(minTs, o.invoke_ns);
+        maxTs = Math.max(maxTs, o.complete_ns !== null ? o.complete_ns : o.invoke_ns);
+        if (o.indeterminate) indeterminateCount++;
+      }
+
+      const span = Math.max(100, maxTs - Math.min(0, minTs));
+      const padTail = Math.max(Math.round(span * 0.08), indeterminateCount > 0 ? Math.round(span * 0.14) : 0, 50);
+      const durationNs = Math.max(maxTs + padTail, 100);
+      const keys = Array.from(keySet).sort((a, b) => a.localeCompare(b));
+      const clients = Array.from(clientSet).sort((a, b) => a - b);
+
+      // Compute pairwise overlaps within each key (for sidebar jump list & overlap highlighting).
+      const opsByKey = new Map();
+      for (const k of keys) opsByKey.set(k, []);
+      for (const o of ops) opsByKey.get(o.key).push(o);
+
+      const overlapsByIdx = new Map();
+      let overlapPairCount = 0;
+      for (const list of opsByKey.values()) {
+        for (let i = 0; i < list.length; i++) {
+          const a = list[i];
+          const aEnd = a.complete_ns !== null ? a.complete_ns : durationNs;
+          for (let j = i + 1; j < list.length; j++) {
+            const b = list[j];
+            if (b.invoke_ns > aEnd) break;
+            const bEnd = b.complete_ns !== null ? b.complete_ns : durationNs;
+            if (a.invoke_ns <= bEnd && b.invoke_ns <= aEnd) {
+              if (!overlapsByIdx.has(a.idx)) overlapsByIdx.set(a.idx, []);
+              if (!overlapsByIdx.has(b.idx)) overlapsByIdx.set(b.idx, []);
+              overlapsByIdx.get(a.idx).push(b.idx);
+              overlapsByIdx.get(b.idx).push(a.idx);
+              overlapPairCount++;
+            }
+          }
+        }
+      }
+
+      return {
+        ops,
+        keys,
+        clients,
+        opsByKey,
+        overlapsByIdx,
+        overlapPairCount,
+        indeterminateCount,
+        inferredModel: inferModelKind(ops),
+        minTs: Number.isFinite(minTs) ? minTs : 0,
+        maxTs,
+        durationNs,
+      };
+    }
+
+    /** Packs visible history ops into non-overlapping horizontal sub-tracks per lane. */
+    function buildHistoryLayout(h, groupBy, keyFilter, showIndeterminate) {
+      const filtered = h.ops.filter((o) => {
+        if (keyFilter !== "__all__" && o.key !== keyFilter) return false;
+        if (!showIndeterminate && o.indeterminate) return false;
+        return true;
+      });
+
+      const laneOrder = groupBy === "client"
+        ? h.clients.filter((cid) => filtered.some((o) => o.client_id === cid)).map((cid) => ({ id: `c:${cid}`, label: `Client ${cid}`, rawId: cid }))
+        : h.keys.filter((k) => filtered.some((o) => o.key === k)).map((k) => ({ id: `k:${k}`, label: k, rawId: k }));
+
+      const buckets = new Map();
+      for (const lane of laneOrder) buckets.set(lane.id, []);
+      for (const o of filtered) {
+        const lid = groupBy === "client" ? `c:${o.client_id}` : `k:${o.key}`;
+        if (buckets.has(lid)) buckets.get(lid).push(o);
+      }
+
+      const trackH = 28;
+      const trackGap = 6;
+      const lanePad = 14;
+      let cursorY = LAYOUT.rulerHeight;
+      const lanes = [];
+      const barPlacements = [];
+
+      for (const lane of laneOrder) {
+        const list = buckets.get(lane.id) || [];
+        const trackEnds = [];
+        const laneTop = cursorY;
+        for (const o of list) {
+          const endNs = o.complete_ns !== null ? o.complete_ns : h.durationNs;
+          let trackIdx = -1;
+          for (let ti = 0; ti < trackEnds.length; ti++) {
+            if (o.invoke_ns > trackEnds[ti]) {
+              trackIdx = ti;
+              break;
+            }
+          }
+          if (trackIdx === -1) {
+            trackIdx = trackEnds.length;
+            trackEnds.push(endNs);
+          } else {
+            trackEnds[trackIdx] = endNs;
+          }
+          const y = laneTop + lanePad * 0.5 + trackIdx * (trackH + trackGap);
+          barPlacements.push({ op: o, laneId: lane.id, trackIdx, y, h: trackH, endNs });
+        }
+        const tracks = Math.max(1, trackEnds.length);
+        const laneH = Math.max(46, lanePad + tracks * trackH + (tracks - 1) * trackGap);
+        lanes.push({ id: lane.id, label: lane.label, rawId: lane.rawId, top: laneTop, height: laneH, opCount: list.length, tracks });
+        cursorY += laneH;
+      }
+
+      return {
+        lanes,
+        barPlacements,
+        filteredOps: filtered,
+        totalHeight: cursorY + LAYOUT.bottomPad,
+      };
     }
 
     function isVoteRpc(rpcName) {
@@ -1623,9 +2395,25 @@
     };
 
     const state = {
-      compiled: null,
+      activeTab: "inspector", // "lab" | "inspector"
+      viewMode: "trace",      // "trace" | "history"
+      compiled: null,         // Raft TraceFile compiled data
+      history: null,          // HistoryOp[] compiled data
+      historyLayout: null,    // packed swimlane layout for current filters
+      historyGroupBy: "key",  // "key" | "client"
+      historyKeyFilter: "__all__",
+      historyFilters: {
+        indeterminate: true,
+        labels: true,
+      },
       sourceLabel: "Demo Fallback",
       sourceIsDemo: true,
+      sourceKind: "demo",     // "demo" | "file" | "wasm" | "history"
+      wasmMod: null,
+      wasmLab: null,
+      wasmStatus: "loading",  // "loading" | "ready" | "unavailable"
+      wasmReason: "Checking optional ./pkg/chaos_wasm.js…",
+      killedNodes: new Set(),
       viewStartNs: 0,
       viewSpanNs: 1000 * MS,
       scrollY: 0,
@@ -1633,7 +2421,7 @@
       hoverY: null,
       hoverTimeNs: null,
       hoveredHit: null,
-      selection: null, // { type: 'event'|'lifeline'|'partition', event?, nodeId?, timestamp_ns, partition?, snapshotIdx? }
+      selection: null, // trace: { type, event?, nodeId?, timestamp_ns, ... } | history: { type: 'op', op, timestamp_ns }
       filters: {
         vote: true,
         append: true,
@@ -1655,11 +2443,34 @@
     // DOM References
     const dom = {
       sourceBadge: document.getElementById("sourceBadge"),
+      tabLab: document.getElementById("tabLab"),
+      tabInspector: document.getElementById("tabInspector"),
+      wasmStatusDot: document.getElementById("wasmStatusDot"),
       metaStrip: document.getElementById("metaStrip"),
+      labBar: document.getElementById("labBar"),
+      wasmFallbackBanner: document.getElementById("wasmFallbackBanner"),
+      wasmFallbackReason: document.getElementById("wasmFallbackReason"),
+      btnRetryWasm: document.getElementById("btnRetryWasm"),
+      btnFallbackToSamples: document.getElementById("btnFallbackToSamples"),
+      labSeed: document.getElementById("labSeed"),
+      btnLabRandomSeed: document.getElementById("btnLabRandomSeed"),
+      labProfile: document.getElementById("labProfile"),
+      labBug: document.getElementById("labBug"),
+      labDuration: document.getElementById("labDuration"),
+      labDurationReadout: document.getElementById("labDurationReadout"),
+      btnLabRun: document.getElementById("btnLabRun"),
+      btnLabStep: document.getElementById("btnLabStep"),
+      btnLabIsolate: document.getElementById("btnLabIsolate"),
+      btnLabHeal: document.getElementById("btnLabHeal"),
+      btnLabShrink: document.getElementById("btnLabShrink"),
+      labStatusText: document.getElementById("labStatusText"),
+      killNodeBtns: Array.from(document.querySelectorAll("[data-kill-node]")),
+      inspectorLoaderBar: document.getElementById("inspectorLoaderBar"),
       fileInput: document.getElementById("fileInput"),
       sampleSelect: document.getElementById("sampleSelect"),
       btnSampleFig8: document.getElementById("btnSampleFig8"),
       btnSampleStale: document.getElementById("btnSampleStale"),
+      btnSampleLock: document.getElementById("btnSampleLock"),
       banner: document.getElementById("banner"),
       bannerOracle: document.getElementById("bannerOracle"),
       bannerMsg: document.getElementById("bannerMsg"),
@@ -1676,6 +2487,10 @@
       btnNextEvent: document.getElementById("btnNextEvent"),
       btnPlay: document.getElementById("btnPlay"),
       filterBar: document.getElementById("filterBar"),
+      historyFilterBar: document.getElementById("historyFilterBar"),
+      btnGroupKey: document.getElementById("btnGroupKey"),
+      btnGroupClient: document.getElementById("btnGroupClient"),
+      historyKeySelect: document.getElementById("historyKeySelect"),
       cursorClock: document.getElementById("cursorClock"),
       canvasWrap: document.getElementById("canvasWrap"),
       canvas: document.getElementById("timelineCanvas"),
@@ -1683,12 +2498,27 @@
       dropOverlay: document.getElementById("dropOverlay"),
       minimapWrap: document.getElementById("minimapWrap"),
       minimap: document.getElementById("minimapCanvas"),
+      traceLegend: document.getElementById("traceLegend"),
+      historyLegend: document.getElementById("historyLegend"),
       inspectorTime: document.getElementById("inspectorTime"),
       inspectorBody: document.getElementById("inspectorBody"),
     };
 
     const ctx = dom.canvas.getContext("2d");
     const mctx = dom.minimap.getContext("2d");
+
+    function hasActiveData() {
+      return state.viewMode === "history" ? Boolean(state.history) : Boolean(state.compiled);
+    }
+
+    function activeDurationNs() {
+      if (state.viewMode === "history") return state.history ? state.history.durationNs : 1000;
+      return state.compiled ? state.compiled.durationNs : 1000 * MS;
+    }
+
+    function activeLabelWidth() {
+      return state.viewMode === "history" ? 136 : LAYOUT.labelWidth;
+    }
 
     function createHatchPattern() {
       const p = document.createElement("canvas");
@@ -1731,6 +2561,9 @@
     }
 
     function totalContentHeight() {
+      if (state.viewMode === "history") {
+        return state.historyLayout ? state.historyLayout.totalHeight : 400;
+      }
       if (!state.compiled) return 400;
       const clientBlock = state.compiled.clientIds.length > 0
         ? LAYOUT.clientDividerGap + state.compiled.clientIds.length * LAYOUT.clientRowHeight
@@ -1739,21 +2572,23 @@
     }
 
     function plotWidth() {
-      return Math.max(120, state.canvasWidth - LAYOUT.labelWidth - LAYOUT.padLeftPx - LAYOUT.padRightPx);
+      return Math.max(120, state.canvasWidth - activeLabelWidth() - LAYOUT.padLeftPx - LAYOUT.padRightPx);
     }
 
     function timeToX(ts) {
-      return LAYOUT.labelWidth + LAYOUT.padLeftPx + ((ts - state.viewStartNs) / state.viewSpanNs) * plotWidth();
+      return activeLabelWidth() + LAYOUT.padLeftPx + ((ts - state.viewStartNs) / state.viewSpanNs) * plotWidth();
     }
 
     function xToTime(x) {
-      return state.viewStartNs + ((x - LAYOUT.labelWidth - LAYOUT.padLeftPx) / plotWidth()) * state.viewSpanNs;
+      return state.viewStartNs + ((x - activeLabelWidth() - LAYOUT.padLeftPx) / plotWidth()) * state.viewSpanNs;
     }
 
     function clampView() {
-      if (!state.compiled) return;
-      const dur = state.compiled.durationNs;
-      const minSpan = Math.max(10_000, dur / 250);
+      if (!hasActiveData()) return;
+      const dur = activeDurationNs();
+      const minSpan = state.viewMode === "history"
+        ? Math.max(20, dur / 250)
+        : Math.max(10_000, dur / 250);
       const maxSpan = dur * 1.4;
       state.viewSpanNs = Math.max(minSpan, Math.min(maxSpan, state.viewSpanNs));
       const minStart = -dur * 0.15;
@@ -1768,30 +2603,31 @@
     }
 
     function fitView() {
-      if (!state.compiled) return;
+      if (!hasActiveData()) return;
       state.viewStartNs = 0;
-      state.viewSpanNs = state.compiled.durationNs;
+      state.viewSpanNs = activeDurationNs();
       state.scrollY = 0;
       clampView();
       requestDraw();
     }
 
     function zoomAt(factor, anchorX) {
-      if (!state.compiled) return;
+      if (!hasActiveData()) return;
+      const lw = activeLabelWidth();
       const x = (anchorX !== undefined && anchorX !== null)
         ? anchorX
-        : LAYOUT.labelWidth + LAYOUT.padLeftPx + plotWidth() * 0.5;
+        : lw + LAYOUT.padLeftPx + plotWidth() * 0.5;
       const anchorTime = xToTime(x);
       state.viewSpanNs = state.viewSpanNs / factor;
       clampView();
-      const newAnchorFrac = (x - LAYOUT.labelWidth - LAYOUT.padLeftPx) / plotWidth();
+      const newAnchorFrac = (x - lw - LAYOUT.padLeftPx) / plotWidth();
       state.viewStartNs = anchorTime - newAnchorFrac * state.viewSpanNs;
       clampView();
       requestDraw();
     }
 
     function centerOnTime(ts, desiredSpanNs) {
-      if (!state.compiled) return;
+      if (!hasActiveData()) return;
       if (desiredSpanNs) {
         state.viewSpanNs = desiredSpanNs;
       }
@@ -1801,7 +2637,7 @@
     }
 
     function jumpToViolation() {
-      if (!state.compiled || !state.compiled.violation) return;
+      if (state.viewMode !== "trace" || !state.compiled || !state.compiled.violation) return;
       const v = state.compiled.violation;
       const targetSpan = Math.min(state.compiled.durationNs, Math.max(state.compiled.durationNs * 0.35, 180 * MS));
       centerOnTime(v.timestamp_ns, targetSpan);
@@ -1831,7 +2667,7 @@
     }
 
     // =========================================================================
-    // 5. Loading Traces & Updating Header / Banner
+    // 5. Dual-Mode Tabs, WASM Chaos Lab & Universal Loader
     // =========================================================================
     function showNotice(msg) {
       if (!msg) {
@@ -1843,15 +2679,288 @@
       dom.noticeBar.classList.add("visible");
     }
 
-    function loadCompiledTrace(raw, sourceLabel, isDemo) {
+    function updateModeChrome() {
+      const isTrace = state.viewMode === "trace";
+      dom.filterBar.style.display = isTrace ? "flex" : "none";
+      dom.historyFilterBar.style.display = isTrace ? "none" : "flex";
+      dom.traceLegend.style.display = isTrace ? "flex" : "none";
+      dom.historyLegend.style.display = isTrace ? "none" : "flex";
+    }
+
+    function switchTab(tab) {
+      state.activeTab = tab === "lab" ? "lab" : "inspector";
+      const isLab = state.activeTab === "lab";
+      dom.tabLab.classList.toggle("active", isLab);
+      dom.tabLab.setAttribute("aria-selected", String(isLab));
+      dom.tabInspector.classList.toggle("active", !isLab);
+      dom.tabInspector.setAttribute("aria-selected", String(!isLab));
+      dom.labBar.classList.toggle("visible", isLab);
+      dom.inspectorLoaderBar.classList.toggle("visible", !isLab);
+      resizeCanvases();
+      requestDraw();
+    }
+
+    function setWasmControlsEnabled(enabled) {
+      dom.btnLabRun.disabled = !enabled;
+      dom.btnLabStep.disabled = !enabled;
+      dom.btnLabIsolate.disabled = !enabled;
+      dom.btnLabHeal.disabled = !enabled;
+      dom.btnLabShrink.disabled = !enabled;
+      for (const btn of dom.killNodeBtns) {
+        btn.disabled = !enabled;
+      }
+    }
+
+    function updateKillButtons() {
+      for (const btn of dom.killNodeBtns) {
+        const nid = Number(btn.getAttribute("data-kill-node"));
+        const isKilled = state.killedNodes.has(nid);
+        btn.classList.toggle("killed", isKilled);
+        btn.textContent = isKilled ? `↺${nid}` : String(nid);
+        btn.title = isKilled ? `Restart Node ${nid}` : `Kill Node ${nid}`;
+        btn.setAttribute("aria-label", isKilled ? `Restart Node ${nid}` : `Kill Node ${nid}`);
+      }
+    }
+
+    function updateWasmStatusUI(status, reason) {
+      state.wasmStatus = status;
+      state.wasmReason = reason || "";
+      dom.wasmStatusDot.className = `status-dot ${status === "ready" ? "ready" : (status === "loading" ? "loading" : "")}`;
+      if (status === "ready") {
+        dom.wasmFallbackBanner.classList.remove("visible");
+        setWasmControlsEnabled(true);
+        dom.labStatusText.textContent = "WASM ready";
+      } else {
+        dom.wasmFallbackReason.textContent = reason || "viewer/pkg/chaos_wasm.js is not loaded.";
+        dom.wasmFallbackBanner.classList.add("visible");
+        setWasmControlsEnabled(false);
+        dom.labStatusText.textContent = status === "loading" ? "Loading WASM…" : "Fallback mode";
+      }
+      dom.btnRetryWasm.style.display = window.location.protocol === "file:" ? "none" : "inline-block";
+    }
+
+    function disposeWasmLab() {
+      if (state.wasmLab && typeof state.wasmLab.free === "function") {
+        try {
+          state.wasmLab.free();
+        } catch (_err) {
+          // Ignore double-free errors during teardown.
+        }
+      }
+      state.wasmLab = null;
+      state.killedNodes.clear();
+      updateKillButtons();
+    }
+
+    function toU64(n) {
+      const v = Math.max(0, Math.floor(Number(n) || 0));
+      return typeof BigInt === "function" ? BigInt(v) : v;
+    }
+
+    function createFreshWasmLab() {
+      if (!state.wasmMod || !state.wasmMod.WasmChaosLab) {
+        throw new Error("WASM module is not loaded.");
+      }
+      disposeWasmLab();
+      const seed = toU64(dom.labSeed.value);
+      const profile = dom.labProfile.value;
+      const bug = dom.labBug.value;
+      state.wasmLab = new state.wasmMod.WasmChaosLab(seed, profile, bug);
+      state.killedNodes.clear();
+      updateKillButtons();
+      return state.wasmLab;
+    }
+
+    function applyWasmTraceJson(jsonStr, label, preserveView) {
+      const parsed = JSON.parse(String(jsonStr));
+      if (parsed && typeof parsed === "object" && typeof parsed.error === "string") {
+        throw new Error(parsed.error);
+      }
+      const prevStart = state.viewStartNs;
+      const prevSpan = state.viewSpanNs;
+      const prevScroll = state.scrollY;
+      loadCompiledTrace(parsed, label, false, "wasm");
+      if (preserveView && state.compiled) {
+        state.viewStartNs = prevStart;
+        state.viewSpanNs = prevSpan;
+        state.scrollY = prevScroll;
+        clampView();
+        requestDraw();
+      }
+      // Sync killed-node button indicators from latest crash state.
+      if (state.compiled) {
+        state.killedNodes.clear();
+        for (let i = 0; i < state.compiled.nodeCount; i++) {
+          if (isNodeCrashedAt(state.compiled, i, state.compiled.durationNs)) {
+            state.killedNodes.add(i);
+          }
+        }
+        updateKillButtons();
+      }
+    }
+
+    async function initWasmLab(autoSwitchOnReady = true) {
+      if (window.location.protocol === "file:") {
+        updateWasmStatusUI(
+          "unavailable",
+          "Opened via file:// — browsers block ES module WASM loading. Serve over HTTP after running:"
+        );
+        return;
+      }
+      updateWasmStatusUI("loading", "Loading optional ./pkg/chaos_wasm.js…");
+      try {
+        const mod = await import("./pkg/chaos_wasm.js");
+        if (typeof mod.default === "function") {
+          await mod.default();
+        }
+        if (!mod || typeof mod.WasmChaosLab !== "function") {
+          throw new Error("Loaded ./pkg/chaos_wasm.js but WasmChaosLab export is missing.");
+        }
+        state.wasmMod = mod;
+        updateWasmStatusUI("ready", "");
+        if (autoSwitchOnReady) {
+          switchTab("lab");
+          runWasmSimulation();
+        }
+      } catch (_err) {
+        updateWasmStatusUI(
+          "unavailable",
+          "viewer/pkg/chaos_wasm.js not found — build the WASM bundle with:"
+        );
+        if (autoSwitchOnReady) {
+          switchTab("inspector");
+        }
+      }
+    }
+
+    function runWasmSimulation() {
+      if (state.wasmStatus !== "ready") return;
+      try {
+        const durMs = Math.max(500, Math.round(Number(dom.labDuration.value) * 1000));
+        dom.labStatusText.textContent = `Running ${durMs / 1000}s sim…`;
+        const lab = createFreshWasmLab();
+        const json = lab.run_duration_ms(toU64(durMs));
+        showNotice("");
+        applyWasmTraceJson(json, "WASM Live", false);
+        dom.labStatusText.textContent = `Simulated ${durMs / 1000}s (seed ${dom.labSeed.value})`;
+      } catch (err) {
+        showErrorBanner(`WASM simulation error: ${err.message || err}`);
+        dom.labStatusText.textContent = "Error";
+      }
+    }
+
+    function stepWasmMs(deltaMs = 500) {
+      if (state.wasmStatus !== "ready") return;
+      try {
+        const hadLab = Boolean(state.wasmLab);
+        const lab = state.wasmLab || createFreshWasmLab();
+        const json = lab.step_ms(toU64(deltaMs));
+        showNotice("");
+        applyWasmTraceJson(json, "WASM Live", hadLab && deltaMs > 0 && state.viewMode === "trace");
+        dom.labStatusText.textContent = deltaMs > 0
+          ? `Stepped +${deltaMs}ms (t=${formatNs(state.compiled ? state.compiled.durationNs : 0)})`
+          : `Refreshed (t=${formatNs(state.compiled ? state.compiled.durationNs : 0)})`;
+      } catch (err) {
+        showErrorBanner(`WASM step error: ${err.message || err}`);
+      }
+    }
+
+    function wasmIsolateLeader() {
+      if (state.wasmStatus !== "ready") return;
+      try {
+        const lab = state.wasmLab || createFreshWasmLab();
+        lab.isolate_leader();
+        dom.labStatusText.textContent = "Isolated leader — advancing view";
+        try {
+          const json = lab.step_ms(toU64(0));
+          applyWasmTraceJson(json, "WASM Live", state.viewMode === "trace");
+        } catch (_err) {
+          showNotice("Leader isolated. Click 'Step +500ms' to advance and observe the partition.");
+        }
+      } catch (err) {
+        showErrorBanner(`WASM isolate_leader error: ${err.message || err}`);
+      }
+    }
+
+    function wasmToggleKillNode(nodeId) {
+      if (state.wasmStatus !== "ready") return;
+      try {
+        const lab = state.wasmLab || createFreshWasmLab();
+        if (state.killedNodes.has(nodeId)) {
+          lab.restart_node(nodeId);
+          state.killedNodes.delete(nodeId);
+          dom.labStatusText.textContent = `Restarted Node ${nodeId}`;
+        } else {
+          lab.kill_node(nodeId);
+          state.killedNodes.add(nodeId);
+          dom.labStatusText.textContent = `Killed Node ${nodeId}`;
+        }
+        updateKillButtons();
+        try {
+          const json = lab.step_ms(toU64(0));
+          applyWasmTraceJson(json, "WASM Live", state.viewMode === "trace");
+        } catch (_err) {
+          showNotice(`Node ${nodeId} toggled. Click 'Step +500ms' to advance simulation.`);
+        }
+      } catch (err) {
+        showErrorBanner(`WASM node toggle error: ${err.message || err}`);
+      }
+    }
+
+    function wasmHealAll() {
+      if (state.wasmStatus !== "ready") return;
+      try {
+        const lab = state.wasmLab || createFreshWasmLab();
+        lab.heal_all();
+        state.killedNodes.clear();
+        updateKillButtons();
+        dom.labStatusText.textContent = "Healed all partitions & crashes";
+        try {
+          const json = lab.step_ms(toU64(0));
+          applyWasmTraceJson(json, "WASM Live", state.viewMode === "trace");
+        } catch (_err) {
+          showNotice("Healed all links/nodes. Click 'Step +500ms' to observe recovery.");
+        }
+      } catch (err) {
+        showErrorBanner(`WASM heal_all error: ${err.message || err}`);
+      }
+    }
+
+    function wasmShrinkFailure() {
+      if (state.wasmStatus !== "ready") return;
+      const durMs = Math.max(500, Math.round(Number(dom.labDuration.value) * 1000));
+      dom.labStatusText.textContent = "Shrinking failure (ddmin)…";
+      dom.btnLabShrink.disabled = true;
+      setTimeout(() => {
+        try {
+          const lab = state.wasmLab || createFreshWasmLab();
+          const json = lab.shrink_and_export(toU64(durMs));
+          showNotice("Shrunk failure trace exported from live WASM oracle.");
+          applyWasmTraceJson(json, "WASM Shrunk", false);
+          dom.labStatusText.textContent = state.compiled && state.compiled.metadata.shrunk
+            ? `Shrunk (${state.compiled.events.length} events)`
+            : "Shrink finished";
+        } catch (err) {
+          showErrorBanner(`WASM shrink error: ${err.message || err}`);
+          dom.labStatusText.textContent = "Shrink failed";
+        } finally {
+          dom.btnLabShrink.disabled = state.wasmStatus !== "ready";
+        }
+      }, 10);
+    }
+
+    function loadCompiledTrace(raw, sourceLabel, isDemo, sourceKind) {
       stopPlayback();
       const compiled = compileTrace(raw);
+      state.viewMode = "trace";
       state.compiled = compiled;
       state.sourceLabel = sourceLabel;
-      state.sourceIsDemo = isDemo;
+      state.sourceIsDemo = Boolean(isDemo);
+      state.sourceKind = sourceKind || (isDemo ? "demo" : "file");
       state.selection = null;
       state.hoveredHit = null;
 
+      updateModeChrome();
       updateHeader();
       updateBanner();
       resizeCanvases();
@@ -1878,11 +2987,105 @@
       requestDraw();
     }
 
+    function refreshHistoryKeyOptions() {
+      const h = state.history;
+      if (!h) {
+        dom.historyKeySelect.replaceChildren(el("option", { value: "__all__" }, "All keys"));
+        return;
+      }
+      const options = [el("option", { value: "__all__" }, `All keys (${h.keys.length})`)];
+      for (const k of h.keys) {
+        const count = (h.opsByKey.get(k) || []).length;
+        options.push(el("option", { value: k }, `${k} (${count})`));
+      }
+      dom.historyKeySelect.replaceChildren(...options);
+      if (state.historyKeyFilter !== "__all__" && !h.keys.includes(state.historyKeyFilter)) {
+        state.historyKeyFilter = "__all__";
+      }
+      dom.historyKeySelect.value = state.historyKeyFilter;
+    }
+
+    function recomputeHistoryLayout() {
+      if (!state.history) {
+        state.historyLayout = null;
+        return;
+      }
+      state.historyLayout = buildHistoryLayout(
+        state.history,
+        state.historyGroupBy,
+        state.historyKeyFilter,
+        state.historyFilters.indeterminate
+      );
+    }
+
+    function loadCompiledHistory(rawOps, sourceLabel, isDemo) {
+      stopPlayback();
+      const compiled = compileHistory(rawOps);
+      state.viewMode = "history";
+      state.history = compiled;
+      state.historyKeyFilter = "__all__";
+      state.sourceLabel = sourceLabel;
+      state.sourceIsDemo = Boolean(isDemo);
+      state.sourceKind = isDemo ? "demo" : "history";
+      state.selection = null;
+      state.hoveredHit = null;
+
+      refreshHistoryKeyOptions();
+      recomputeHistoryLayout();
+      updateModeChrome();
+      updateHeader();
+      updateBanner();
+      resizeCanvases();
+      fitView();
+
+      if (compiled.ops.length > 0) {
+        state.selection = {
+          type: "op",
+          op: compiled.ops[0],
+          timestamp_ns: compiled.ops[0].invoke_ns,
+        };
+      }
+      dom.cursorClock.textContent = `t = ${formatNs(state.selection ? state.selection.timestamp_ns : 0)}`;
+      renderInspector();
+      requestDraw();
+    }
+
+    function loadTextContent(text, sourceLabel) {
+      const parsed = parseInputContent(text);
+      showNotice("");
+      if (parsed.mode === "trace") {
+        loadCompiledTrace(parsed.data, sourceLabel, false, "file");
+      } else {
+        loadCompiledHistory(parsed.data, sourceLabel, false);
+      }
+    }
+
     function updateHeader() {
+      if (state.viewMode === "history" && state.history) {
+        const h = state.history;
+        dom.sourceBadge.textContent = state.sourceLabel;
+        dom.sourceBadge.className = `tag ${state.sourceIsDemo ? "source-demo" : "source-history"}`;
+        dom.metaStrip.replaceChildren(...[
+          el("span", { class: "chip" }, el("span", { class: "k" }, "mode"), "history"),
+          el("span", { class: "chip" }, el("span", { class: "k" }, "model"), h.inferredModel),
+          el("span", { class: "chip" }, el("span", { class: "k" }, "ops"), String(h.ops.length)),
+          el("span", { class: "chip" }, el("span", { class: "k" }, "keys"), String(h.keys.length)),
+          el("span", { class: "chip" }, el("span", { class: "k" }, "clients"), String(h.clients.length)),
+          h.indeterminateCount > 0
+            ? el("span", { class: "chip shrunk" }, el("span", { class: "k" }, "indet"), String(h.indeterminateCount))
+            : null,
+        ].filter(Boolean));
+        return;
+      }
+
       const c = state.compiled;
+      if (!c) return;
       const m = c.metadata;
       dom.sourceBadge.textContent = state.sourceLabel;
-      dom.sourceBadge.className = `tag ${state.sourceIsDemo ? "source-demo" : "source-file"}`;
+      const badgeCls = state.sourceKind === "wasm"
+        ? "source-wasm"
+        : (state.sourceIsDemo ? "source-demo" : "source-file");
+      dom.sourceBadge.className = `tag ${badgeCls}`;
 
       const hash = String(m.blake3_hash || "—");
       const shortHash = hash.length > 14 ? `${hash.slice(0, 12)}…` : hash;
@@ -1903,7 +3106,7 @@
         },
       }, el("span", { class: "k" }, "hash"), shortHash);
 
-      dom.metaStrip.replaceChildren(
+      dom.metaStrip.replaceChildren(...[
         el("span", { class: "chip" }, el("span", { class: "k" }, "seed"), String(m.seed ?? "—")),
         el("span", { class: "chip" }, el("span", { class: "k" }, "profile"), String(m.profile ?? "—")),
         el("span", { class: `chip ${m.injected_bug && m.injected_bug !== "none" ? "bug-active" : ""}` },
@@ -1912,10 +3115,25 @@
         el("span", { class: "chip" }, el("span", { class: "k" }, "events"), String(c.events.length)),
         m.shrunk ? el("span", { class: "chip shrunk" }, "shrunk") : null,
         hashChip,
-      );
+      ].filter(Boolean));
     }
 
     function updateBanner() {
+      if (state.viewMode === "history" && state.history) {
+        const h = state.history;
+        dom.banner.className = "banner info";
+        dom.bannerOracle.textContent = "HISTORY";
+        const indetNote = h.indeterminateCount > 0 ? `, ${h.indeterminateCount} indeterminate` : "";
+        const overlapNote = h.overlapPairCount > 0 ? `, ${h.overlapPairCount} overlapping pair(s)` : "";
+        const msg = `${h.ops.length} ops across ${h.keys.length} key(s)${indetNote}${overlapNote} — timeline view only; run chaos-cli verify --model ${h.inferredModel.split("/")[0]} --shrink for formal Wing & Gong proof.`;
+        dom.bannerMsg.textContent = msg;
+        dom.bannerMsg.title = msg;
+        dom.bannerTime.textContent = `${formatNs(h.minTs)} → ${formatNs(h.maxTs)}`;
+        dom.btnJumpViolation.style.display = "none";
+        return;
+      }
+
+      if (!state.compiled) return;
       const v = state.compiled.violation;
       if (v) {
         dom.banner.className = "banner violation";
@@ -1943,14 +3161,46 @@
     }
 
     async function loadSample(sampleKey, silentFallback = false) {
+      // Built-in fallbacks
       if (sampleKey === "builtin:figure8") {
         showNotice("Showing built-in Figure 8 fallback demo trace (not an exported chaos-cli run).");
-        loadCompiledTrace(makeBuiltInFigure8Trace(), "Demo Fallback", true);
+        loadCompiledTrace(makeBuiltInFigure8Trace(), "Demo Fallback", true, "demo");
         return;
       }
       if (sampleKey === "builtin:stale_leader_read") {
         showNotice("Showing built-in Stale Leader Read fallback demo trace (not an exported chaos-cli run).");
-        loadCompiledTrace(makeBuiltInStaleReadTrace(), "Demo Fallback", true);
+        loadCompiledTrace(makeBuiltInStaleReadTrace(), "Demo Fallback", true, "demo");
+        return;
+      }
+      if (sampleKey === "builtin:sample_buggy_lock") {
+        showNotice("Showing built-in verbatim copy of examples/sample_buggy_lock.jsonl.");
+        loadCompiledHistory(makeBuiltInBuggyLockHistory(), "Demo Fallback", true);
+        return;
+      }
+      if (sampleKey === "builtin:sample_valid_kv") {
+        showNotice("Showing built-in verbatim copy of examples/sample_valid_kv.jsonl.");
+        loadCompiledHistory(makeBuiltInValidKvHistory(), "Demo Fallback", true);
+        return;
+      }
+
+      const isHistorySample = sampleKey.endsWith(".jsonl");
+      if (isHistorySample) {
+        const fallbackFn = sampleKey.includes("valid_kv") ? makeBuiltInValidKvHistory : makeBuiltInBuggyLockHistory;
+        const labelName = sampleKey.replace(/^\.\.\//, "");
+        if (window.location.protocol === "file:") {
+          showNotice(`Opened via file:// (browser blocks fetch for ${labelName}). Showing verbatim built-in fallback copy — use "Open Trace / JSONL" to load files directly.`);
+          loadCompiledHistory(fallbackFn(), "Demo Fallback", true);
+          return;
+        }
+        try {
+          const res = await fetch(sampleKey, { cache: "no-store" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const text = await res.text();
+          loadTextContent(text, labelName);
+        } catch (_err) {
+          showNotice(`${labelName} unreachable from current server root — showing verbatim built-in fallback copy (serve repo root or use "Open Trace / JSONL").`);
+          loadCompiledHistory(fallbackFn(), "Demo Fallback", true);
+        }
         return;
       }
 
@@ -1959,11 +3209,11 @@
 
       if (window.location.protocol === "file:") {
         if (!silentFallback) {
-          showNotice(`Opened via file:// (browser blocks fetch for ${sampleKey}). Showing built-in ${fallbackName} demo fallback — use "Open trace.json" or serve over HTTP to load exported samples.`);
+          showNotice(`Opened via file:// (browser blocks fetch for ${sampleKey}). Showing built-in ${fallbackName} demo fallback — use "Open Trace / JSONL" or serve over HTTP to load exported samples.`);
         } else {
-          showNotice(`Opened via file:// — showing built-in ${fallbackName} demo fallback. Use "Open trace.json" to load any exported trace.`);
+          showNotice(`Opened via file:// — showing built-in ${fallbackName} demo fallback. Use "Open Trace / JSONL" to load any exported trace or NDJSON history.`);
         }
-        loadCompiledTrace(fallbackFn(), "Demo Fallback", true);
+        loadCompiledTrace(fallbackFn(), "Demo Fallback", true, "demo");
         return;
       }
 
@@ -1972,10 +3222,10 @@
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
         showNotice("");
-        loadCompiledTrace(json, sampleKey, false);
+        loadCompiledTrace(json, sampleKey, false, "file");
       } catch (_err) {
-        showNotice(`${sampleKey} not found yet — showing built-in ${fallbackName} demo fallback. Export real samples via chaos-cli or open a trace JSON file.`);
-        loadCompiledTrace(fallbackFn(), "Demo Fallback", true);
+        showNotice(`${sampleKey} not found yet — showing built-in ${fallbackName} demo fallback. Export real samples via chaos-cli or open a trace/JSONL file.`);
+        loadCompiledTrace(fallbackFn(), "Demo Fallback", true, "demo");
       }
     }
 
@@ -1984,11 +3234,10 @@
       const reader = new FileReader();
       reader.onload = () => {
         try {
-          const parsed = JSON.parse(String(reader.result));
-          showNotice("");
-          loadCompiledTrace(parsed, file.name, false);
+          switchTab("inspector");
+          loadTextContent(String(reader.result), file.name);
         } catch (err) {
-          showErrorBanner(`Invalid trace JSON in ${file.name}: ${err.message}`);
+          showErrorBanner(`Invalid trace/history file ${file.name}: ${err.message}`);
         }
       };
       reader.onerror = () => {
@@ -2024,8 +3273,13 @@
       state.rafPending = true;
       requestAnimationFrame(() => {
         state.rafPending = false;
-        drawTimeline();
-        drawMinimap();
+        if (state.viewMode === "history") {
+          drawHistoryTimeline();
+          drawHistoryMinimap();
+        } else {
+          drawTimeline();
+          drawMinimap();
+        }
       });
     }
 
@@ -2830,6 +4084,389 @@
       mctx.strokeRect(bx1 + 0.75, 0.75, Math.max(4.5, bx2 - bx1 - 1.5), H - 1.5);
     }
 
+    function historyBarPalette(op) {
+      if (op.indeterminate) {
+        return { fill: "rgba(217, 119, 6, 0.16)", stroke: "#b91c1c", text: "#7c2d12", dot: "#b91c1c" };
+      }
+      if (op.rejected) {
+        return { fill: "rgba(185, 28, 28, 0.12)", stroke: "#b91c1c", text: "#991b1b", dot: "#b91c1c" };
+      }
+      if (op.category === "read") {
+        return { fill: "rgba(3, 105, 161, 0.18)", stroke: "#0369a1", text: "#0c4a6e", dot: "#0369a1" };
+      }
+      if (op.category === "atomic") {
+        return { fill: "rgba(184, 98, 9, 0.20)", stroke: "#b86209", text: "#78350f", dot: "#b86209" };
+      }
+      return { fill: "rgba(67, 56, 202, 0.16)", stroke: "#4338ca", text: "#312e81", dot: "#4338ca" };
+    }
+
+    function drawRoundedRect(context, x, y, w, h, r) {
+      const rr = Math.min(r, w * 0.5, h * 0.5);
+      context.beginPath();
+      context.moveTo(x + rr, y);
+      context.lineTo(x + w - rr, y);
+      context.quadraticCurveTo(x + w, y, x + w, y + rr);
+      context.lineTo(x + w, y + h - rr);
+      context.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+      context.lineTo(x + rr, y + h);
+      context.quadraticCurveTo(x, y + h, x, y + h - rr);
+      context.lineTo(x, y + rr);
+      context.quadraticCurveTo(x, y, x + rr, y);
+      context.closePath();
+    }
+
+    function truncateText(context, text, maxW) {
+      if (maxW <= 12) return "";
+      if (context.measureText(text).width <= maxW) return text;
+      let lo = 0;
+      let hi = text.length;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (context.measureText(`${text.slice(0, mid)}…`).width <= maxW) lo = mid;
+        else hi = mid - 1;
+      }
+      return lo > 0 ? `${text.slice(0, lo)}…` : "";
+    }
+
+    function drawHistoryTimeline() {
+      const h = state.history;
+      const layout = state.historyLayout;
+      if (!h || !layout) return;
+      const W = state.canvasWidth;
+      const H = state.canvasHeight;
+      const pw = plotWidth();
+      const plotLeft = activeLabelWidth();
+      const bodyTop = LAYOUT.rulerHeight;
+      const tMin = xToTime(plotLeft);
+      const tMax = xToTime(W);
+      const hitTargets = [];
+
+      ctx.fillStyle = "#fcfaf6";
+      ctx.fillRect(0, 0, W, H);
+
+      const selOp = (state.selection && state.selection.type === "op") ? state.selection.op : null;
+      const hoveredOpIdx = (state.hoveredHit && state.hoveredHit.op) ? state.hoveredHit.op.idx : -1;
+      const overlapSet = selOp ? new Set(h.overlapsByIdx.get(selOp.idx) || []) : null;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotLeft, bodyTop, W - plotLeft, H - bodyTop);
+      ctx.clip();
+
+      // Swimlane backgrounds & dividers
+      for (let i = 0; i < layout.lanes.length; i++) {
+        const lane = layout.lanes[i];
+        const top = lane.top - state.scrollY;
+        if (top + lane.height < bodyTop || top > H) continue;
+        if (i % 2 === 1) {
+          ctx.fillStyle = "rgba(180, 167, 146, 0.075)";
+          ctx.fillRect(plotLeft, top, W - plotLeft, lane.height);
+        }
+        ctx.strokeStyle = "rgba(180, 167, 146, 0.48)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(plotLeft, Math.round(top + lane.height) + 0.5);
+        ctx.lineTo(W, Math.round(top + lane.height) + 0.5);
+        ctx.stroke();
+      }
+
+      // Vertical time gridlines
+      const stepNs = pickTickStep(state.viewSpanNs, pw);
+      const firstTick = Math.ceil(tMin / stepNs) * stepNs;
+      ctx.strokeStyle = "rgba(180, 167, 146, 0.25)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let t = firstTick; t <= tMax; t += stepNs) {
+        const x = Math.round(timeToX(t)) + 0.5;
+        ctx.moveTo(x, bodyTop);
+        ctx.lineTo(x, H);
+      }
+      ctx.stroke();
+
+      // Selected op vertical concurrency window highlight
+      if (selOp) {
+        const sx1 = Math.max(plotLeft, timeToX(selOp.invoke_ns));
+        const sx2 = Math.min(W, Math.max(sx1 + 2, timeToX(selOp.complete_ns !== null ? selOp.complete_ns : h.durationNs)));
+        ctx.fillStyle = "rgba(67, 56, 202, 0.065)";
+        ctx.fillRect(sx1, bodyTop, sx2 - sx1, H - bodyTop);
+        ctx.strokeStyle = "rgba(67, 56, 202, 0.30)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(sx1 + 0.5, bodyTop);
+        ctx.lineTo(sx1 + 0.5, H);
+        ctx.moveTo(sx2 - 0.5, bodyTop);
+        ctx.lineTo(sx2 - 0.5, H);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Precompute each bar's next neighbor on the same (laneId, trackIdx) so labels never collide.
+      const placementsByTrack = new Map();
+      for (const p of layout.barPlacements) {
+        const tk = `${p.laneId}#${p.trackIdx}`;
+        if (!placementsByTrack.has(tk)) placementsByTrack.set(tk, []);
+        placementsByTrack.get(tk).push(p);
+      }
+      const nextStartByOpIdx = new Map();
+      for (const arr of placementsByTrack.values()) {
+        for (let i = 0; i < arr.length - 1; i++) {
+          nextStartByOpIdx.set(arr[i].op.idx, arr[i + 1].op.invoke_ns);
+        }
+      }
+
+      // Draw interval bars
+      for (const p of layout.barPlacements) {
+        const o = p.op;
+        const y = p.y - state.scrollY;
+        if (y + p.h < bodyTop || y > H) continue;
+        if (p.endNs < tMin || o.invoke_ns > tMax) continue;
+
+        const x1Raw = timeToX(o.invoke_ns);
+        const x2Raw = timeToX(p.endNs);
+        const barW = Math.max(8, x2Raw - x1Raw);
+        const x1 = x1Raw;
+        const x2 = x1 + barW;
+        if (x2 < plotLeft - 4 || x1 > W + 4) continue;
+
+        const isSel = selOp && selOp.idx === o.idx;
+        const isOverlap = overlapSet && overlapSet.has(o.idx);
+        const isHover = hoveredOpIdx === o.idx;
+        const pal = historyBarPalette(o);
+
+        ctx.save();
+        drawRoundedRect(ctx, x1, y, barW, p.h, 4);
+        ctx.fillStyle = isSel ? "rgba(67, 56, 202, 0.24)" : pal.fill;
+        ctx.fill();
+
+        if (o.indeterminate) {
+          ctx.setLineDash([5, 3]);
+        }
+        ctx.strokeStyle = isSel ? "#1c2228" : (isOverlap ? "#b45309" : pal.stroke);
+        ctx.lineWidth = isSel ? 2.4 : (isHover || isOverlap ? 1.9 : 1.3);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Invocation dot (left) and completion circle / '?' (right)
+        const cy = y + p.h * 0.5;
+        ctx.fillStyle = pal.dot;
+        ctx.beginPath();
+        ctx.arc(x1 + 1, cy, 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (o.indeterminate) {
+          ctx.fillStyle = "#b91c1c";
+          ctx.font = "700 10.5px ui-monospace, Menlo, Consolas, monospace";
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+          ctx.fillText("?", Math.min(W - 6, x2 - 4), cy + 0.5);
+        } else {
+          ctx.fillStyle = "#fcfaf6";
+          ctx.strokeStyle = pal.stroke;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(x2 - 1, cy, 3, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        // Collision-free bar label: prefer inside-bar progressive truncation; only overflow into open gap before next bar.
+        if (state.historyFilters.labels) {
+          const laneTag = state.historyGroupBy === "client" ? `${o.key} · ` : `c${o.client_id} · `;
+          const fullText = `#${o.op_id} ${laneTag}${o.opText} → ${o.resultText}`;
+          const medText = `#${o.op_id} ${o.opText}`;
+          const shortText = `#${o.op_id}`;
+          ctx.font = "600 10.5px ui-monospace, Menlo, Consolas, monospace";
+          ctx.textBaseline = "middle";
+          ctx.textAlign = "left";
+          const innerLeft = Math.max(x1 + 7, plotLeft + 4);
+          const innerRight = Math.min(x2 - (o.indeterminate ? 15 : 7), W - 6);
+          const innerW = innerRight - innerLeft;
+          const nextInvoke = nextStartByOpIdx.get(o.idx);
+          const gapRight = nextInvoke !== undefined ? Math.min(W - 8, timeToX(nextInvoke) - 10) : (W - 8);
+          const availGapW = gapRight - (x2 + 6);
+
+          if (innerW >= 68) {
+            ctx.fillStyle = isSel ? "#1c2228" : pal.text;
+            const chosen = ctx.measureText(fullText).width <= innerW
+              ? fullText
+              : (ctx.measureText(medText).width <= innerW ? medText : truncateText(ctx, fullText, innerW));
+            ctx.fillText(chosen, innerLeft, cy + 0.5);
+          } else if (innerW >= 30) {
+            ctx.fillStyle = isSel ? "#1c2228" : pal.text;
+            const inside = ctx.measureText(medText).width <= innerW
+              ? medText
+              : (ctx.measureText(shortText).width <= innerW ? shortText : truncateText(ctx, shortText, innerW));
+            ctx.fillText(inside, innerLeft, cy + 0.5);
+          } else if (availGapW >= 44) {
+            ctx.fillStyle = pal.text;
+            ctx.fillText(truncateText(ctx, medText, availGapW), x2 + 6, cy + 0.5);
+          }
+        }
+        ctx.restore();
+
+        hitTargets.push({
+          kind: "op",
+          op: o,
+          x1,
+          x2,
+          y1: y,
+          y2: y + p.h,
+          priority: isSel ? 9 : 6,
+        });
+      }
+
+      if (layout.barPlacements.length === 0) {
+        ctx.fillStyle = "#848e98";
+        ctx.font = "italic 12px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("No operations match the active filter.", plotLeft + (W - plotLeft) * 0.5, bodyTop + 60);
+      }
+
+      // Hover crosshair
+      if (state.hoverX !== null && state.hoverX >= plotLeft) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(28, 34, 40, 0.20)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(state.hoverX) + 0.5, bodyTop);
+        ctx.lineTo(Math.round(state.hoverX) + 0.5, H);
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.restore();
+
+      // Sticky left key/client swimlane column
+      ctx.fillStyle = "#f1ece2";
+      ctx.fillRect(0, bodyTop, plotLeft, H - bodyTop);
+      ctx.strokeStyle = "#b4a792";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(plotLeft + 0.5, 0);
+      ctx.lineTo(plotLeft + 0.5, H);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, bodyTop, plotLeft, H - bodyTop);
+      ctx.clip();
+      for (const lane of layout.lanes) {
+        const top = lane.top - state.scrollY;
+        const cy = top + lane.height * 0.5;
+        if (top + lane.height < bodyTop || top > H) continue;
+        const isSelLane = selOp && (state.historyGroupBy === "client" ? selOp.client_id === lane.rawId : selOp.key === lane.rawId);
+        if (isSelLane) {
+          ctx.fillStyle = "rgba(67, 56, 202, 0.09)";
+          ctx.fillRect(0, top, plotLeft, lane.height);
+        }
+        ctx.strokeStyle = "#d3c9b7";
+        ctx.beginPath();
+        ctx.moveTo(0, Math.round(top + lane.height) + 0.5);
+        ctx.lineTo(plotLeft, Math.round(top + lane.height) + 0.5);
+        ctx.stroke();
+
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = "#1c2228";
+        ctx.font = "700 11.5px ui-monospace, Menlo, Consolas, monospace";
+        ctx.fillText(truncateText(ctx, lane.label, plotLeft - 18), 10, cy - 7);
+        ctx.fillStyle = "#56606b";
+        ctx.font = "600 9.5px ui-monospace, Menlo, Consolas, monospace";
+        ctx.fillText(`${lane.opCount} op${lane.opCount === 1 ? "" : "s"} · ${lane.tracks} track${lane.tracks === 1 ? "" : "s"}`, 10, cy + 9);
+      }
+      ctx.restore();
+
+      // Sticky top time ruler
+      ctx.fillStyle = "#ece4d6";
+      ctx.fillRect(0, 0, W, bodyTop);
+      ctx.strokeStyle = "#b4a792";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, bodyTop + 0.5);
+      ctx.lineTo(W, bodyTop + 0.5);
+      ctx.stroke();
+
+      ctx.fillStyle = "#56606b";
+      ctx.font = "700 10px ui-monospace, Menlo, Consolas, monospace";
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      ctx.fillText(state.historyGroupBy === "client" ? "CLIENT" : "KEY LANE", 10, bodyTop * 0.5 + 0.5);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotLeft, 0, W - plotLeft, bodyTop);
+      ctx.clip();
+      ctx.textAlign = "center";
+      ctx.font = "600 10.5px ui-monospace, Menlo, Consolas, monospace";
+      for (let t = firstTick; t <= tMax; t += stepNs) {
+        const x = Math.round(timeToX(t)) + 0.5;
+        ctx.strokeStyle = "#8f816d";
+        ctx.beginPath();
+        ctx.moveTo(x, bodyTop - 7);
+        ctx.lineTo(x, bodyTop);
+        ctx.stroke();
+        ctx.fillStyle = "#3f4750";
+        ctx.fillText(formatRulerTick(t, stepNs), x, 14);
+      }
+      ctx.restore();
+
+      ctx.strokeStyle = "#b4a792";
+      ctx.beginPath();
+      ctx.moveTo(plotLeft + 0.5, 0);
+      ctx.lineTo(plotLeft + 0.5, bodyTop);
+      ctx.stroke();
+
+      const maxScroll = totalContentHeight() - H;
+      if (maxScroll > 2) {
+        const trackH = H - bodyTop;
+        const thumbH = Math.max(24, (H / totalContentHeight()) * trackH);
+        const thumbY = bodyTop + (state.scrollY / maxScroll) * (trackH - thumbH);
+        ctx.fillStyle = "rgba(86, 96, 107, 0.35)";
+        ctx.fillRect(W - 5, thumbY, 4, thumbH);
+      }
+
+      state.hitTargets = hitTargets;
+    }
+
+    function drawHistoryMinimap() {
+      const h = state.history;
+      if (!h) return;
+      const dpr = window.devicePixelRatio || 1;
+      const W = dom.minimap.width / dpr;
+      const H = dom.minimap.height / dpr;
+      mctx.clearRect(0, 0, W, H);
+      mctx.fillStyle = "#ede6d9";
+      mctx.fillRect(0, 0, W, H);
+
+      const dur = h.durationNs;
+      const mapX = (ts) => (ts / dur) * W;
+      const keyCount = Math.max(1, h.keys.length);
+
+      for (const o of h.ops) {
+        if (state.historyKeyFilter !== "__all__" && o.key !== state.historyKeyFilter) continue;
+        if (!state.historyFilters.indeterminate && o.indeterminate) continue;
+        const kIdx = Math.max(0, h.keys.indexOf(o.key));
+        const y = 5 + (kIdx / keyCount) * (H - 12);
+        const barH = Math.max(3, Math.min(8, (H - 14) / keyCount));
+        const x1 = mapX(o.invoke_ns);
+        const x2 = Math.max(x1 + 2, mapX(o.complete_ns !== null ? o.complete_ns : dur));
+        const pal = historyBarPalette(o);
+        mctx.fillStyle = pal.stroke;
+        mctx.globalAlpha = o.indeterminate ? 0.55 : 0.78;
+        mctx.fillRect(x1, y, x2 - x1, barH);
+      }
+      mctx.globalAlpha = 1;
+
+      const bx1 = Math.max(0, mapX(state.viewStartNs));
+      const bx2 = Math.min(W, mapX(state.viewStartNs + state.viewSpanNs));
+      mctx.fillStyle = "rgba(255, 255, 255, 0.42)";
+      mctx.fillRect(bx1, 0, Math.max(6, bx2 - bx1), H);
+      mctx.strokeStyle = "#1c2228";
+      mctx.lineWidth = 1.5;
+      mctx.strokeRect(bx1 + 0.75, 0.75, Math.max(4.5, bx2 - bx1 - 1.5), H - 1.5);
+    }
+
     // =========================================================================
     // 7. Hit Testing & Tooltips
     // =========================================================================
@@ -2844,7 +4481,7 @@
     }
 
     function hitTest(x, y) {
-      if (x < LAYOUT.labelWidth || y < LAYOUT.rulerHeight) return null;
+      if (x < activeLabelWidth() || y < LAYOUT.rulerHeight) return null;
       let best = null;
       let bestScore = Infinity;
 
@@ -2856,7 +4493,7 @@
         } else if (h.kind === "segment") {
           const dist = distPointToSegment(x, y, h.x1, h.y1, h.x2, h.y2);
           if (dist <= 7.5) d = dist;
-        } else if (h.kind === "partition" || h.kind === "violation") {
+        } else if (h.kind === "partition" || h.kind === "violation" || h.kind === "op") {
           if (x >= h.x1 && x <= h.x2 && y >= h.y1 && y <= h.y2) d = 6;
         }
         if (d < Infinity) {
@@ -2885,15 +4522,19 @@
     }
 
     function updateTooltip(x, y, hit) {
-      if (!hit || !state.compiled) {
+      if (!hit || !hasActiveData()) {
         dom.tooltip.style.display = "none";
         return;
       }
       let text = "";
-      if (hit.kind === "violation") {
+      if (hit.kind === "op" && hit.op) {
+        const o = hit.op;
+        const dur = o.complete_ns !== null ? `+${formatNs(o.complete_ns - o.invoke_ns)}` : "INDETERMINATE";
+        text = `Op #${o.op_id} (Client ${o.client_id}) · key=${o.key}\n${o.opText} → ${o.resultText}\n${formatNs(o.invoke_ns)} → ${o.complete_ns !== null ? formatNs(o.complete_ns) : "timeout"} (${dur})`;
+      } else if (hit.kind === "violation" && state.compiled) {
         const v = state.compiled.violation;
         text = `VIOLATION: ${v.oracle}\n@ ${formatNs(v.timestamp_ns)}\n${v.message}`;
-      } else if (hit.kind === "partition") {
+      } else if (hit.kind === "partition" && state.compiled) {
         const active = getPartitionAt(state.compiled, xToTime(x));
         const links = active ? active.active.blocked_links : hit.seg.changes[0].blocked_links;
         text = `PARTITION (${links.length} directed links)\n${formatNs(hit.seg.start_ns)} → ${formatNs(hit.seg.end_ns)}\n${links.slice(0, 8).map(([a, b]) => `${a}→${b}`).join(", ")}${links.length > 8 ? "…" : ""}`;
@@ -2939,7 +4580,150 @@
       ];
     }
 
+    function renderHistoryInspector() {
+      const h = state.history;
+      const body = dom.inspectorBody;
+      if (!h) {
+        dom.inspectorTime.textContent = "—";
+        body.replaceChildren(el("div", { class: "empty-state" }, "No history loaded."));
+        return;
+      }
+      const selOp = (state.selection && state.selection.type === "op") ? state.selection.op : h.ops[0];
+      if (!selOp) {
+        dom.inspectorTime.textContent = "—";
+        body.replaceChildren(el("div", { class: "empty-state" }, "Click any operation interval bar to inspect details."));
+        return;
+      }
+      dom.inspectorTime.textContent = formatNs(selOp.invoke_ns);
+      const cards = [];
+
+      // Key filter pills
+      const keyPills = el("div", { class: "node-jump-pills" },
+        el("button", {
+          class: state.historyKeyFilter === "__all__" ? "active" : "",
+          onClick: () => {
+            state.historyKeyFilter = "__all__";
+            dom.historyKeySelect.value = "__all__";
+            recomputeHistoryLayout();
+            clampView();
+            renderInspector();
+            requestDraw();
+          },
+        }, "All"),
+        h.keys.map((k) => el("button", {
+          class: state.historyKeyFilter === k ? "active" : "",
+          onClick: () => {
+            state.historyKeyFilter = k;
+            dom.historyKeySelect.value = k;
+            recomputeHistoryLayout();
+            const firstOp = (h.opsByKey.get(k) || [])[0];
+            if (firstOp) {
+              state.selection = { type: "op", op: firstOp, timestamp_ns: firstOp.invoke_ns };
+            }
+            clampView();
+            renderInspector();
+            requestDraw();
+          },
+        }, k)),
+      );
+      cards.push(keyPills);
+
+      // Selected Operation Card
+      const statusCls = selOp.indeterminate ? "indeterminate" : (selOp.rejected ? "rejected" : "completed");
+      const statusLbl = selOp.indeterminate ? "INDETERMINATE" : (selOp.rejected ? "REJECTED" : "COMPLETED");
+      const durText = selOp.complete_ns !== null
+        ? `${formatNs(selOp.complete_ns - selOp.invoke_ns)} (${selOp.complete_ns - selOp.invoke_ns} ns)`
+        : "none (timed out)";
+
+      cards.push(el("div", { class: "card" },
+        el("div", { class: "card-title" },
+          `Operation #${selOp.op_id}`,
+          el("span", { class: `op-badge ${statusCls}` }, statusLbl),
+        ),
+        el("div", { class: "card-body" },
+          el("div", { class: "detail-list" },
+            buildDetailRow("Key", selOp.key),
+            buildDetailRow("Client", `Client ${selOp.client_id}`),
+            buildDetailRow("Op", selOp.opText),
+            buildDetailRow("Result", selOp.resultText),
+            buildDetailRow("invoke_ns", `${formatNs(selOp.invoke_ns)} (${selOp.invoke_ns})`),
+            buildDetailRow("complete_ns", selOp.complete_ns !== null ? `${formatNs(selOp.complete_ns)} (${selOp.complete_ns})` : "null"),
+            buildDetailRow("Duration", durText),
+          ),
+        ),
+      ));
+
+      // Concurrent overlapping ops on same key
+      const overlapIdxs = h.overlapsByIdx.get(selOp.idx) || [];
+      cards.push(el("div", { class: "card" },
+        el("div", { class: "card-title" }, `Concurrent on ${selOp.key} (${overlapIdxs.length})`),
+        el("div", { class: "card-body" },
+          overlapIdxs.length === 0
+            ? el("div", { class: "empty-state" }, "No overlapping operations on this key.")
+            : el("div", { class: "overlap-list" }, overlapIdxs.map((oi) => {
+              const other = h.ops[oi];
+              return el("button", {
+                class: "overlap-item",
+                type: "button",
+                onClick: () => {
+                  state.selection = { type: "op", op: other, timestamp_ns: other.invoke_ns };
+                  dom.cursorClock.textContent = `t = ${formatNs(other.invoke_ns)}`;
+                  centerOnTime(other.invoke_ns);
+                  renderInspector();
+                },
+              },
+              el("span", null, `#${other.op_id} c${other.client_id} ${other.opText}`),
+              el("span", { style: "color:var(--ink-muted);" }, other.resultText));
+            })),
+        ),
+      ));
+
+      // Key Operation Table
+      const keyOps = h.opsByKey.get(selOp.key) || [];
+      cards.push(el("div", { class: "card" },
+        el("div", { class: "card-title" }, `${selOp.key} timeline (${keyOps.length})`),
+        el("table", { class: "data-table" },
+          el("thead", null, el("tr", null, el("th", null, "Op"), el("th", null, "Client"), el("th", null, "Call → Result"))),
+          el("tbody", null, keyOps.map((o) => el("tr", {
+            class: `clickable-row ${o.idx === selOp.idx ? "selected" : ""}`,
+            onClick: () => {
+              state.selection = { type: "op", op: o, timestamp_ns: o.invoke_ns };
+              dom.cursorClock.textContent = `t = ${formatNs(o.invoke_ns)}`;
+              if (o.invoke_ns < state.viewStartNs || o.invoke_ns > state.viewStartNs + state.viewSpanNs) {
+                centerOnTime(o.invoke_ns);
+              }
+              renderInspector();
+              requestDraw();
+            },
+          },
+          el("td", null, `#${o.op_id}`),
+          el("td", null, `c${o.client_id}`),
+          el("td", null, `${o.opText} → ${o.resultText}`)))),
+        ),
+      ));
+
+      // Raw JSON payload
+      cards.push(el("details", { class: "card raw-json" },
+        el("summary", null, "Raw HistoryOp JSON"),
+        el("pre", null, JSON.stringify({
+          op_id: selOp.op_id,
+          client_id: selOp.client_id,
+          key: selOp.key,
+          invoke_ns: selOp.invoke_ns,
+          complete_ns: selOp.complete_ns,
+          op: selOp.op,
+          result: selOp.result,
+        }, null, 2)),
+      ));
+
+      body.replaceChildren(...cards);
+    }
+
     function renderInspector() {
+      if (state.viewMode === "history") {
+        renderHistoryInspector();
+        return;
+      }
       const c = state.compiled;
       const body = dom.inspectorBody;
       if (!c) {
@@ -3194,6 +4978,24 @@
     // 9. Event Stepping & Playback
     // =========================================================================
     function stepEvent(delta) {
+      if (state.viewMode === "history") {
+        if (!state.historyLayout || state.historyLayout.filteredOps.length === 0) return;
+        const ops = state.historyLayout.filteredOps;
+        const curOpIdx = (state.selection && state.selection.type === "op" && state.selection.op)
+          ? ops.findIndex((o) => o.idx === state.selection.op.idx)
+          : (delta > 0 ? -1 : ops.length);
+        const nextPos = Math.max(0, Math.min(ops.length - 1, curOpIdx + delta));
+        const op = ops[nextPos];
+        state.selection = { type: "op", op, timestamp_ns: op.invoke_ns };
+        if (op.invoke_ns < state.viewStartNs + state.viewSpanNs * 0.05 ||
+            op.invoke_ns > state.viewStartNs + state.viewSpanNs * 0.95) {
+          centerOnTime(op.invoke_ns);
+        }
+        dom.cursorClock.textContent = `t = ${formatNs(op.invoke_ns)}`;
+        renderInspector();
+        requestDraw();
+        return;
+      }
       if (!state.compiled || state.compiled.events.length === 0) return;
       const evs = state.compiled.events;
       let curIdx = (state.selection && state.selection.event) ? state.selection.event.idx : (delta > 0 ? -1 : evs.length);
@@ -3230,11 +5032,27 @@
         stopPlayback();
         return;
       }
-      if (!state.compiled || state.compiled.events.length === 0) return;
+      if (state.viewMode === "history") {
+        if (!state.historyLayout || state.historyLayout.filteredOps.length === 0) return;
+      } else if (!state.compiled || state.compiled.events.length === 0) {
+        return;
+      }
       state.playing = true;
       dom.btnPlay.textContent = "Pause";
       dom.btnPlay.classList.add("active");
       state.playTimer = setInterval(() => {
+        if (state.viewMode === "history") {
+          const ops = state.historyLayout ? state.historyLayout.filteredOps : [];
+          const curPos = (state.selection && state.selection.type === "op" && state.selection.op)
+            ? ops.findIndex((o) => o.idx === state.selection.op.idx)
+            : -1;
+          if (curPos >= ops.length - 1) {
+            stopPlayback();
+            return;
+          }
+          stepEvent(1);
+          return;
+        }
         const curIdx = (state.selection && state.selection.event) ? state.selection.event.idx : -1;
         if (curIdx >= state.compiled.events.length - 1) {
           stopPlayback();
@@ -3286,7 +5104,7 @@
         }
       }
 
-      if (state.compiled && x >= LAYOUT.labelWidth) {
+      if (hasActiveData() && x >= activeLabelWidth()) {
         const t = xToTime(x);
         state.hoverTimeNs = t;
         dom.cursorClock.textContent = `t = ${formatNs(Math.max(0, t))}`;
@@ -3309,14 +5127,27 @@
       dom.canvasWrap.classList.remove("dragging");
       dragState = null;
 
-      if (!wasClick || !state.compiled) return;
+      if (!wasClick || !hasActiveData()) return;
       const rect = dom.canvasWrap.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
-      const clickTime = Math.max(0, Math.min(state.compiled.durationNs, xToTime(x)));
+      const lw = activeLabelWidth();
+      const dur = activeDurationNs();
+      const clickTime = Math.max(0, Math.min(dur, xToTime(x)));
+
+      if (state.viewMode === "history") {
+        const hit = hitTest(x, y);
+        if (hit && hit.kind === "op" && hit.op) {
+          state.selection = { type: "op", op: hit.op, timestamp_ns: hit.op.invoke_ns };
+          dom.cursorClock.textContent = `t = ${formatNs(hit.op.invoke_ns)}`;
+          renderInspector();
+          requestDraw();
+        }
+        return;
+      }
 
       // Click on sticky left node label selects that node
-      if (x < LAYOUT.labelWidth && y >= LAYOUT.rulerHeight) {
+      if (x < lw && y >= LAYOUT.rulerHeight) {
         const nid = hitLifelineNode(y);
         if (nid !== null) {
           state.selection = {
@@ -3365,7 +5196,7 @@
 
       // Clicked empty space on a node lifeline -> nearest snapshot at clickTime!
       const nid = hitLifelineNode(y);
-      if (nid !== null && x >= LAYOUT.labelWidth) {
+      if (nid !== null && x >= lw) {
         state.selection = {
           type: "lifeline",
           nodeId: nid,
@@ -3385,7 +5216,7 @@
     });
 
     dom.canvasWrap.addEventListener("wheel", (e) => {
-      if (!state.compiled) return;
+      if (!hasActiveData()) return;
       e.preventDefault();
       const rect = dom.canvasWrap.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -3402,16 +5233,16 @@
         return;
       }
       const zoomFactor = e.deltaY < 0 ? 1.24 : (1 / 1.24);
-      zoomAt(zoomFactor, x >= LAYOUT.labelWidth ? x : undefined);
+      zoomAt(zoomFactor, x >= activeLabelWidth() ? x : undefined);
     }, { passive: false });
 
     // Minimap scrub/drag
     let miniDragging = false;
     function scrubMinimap(clientX) {
-      if (!state.compiled) return;
+      if (!hasActiveData()) return;
       const rect = dom.minimapWrap.getBoundingClientRect();
       const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-      centerOnTime(frac * state.compiled.durationNs);
+      centerOnTime(frac * activeDurationNs());
     }
     dom.minimapWrap.addEventListener("pointerdown", (e) => {
       miniDragging = true;
@@ -3426,6 +5257,32 @@
       miniDragging = false;
       dom.minimapWrap.releasePointerCapture(e.pointerId);
     });
+
+    // Mode tabs & WASM Chaos Lab controls
+    dom.tabLab.addEventListener("click", () => switchTab("lab"));
+    dom.tabInspector.addEventListener("click", () => switchTab("inspector"));
+    dom.btnFallbackToSamples.addEventListener("click", () => {
+      switchTab("inspector");
+      if (!hasActiveData()) loadSample("samples/figure8.json", false);
+    });
+    dom.btnRetryWasm.addEventListener("click", () => initWasmLab(false));
+    dom.btnLabRandomSeed.addEventListener("click", () => {
+      dom.labSeed.value = String(Math.floor(Math.random() * 100000));
+    });
+    dom.labDuration.addEventListener("input", () => {
+      dom.labDurationReadout.textContent = `${dom.labDuration.value}s`;
+    });
+    dom.btnLabRun.addEventListener("click", runWasmSimulation);
+    dom.btnLabStep.addEventListener("click", () => stepWasmMs(500));
+    dom.btnLabIsolate.addEventListener("click", wasmIsolateLeader);
+    dom.btnLabHeal.addEventListener("click", wasmHealAll);
+    dom.btnLabShrink.addEventListener("click", wasmShrinkFailure);
+    for (const btn of dom.killNodeBtns) {
+      btn.addEventListener("click", () => {
+        const nid = Number(btn.getAttribute("data-kill-node"));
+        wasmToggleKillNode(nid);
+      });
+    }
 
     // Toolbar & filter buttons
     dom.fileInput.addEventListener("change", (e) => {
@@ -3444,6 +5301,10 @@
     dom.btnSampleStale.addEventListener("click", () => {
       dom.sampleSelect.value = "samples/stale_leader_read.json";
       loadSample("samples/stale_leader_read.json", false);
+    });
+    dom.btnSampleLock.addEventListener("click", () => {
+      dom.sampleSelect.value = "../examples/sample_buggy_lock.jsonl";
+      loadSample("../examples/sample_buggy_lock.jsonl", false);
     });
 
     dom.btnJumpViolation.addEventListener("click", jumpToViolation);
@@ -3469,7 +5330,43 @@
       requestDraw();
     });
 
-    // Drag & Drop JSON anywhere on window
+    dom.historyFilterBar.addEventListener("click", (e) => {
+      const chip = e.target.closest(".filter-chip");
+      if (!chip) return;
+      const key = chip.getAttribute("data-hfilter");
+      if (!key || !(key in state.historyFilters)) return;
+      state.historyFilters[key] = !state.historyFilters[key];
+      chip.classList.toggle("off", !state.historyFilters[key]);
+      recomputeHistoryLayout();
+      clampView();
+      requestDraw();
+    });
+
+    dom.btnGroupKey.addEventListener("click", () => {
+      state.historyGroupBy = "key";
+      dom.btnGroupKey.classList.add("active");
+      dom.btnGroupClient.classList.remove("active");
+      recomputeHistoryLayout();
+      clampView();
+      requestDraw();
+    });
+    dom.btnGroupClient.addEventListener("click", () => {
+      state.historyGroupBy = "client";
+      dom.btnGroupClient.classList.add("active");
+      dom.btnGroupKey.classList.remove("active");
+      recomputeHistoryLayout();
+      clampView();
+      requestDraw();
+    });
+    dom.historyKeySelect.addEventListener("change", () => {
+      state.historyKeyFilter = dom.historyKeySelect.value;
+      recomputeHistoryLayout();
+      clampView();
+      renderInspector();
+      requestDraw();
+    });
+
+    // Drag & Drop JSON/JSONL anywhere on window
     let dragDepth = 0;
     window.addEventListener("dragenter", (e) => {
       e.preventDefault();
@@ -3510,30 +5407,58 @@
       requestDraw();
     });
 
+    window.addEventListener("beforeunload", disposeWasmLab);
+
     // Expose tiny read-only debug hook for automated verification without polluting UX
     window.__chaosSimViewer = {
       loadTraceObject: (obj, name = "injected.json") => {
+        switchTab("inspector");
         showNotice("");
-        loadCompiledTrace(obj, name, false);
+        loadCompiledTrace(obj, name, false, "file");
       },
-      getStats: () => state.compiled ? ({
-        source: state.sourceLabel,
-        isDemo: state.sourceIsDemo,
-        nodes: state.compiled.nodeCount,
-        clients: state.compiled.clientIds.length,
-        events: state.compiled.events.length,
-        partitions: state.compiled.partitionSegments.length,
-        rpcs: state.compiled.rpcs.length,
-        hasViolation: Boolean(state.compiled.violation),
-        hitTargets: state.hitTargets.length,
-      }) : null,
+      loadHistoryText: (text, name = "injected.jsonl") => {
+        switchTab("inspector");
+        loadTextContent(text, name);
+      },
+      switchTab,
+      loadSample,
+      getMode: () => ({ activeTab: state.activeTab, viewMode: state.viewMode, wasmStatus: state.wasmStatus }),
+      getStats: () => {
+        if (state.viewMode === "history" && state.history) {
+          return {
+            mode: "history",
+            source: state.sourceLabel,
+            isDemo: state.sourceIsDemo,
+            ops: state.history.ops.length,
+            keys: state.history.keys.length,
+            clients: state.history.clients.length,
+            indeterminate: state.history.indeterminateCount,
+            overlaps: state.history.overlapPairCount,
+            model: state.history.inferredModel,
+            hitTargets: state.hitTargets.length,
+          };
+        }
+        return state.compiled ? ({
+          mode: "trace",
+          source: state.sourceLabel,
+          isDemo: state.sourceIsDemo,
+          nodes: state.compiled.nodeCount,
+          clients: state.compiled.clientIds.length,
+          events: state.compiled.events.length,
+          partitions: state.compiled.partitionSegments.length,
+          rpcs: state.compiled.rpcs.length,
+          hasViolation: Boolean(state.compiled.violation),
+          hitTargets: state.hitTargets.length,
+        }) : null;
+      },
       jumpToViolation,
       fitView,
     };
 
-    // Boot: attempt real samples/figure8.json over HTTP, fallback cleanly on file:// or 404
+    // Boot: load pre-loaded sample trace immediately; probe optional WASM module non-blockingly.
     resizeCanvases();
     loadSample("samples/figure8.json", true);
+    initWasmLab(true);
   })();
   </script>
 </body>
