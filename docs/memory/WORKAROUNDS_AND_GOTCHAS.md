@@ -63,3 +63,10 @@
 - **Root Cause:** `Array.prototype.flat()` defaults to depth `1`, and `edit_file` replaces every matching occurrence in the file.
 - **Fix / Workaround:** Changed `children.flat()` to `children.flat(Infinity)`, switched all three `cursorClock` updates to safely read `state.selection ? state.selection.timestamp_ns : 0`, and verified zero `[object ...]` text plus zero JS console errors in a real browser.
 - **Rule for Future Agents:** **Use `flat(Infinity)` in variadic DOM builders, include unique surrounding context in `edit_file` targets, and inspect the replacement count in every `edit_file` response.**
+
+## GOTCHA-008: `T08` Ticket Spec vs Implemented `CasResult::current` Semantics
+- **Ticket / Files:** T08 (`crates/oracle/src/linearizability.rs`, `crates/raft-core/src/node.rs`)
+- **Symptom:** `specs/tickets/T08.md` line 17 specifies `CasResult { swapped: true, current: expected }`, while `crates/raft-core/src/node.rs:642-645`, its unit tests (`node.rs:1630-1635`), `sim-kernel/src/client.rs:364-366`, and `sim-kernel/tests/phase2_cluster.rs:169-174` all implement and assert `current: Some(new_value)` (post-swap value).
+- **Root Cause:** `specs/contracts.md` left `CasResult::current`'s pre- vs post-swap meaning implicit, so `T05` implemented post-swap while `T08.md` assumed pre-swap. Because post-swap hides `expected` from `result.current`, naive value-reachability pruning would also miss indeterminate writes observed solely via a swapping `CAS`'s `expected` field.
+- **Fix / Workaround:** Aligned `SingleKeyModel::apply` with the live `raft-core` contract (`current: Some(new_value)` on `swapped: true`) without expanding `T08` scope, and included `expected` of completed swapping `CAS`es in both `referenced_values` and `is_sole_writer_for_observed_value` (covered by `timed_out_put_observed_only_by_swapping_cas_expected_passes`).
+- **Rule for Future Agents:** **Always verify `KvCommand`/`KvResult` semantics against `crates/raft-core/src/node.rs` before writing oracle models, and treat a swapping `CAS`'s `expected` as an observed value.**

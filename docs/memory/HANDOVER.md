@@ -134,3 +134,14 @@
   - `node --check` on extracted inline JS: exit `0`; Node contract-schema/logic check passed against `specs/contracts.md` sample + both built-in fallback traces + empty clean trace (0 external URLs, 0 `innerHTML` calls).
   - Live browser test via `python3 -m http.server 18765` + browser subagent: zero JS console errors, verified initial Figure 8 view, `Jump to Violation` (`1.0×` → `2.9×`), node pill `N1`, switching to `Built-in: Stale Read Demo` (`Linearizability`), zoom `+`×2 / `Fit`, `Event ▶` stepping (`t = 520.0 ms`, `formatNs(0)` → `0.0 ms`), clean Pass-D label layout, and zero `[object ...]` strings. Only failed HTTP request was the expected `404` on not-yet-exported `samples/figure8.json` (handled gracefully by fallback notice).
 - **Notes for Next Ticket (`T08` / `T13`):** `chaos-cli` export (`T10`) is still `TODO`, so real `viewer/samples/figure8.json` and `viewer/samples/stale_leader_read.json` remain to be exported in `T13` (no edits needed in `viewer/index.html` once exported).
+
+## Handover — T08: Per-Key Wing & Gong Linearizability Checker
+- **Date / Model Used:** 2026-12-25 / Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/oracle/src/linearizability.rs` — `SingleKeyModel` (aligned to `raft-core` post-swap `CasResult::current`), `LinearizabilityConfig`, `check_linearizability`, `check_linearizability_with_config`, word-packed `Vec<u64>` bitset memoized DFS (`BTreeSet`), strict real-time `min_complete` enforcement, fixed-point `referenced_values` pruning of dead indeterminate writes, causal-witness-preserving greedy counterexample minimization, and 8 unit tests
+  - `crates/oracle/src/lib.rs` — exported `linearizability` module and public API re-exports
+- **Decisions & Gotchas Logged:** `ADR-013`, `GOTCHA-008`
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`oracle`: 16 passed in `1.03s`, `raft-core`: 17 passed, `sim-kernel` unit: 10 passed in `0.66s`, `phase2_cluster`: 1 passed in `27.35s`, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
+- **Notes for Next Ticket (`T09`):** `oracle::check_linearizability(&outcome.history)` plugs directly into `T09`'s predicate combining white-box (`OracleObserver`) and black-box linearizability checks over `SimOutcome::scheduled_faults` / `disabled_faults`.
