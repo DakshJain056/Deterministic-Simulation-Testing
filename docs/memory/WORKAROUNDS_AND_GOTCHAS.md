@@ -42,3 +42,10 @@
 - **Root Cause:** The locked `Effect::Persist { state: PersistentState }` contract clones the entire `Vec<LogEntry>` (including heap `String`s) on every write across all 5 nodes, making a 10,000-entry run do ~50M entry clones in debug mode.
 - **Fix / Workaround:** Accepted the locked contract for `T05` so `gate_ticket.sh` stays green with zero contract churn. Future high-throughput fuzzing (`T10`, `T13`) should run in `--release` or keep per-seed logs short (hundreds of ops).
 - **Rule for Future Agents:** **Expect `./scripts/gate_ticket.sh` to take ~70s in debug mode due to `phase2_10k_ops_and_failover`, and run multi-seed fuzzing/benchmarks in `--release` (or mark slow tests carefully only if explicitly agreed).**
+
+## GOTCHA-005: `timer_id` Reuse Across Node Crash & Restart
+- **Ticket / Files:** T06 (`crates/sim-kernel/src/runner.rs`)
+- **Symptom:** A freshly restarted `RaftNode` starts with `next_timer_id = 1`, so an obsolete `TimerFired { timer_id: 1 }` scheduled before the crash would match the restarted node's active timer (`GOTCHA-001` alone only guards within one process lifetime).
+- **Root Cause:** `EventQueue` retains stale `TimerFired` events across `CrashNode` / `RestartNode`, and `RaftNode::new` resets its internal `next_timer_id` counter to `1`.
+- **Fix / Workaround:** Track a monotonic `node_epoch: Vec<u64>` in `SimRunner`, increment it on every `CrashNode`, stamp `TimerFired` payloads with `timer_epoch: Some(epoch)`, and drop mismatches before calling `RaftNode::step`.
+- **Rule for Future Agents:** **Whenever recreating a `RaftNode` on restart inside a simulator, gate queued `TimerFired` events by a monotonic crash/restart epoch (not `timer_id` alone).**

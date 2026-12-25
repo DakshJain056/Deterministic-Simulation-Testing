@@ -97,3 +97,16 @@
 - **Verification Output:**
   - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 17 passed, `sim-kernel` unit: 8 passed, `phase2_cluster`: 1 passed in `71.45s`, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
 - **Notes for Next Ticket (`T06`):** Phase 2 (`raft-core`) is complete with all 5 bugs wired (`figure8`, `stale_leader_read`, `missing_fsync_vote`, `missing_term_guard`, `unordered_commit`). Keep per-seed op counts reasonable in debug fuzzing (`GOTCHA-004`) and note that `phase2_cluster.rs` provides a working reference loop wiring `EventQueue` + `VirtualNetwork` + `VirtualDisk` + `RaftNode`.
+
+## Handover — T06: Chaos Nemesis Profiles & Closed-Loop Client Workload
+- **Date / Model Used:** 2026-12-25 / Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/sim-kernel/src/chaos.rs` — `ChaosProfile` (`Clean`, `FlakyWan`, `PartitionStorm`, `CrashRecovery`, `Apocalypse`), `ChaosAction`, `ScheduledFault`, and pre-generated `fault_id`-indexed schedules supporting `disabled_faults`
+  - `crates/sim-kernel/src/client.rs` — closed-loop `ClientWorkload` over `k0..k3`, `ClientOpEvent`, `NotLeader` redirect with 50 ms backoff and fresh `req_id`, indeterminate timeouts (`complete_ns: None`, `result: None`), and summary formatters
+  - `crates/sim-kernel/src/runner.rs` — `SimConfig`, `SimObserver`, `SimOutcome`, `run_simulation` / `run_simulation_with_observer`, `node_epoch` timer fencing, 10s heal-and-converge liveness check, and 2 unit/smoke tests
+  - `crates/sim-kernel/src/lib.rs` — exported `chaos`, `client`, and `runner` modules and re-exports
+- **Decisions & Gotchas Logged:** `ADR-010`, `GOTCHA-005`
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 17 passed, `sim-kernel` unit: 10 passed in `1.22s`, `phase2_cluster`: 1 passed in `80.88s`, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
+- **Notes for Next Ticket (`T07`):** Implement `WhiteBoxOracle` and `TraceRecorder` in `crates/oracle`, hooking them into `sim_kernel::SimObserver` via `run_simulation_with_observer`. `SimOutcome::scheduled_faults` exposes every `fault_id` for `T09`.
