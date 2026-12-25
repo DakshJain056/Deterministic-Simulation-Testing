@@ -2,13 +2,20 @@
 //! Zero I/O, zero threads, zero wall-clock time.
 
 pub mod bugs;
+pub mod node;
 pub mod rpc;
+pub mod state;
 pub mod trace_schema;
 
 pub use bugs::BugConfig;
+pub use node::RaftNode;
 pub use rpc::{
     Effect, Input, KvCommand, KvResult, LogEntry, LogIndex, NodeId, NodeSnapshot, OpRecord,
     PersistentState, RaftRpc, Role, Term, TimerKind,
+};
+pub use state::{
+    RaftLog, SplitMix64, ELECTION_TIMEOUT_MAX_NS, ELECTION_TIMEOUT_MIN_NS, HEARTBEAT_INTERVAL_NS,
+    SNAPSHOT_LOG_TAIL_LEN,
 };
 pub use trace_schema::{TraceEvent, TraceEventKind, TraceFile, TraceMetadata, ViolationReport};
 

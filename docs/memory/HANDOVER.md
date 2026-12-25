@@ -64,3 +64,15 @@
 - **Verification Output:**
   - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 4 passed, `sim-kernel`: 8 passed, 0 failed; 1 benign `clippy.toml:13` warning on `rand::rng`, 0 code warnings)
 - **Notes for Next Ticket (`T03`):** Phase 1 (`sim-kernel` primitives) is complete. `VirtualDisk::persist()` writes only to `pending`, so emitting `Effect::Persist` without `Effect::Fsync` (for `missing_fsync_vote`) will lose `voted_for` on `crash()`. `VirtualNetwork::blocked_links_vec()` yields deterministic sorted links matching `TraceEventKind::PartitionChange`.
+
+## Handover — T03: Raft State, Persistence & Leader Election
+- **Date / Model Used:** 2026-12-25 / Hydrogen
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/raft-core/src/state.rs` — 1-based `RaftLog` helpers (`last_log_index`, `last_log_term`, `term_at`, `entry_at`, `truncate_from`, `push`, `slice_from`, `is_log_up_to_date`, `tail`), timing constants, and `SplitMix64`
+  - `crates/raft-core/src/node.rs` — `RaftNode` state machine, stale-timer guard (`GOTCHA-001`), leader election, `RequestVote`/step-down, `missing_fsync_vote` (Bug 3), `missing_term_guard` (Bug 4), and 7 unit tests
+  - `crates/raft-core/src/lib.rs` — exported `state` and `node` modules and re-exports
+- **Decisions & Gotchas Logged:** `ADR-007` (note: avoided Clippy `manual_div_ceil` via `let cluster_size = self.peers.len() + 1; cluster_size / 2 + 1`)
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 11 passed, `sim-kernel`: 8 passed, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
+- **Notes for Next Ticket (`T04`):** `RaftNode::handle_append_entries` currently handles term-guard / Bug 4 and heartbeats. Extend it in `node.rs` (or a new `replication.rs` helper) with `prev_log_index`/`prev_log_term` matching, conflict backtracking hints, `unordered_commit` (Bug 5), `figure8` (Bug 1), strict commit advancement, and state-machine entry application hook (completed in `T05`). Preserve `reply_term = rpc_term` when `is_stale_bug` is true (`ADR-007`).

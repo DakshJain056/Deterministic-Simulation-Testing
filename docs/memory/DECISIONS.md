@@ -63,3 +63,11 @@
 - **Decision:** Model `VirtualNetwork::blocked_links` as `BTreeSet<(NodeId, NodeId)>` (never undirected pairs), clamp probabilities to `[0.0, 1.0]`, add `[max, 4*max]` jitter on reordered packets, and sample duplicate delays independently. In `VirtualDisk::fsync()`, use `self.pending.take()` so repeated `fsync()` calls with no pending write leave `durable` intact.
 - **Alternatives Considered:** Undirected partition sets (cannot express one-way asymmetric links) and unconditionally overwriting `self.durable = self.pending.take()` (would wipe durable state on a spurious `fsync()`).
 - **Consequences / Notes for Later Agents:** `partition_isolate` and `partition_split` insert both directions explicitly, while `block_directed` inserts only `(from, to)`. `VirtualDisk::persist` replaces `pending` cleanly as a full `PersistentState` snapshot matching `Effect::Persist`.
+
+## ADR-007: Zero-Dependency `SplitMix64` & Bug 3/4 Reply Semantics in `raft-core`
+- **Date / Ticket:** 2026-12-25 / T03
+- **Status:** Accepted
+- **Context:** `raft-core` needs deterministic randomized election timeouts (150–300 ms) without adding external RNG crates or violating Sans-IO rules. Bugs 3 (`missing_fsync_vote`) and 4 (`missing_term_guard`) must be reliably observable by simulation oracles instead of accidentally neutralized by extra `Fsync`s or term echoes.
+- **Decision:** Embed a tiny `SplitMix64` PRNG in `crates/raft-core/src/state.rs`, mixed with `node_id * 0x9E37_79B9_7F4A_7C15` so peers given a shared seed diverge. When `RequestVote` both advances term and grants a vote, emit a single `Effect::Persist` and skip `Effect::Fsync` if `bugs.missing_fsync_vote` is true. When `bugs.missing_term_guard` accepts a stale-term `AppendEntries`, reply with `term = rpc_term` (not `self.current_term`) and `success = true` without lowering `self.current_term`.
+- **Alternatives Considered:** Adding `rand_chacha` to `raft-core` (rejected to keep `raft-core` minimal: only `serde`), or echoing `self.current_term` on Bug 4 replies (rejected because the stale leader would immediately step down and mask the bug).
+- **Consequences / Notes for Later Agents:** T04 must preserve `reply_term = if is_stale_bug { term } else { self.current_term }` when extending `handle_append_entries` with full log replication and conflict backtracking.

@@ -1,0 +1,796 @@
+//! Pure Sans-IO Raft node state machine (`Input -> Vec<Effect>`).
+//!
+//! Ticket T03 implements state management, 1-based log access, stale-timer guards,
+//! leader election (`RequestVote` / `RequestVoteReply`), term step-down, and the
+//! `missing_fsync_vote` (Bug 3) and `missing_term_guard` (Bug 4) toggles.
+
+use crate::bugs::BugConfig;
+use crate::rpc::{
+    Effect, Input, KvCommand, KvResult, LogIndex, NodeId, NodeSnapshot, PersistentState, RaftRpc,
+    Role, Term, TimerKind,
+};
+use crate::state::{
+    RaftLog, SplitMix64, ELECTION_TIMEOUT_MAX_NS, ELECTION_TIMEOUT_MIN_NS, HEARTBEAT_INTERVAL_NS,
+    SNAPSHOT_LOG_TAIL_LEN,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Deterministic Sans-IO Raft consensus node with zero I/O, threads, or wall-clock access.
+#[derive(Debug, Clone)]
+pub struct RaftNode {
+    pub id: NodeId,
+    /// Sorted, deduplicated list of peer node IDs (excluding `self.id`).
+    pub peers: Vec<NodeId>,
+    pub bugs: BugConfig,
+    pub role: Role,
+    pub current_term: Term,
+    pub voted_for: Option<NodeId>,
+    pub log: RaftLog,
+    pub commit_index: LogIndex,
+    pub last_applied: LogIndex,
+    pub leader_id: Option<NodeId>,
+    /// Leader replication cursor per peer (initialized to `last_log_index + 1`).
+    pub next_index: BTreeMap<NodeId, LogIndex>,
+    /// Highest log index known replicated on each peer.
+    pub match_index: BTreeMap<NodeId, LogIndex>,
+    /// Votes granted in the current candidate term.
+    pub votes_received: BTreeSet<NodeId>,
+    /// Materialized KV state machine (populated starting in T05).
+    pub kv: BTreeMap<String, String>,
+    next_timer_id: u64,
+    active_election_timer: Option<u64>,
+    active_heartbeat_timer: Option<u64>,
+    rng: SplitMix64,
+}
+
+impl RaftNode {
+    /// Creates a Raft node initialized from durable `persisted` state and a deterministic `seed`.
+    pub fn new(
+        id: NodeId,
+        mut peers: Vec<NodeId>,
+        persisted: PersistentState,
+        bugs: BugConfig,
+        seed: u64,
+    ) -> Self {
+        peers.retain(|&p| p != id);
+        peers.sort_unstable();
+        peers.dedup();
+
+        // Mix node ID into the seed so nodes initialized with a shared cluster seed diverge.
+        let mixed_seed = seed ^ u64::from(id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+        Self {
+            id,
+            peers,
+            bugs,
+            role: Role::Follower,
+            current_term: persisted.current_term,
+            voted_for: persisted.voted_for,
+            log: RaftLog::new(persisted.log),
+            commit_index: 0,
+            last_applied: 0,
+            leader_id: None,
+            next_index: BTreeMap::new(),
+            match_index: BTreeMap::new(),
+            votes_received: BTreeSet::new(),
+            kv: BTreeMap::new(),
+            next_timer_id: 1,
+            active_election_timer: None,
+            active_heartbeat_timer: None,
+            rng: SplitMix64::new(mixed_seed),
+        }
+    }
+
+    /// Schedules the node's initial election timer upon boot or restart.
+    pub fn start(&mut self) -> Vec<Effect> {
+        let mut out = Vec::new();
+        self.reset_election_timer(&mut out);
+        out
+    }
+
+    /// Returns the strict majority quorum size for this cluster.
+    pub fn quorum_size(&self) -> usize {
+        let cluster_size = self.peers.len() + 1;
+        cluster_size / 2 + 1
+    }
+
+    /// Captures the current durable state (`current_term`, `voted_for`, `log`).
+    pub fn persistent_state(&self) -> PersistentState {
+        PersistentState {
+            current_term: self.current_term,
+            voted_for: self.voted_for,
+            log: self.log.to_vec(),
+        }
+    }
+
+    /// Captures a read-only inspection snapshot for white-box oracles and trace export.
+    pub fn snapshot(&self) -> NodeSnapshot {
+        NodeSnapshot {
+            id: self.id,
+            role: self.role,
+            current_term: self.current_term,
+            voted_for: self.voted_for,
+            commit_index: self.commit_index,
+            last_applied: self.last_applied,
+            log_len: self.log.len(),
+            log_tail: self.log.tail(SNAPSHOT_LOG_TAIL_LEN),
+            kv: self.kv.clone(),
+        }
+    }
+
+    /// Processes a single external event and returns all side effects for the runtime to execute.
+    pub fn step(&mut self, input: Input) -> Vec<Effect> {
+        let mut out = Vec::new();
+        match input {
+            Input::TimerFired { timer_id, kind } => self.handle_timer_fired(timer_id, kind, &mut out),
+            Input::Message { from, rpc } => self.handle_message(from, rpc, &mut out),
+            Input::ClientRequest {
+                req_id,
+                client_id,
+                cmd,
+            } => self.handle_client_request(req_id, client_id, cmd, &mut out),
+        }
+        out
+    }
+
+    fn handle_timer_fired(&mut self, timer_id: u64, kind: TimerKind, out: &mut Vec<Effect>) {
+        // GOTCHA-001: Always validate timer_id before mutating any Raft state.
+        match kind {
+            TimerKind::Election => {
+                if self.active_election_timer != Some(timer_id) {
+                    return;
+                }
+                self.active_election_timer = None;
+                if self.role != Role::Leader {
+                    self.start_election(out);
+                }
+            }
+            TimerKind::Heartbeat => {
+                if self.active_heartbeat_timer != Some(timer_id) {
+                    return;
+                }
+                self.active_heartbeat_timer = None;
+                if self.role == Role::Leader {
+                    self.broadcast_heartbeats(out);
+                    self.schedule_heartbeat_timer(out);
+                }
+            }
+        }
+    }
+
+    fn handle_message(&mut self, from: NodeId, rpc: RaftRpc, out: &mut Vec<Effect>) {
+        match rpc {
+            RaftRpc::RequestVote {
+                term,
+                candidate_id,
+                last_log_index,
+                last_log_term,
+            } => self.handle_request_vote(from, term, candidate_id, last_log_index, last_log_term, out),
+            RaftRpc::RequestVoteReply { term, vote_granted } => {
+                self.handle_request_vote_reply(from, term, vote_granted, out);
+            }
+            RaftRpc::AppendEntries {
+                term,
+                leader_id,
+                prev_log_index,
+                prev_log_term,
+                entries: _,
+                leader_commit: _,
+                read_round,
+            } => self.handle_append_entries(from, term, leader_id, prev_log_index, prev_log_term, read_round, out),
+            RaftRpc::AppendEntriesReply { term, .. } => {
+                if term > self.current_term {
+                    self.step_down(term, out);
+                    self.emit_persist(out, true);
+                }
+            }
+        }
+    }
+
+    fn start_election(&mut self, out: &mut Vec<Effect>) {
+        self.role = Role::Candidate;
+        self.current_term += 1;
+        self.voted_for = Some(self.id);
+        self.leader_id = None;
+        self.votes_received.clear();
+        self.votes_received.insert(self.id);
+        self.active_heartbeat_timer = None;
+
+        // Bug 3: skip fsync after persisting self-vote when missing_fsync_vote is enabled.
+        self.emit_persist(out, !self.bugs.missing_fsync_vote);
+        self.reset_election_timer(out);
+
+        let last_log_index = self.log.last_log_index();
+        let last_log_term = self.log.last_log_term();
+        for &peer in &self.peers {
+            out.push(Effect::Send {
+                to: peer,
+                rpc: RaftRpc::RequestVote {
+                    term: self.current_term,
+                    candidate_id: self.id,
+                    last_log_index,
+                    last_log_term,
+                },
+            });
+        }
+
+        if self.votes_received.len() >= self.quorum_size() {
+            self.become_leader(out);
+        }
+    }
+
+    fn handle_request_vote(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        candidate_id: NodeId,
+        last_log_index: LogIndex,
+        last_log_term: Term,
+        out: &mut Vec<Effect>,
+    ) {
+        if term < self.current_term {
+            out.push(Effect::Send {
+                to: from,
+                rpc: RaftRpc::RequestVoteReply {
+                    term: self.current_term,
+                    vote_granted: false,
+                },
+            });
+            return;
+        }
+
+        let mut term_changed = false;
+        if term > self.current_term {
+            self.step_down(term, out);
+            term_changed = true;
+        }
+
+        let can_vote = self.voted_for.is_none() || self.voted_for == Some(candidate_id);
+        let up_to_date = self.log.is_log_up_to_date(last_log_index, last_log_term);
+
+        if can_vote && up_to_date {
+            self.voted_for = Some(candidate_id);
+            // Emit Persist (+ Fsync unless Bug 3 is enabled) BEFORE replying vote_granted = true.
+            self.emit_persist(out, !self.bugs.missing_fsync_vote);
+            self.reset_election_timer(out);
+            out.push(Effect::Send {
+                to: from,
+                rpc: RaftRpc::RequestVoteReply {
+                    term: self.current_term,
+                    vote_granted: true,
+                },
+            });
+        } else {
+            if term_changed {
+                self.emit_persist(out, true);
+            }
+            out.push(Effect::Send {
+                to: from,
+                rpc: RaftRpc::RequestVoteReply {
+                    term: self.current_term,
+                    vote_granted: false,
+                },
+            });
+        }
+    }
+
+    fn handle_request_vote_reply(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        vote_granted: bool,
+        out: &mut Vec<Effect>,
+    ) {
+        if term > self.current_term {
+            self.step_down(term, out);
+            self.emit_persist(out, true);
+            return;
+        }
+        if self.role != Role::Candidate || term < self.current_term {
+            return;
+        }
+        if vote_granted {
+            self.votes_received.insert(from);
+            if self.votes_received.len() >= self.quorum_size() {
+                self.become_leader(out);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_append_entries(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        leader_id: NodeId,
+        prev_log_index: LogIndex,
+        _prev_log_term: Term,
+        read_round: u64,
+        out: &mut Vec<Effect>,
+    ) {
+        // Bug 4: accept stale-term AppendEntries instead of rejecting when missing_term_guard is true.
+        if term < self.current_term && !self.bugs.missing_term_guard {
+            out.push(Effect::Send {
+                to: from,
+                rpc: RaftRpc::AppendEntriesReply {
+                    term: self.current_term,
+                    success: false,
+                    match_index: 0,
+                    conflict_term: None,
+                    conflict_index: self.log.last_log_index() + 1,
+                    read_round,
+                },
+            });
+            return;
+        }
+
+        let is_stale_bug = term < self.current_term && self.bugs.missing_term_guard;
+        if term > self.current_term {
+            self.step_down(term, out);
+            self.emit_persist(out, true);
+        } else if self.role != Role::Follower {
+            self.role = Role::Follower;
+            self.votes_received.clear();
+            self.active_heartbeat_timer = None;
+        }
+
+        self.leader_id = Some(leader_id);
+        self.reset_election_timer(out);
+
+        let reply_term = if is_stale_bug { term } else { self.current_term };
+        out.push(Effect::Send {
+            to: from,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: reply_term,
+                success: true,
+                match_index: prev_log_index,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round,
+            },
+        });
+    }
+
+    fn handle_client_request(
+        &mut self,
+        req_id: u64,
+        client_id: u64,
+        _cmd: KvCommand,
+        out: &mut Vec<Effect>,
+    ) {
+        let result = if self.role != Role::Leader {
+            KvResult::NotLeader {
+                leader_hint: self.leader_id,
+            }
+        } else {
+            KvResult::Error("log replication not yet wired (T04/T05)".into())
+        };
+        out.push(Effect::ClientReply {
+            req_id,
+            client_id,
+            result,
+        });
+    }
+
+    fn become_leader(&mut self, out: &mut Vec<Effect>) {
+        self.role = Role::Leader;
+        self.leader_id = Some(self.id);
+        self.active_election_timer = None;
+        self.next_index.clear();
+        self.match_index.clear();
+
+        let next_idx = self.log.last_log_index() + 1;
+        for &peer in &self.peers {
+            self.next_index.insert(peer, next_idx);
+            self.match_index.insert(peer, 0);
+        }
+
+        self.broadcast_heartbeats(out);
+        self.schedule_heartbeat_timer(out);
+    }
+
+    fn broadcast_heartbeats(&self, out: &mut Vec<Effect>) {
+        for &peer in &self.peers {
+            let next_idx = self.next_index.get(&peer).copied().unwrap_or(1);
+            let prev_log_index = next_idx.saturating_sub(1);
+            let prev_log_term = self.log.term_at(prev_log_index).unwrap_or(0);
+            out.push(Effect::Send {
+                to: peer,
+                rpc: RaftRpc::AppendEntries {
+                    term: self.current_term,
+                    leader_id: self.id,
+                    prev_log_index,
+                    prev_log_term,
+                    entries: Vec::new(),
+                    leader_commit: self.commit_index,
+                    read_round: 0,
+                },
+            });
+        }
+    }
+
+    fn step_down(&mut self, new_term: Term, out: &mut Vec<Effect>) {
+        self.current_term = new_term;
+        self.voted_for = None;
+        self.role = Role::Follower;
+        self.leader_id = None;
+        self.votes_received.clear();
+        self.active_heartbeat_timer = None;
+        self.reset_election_timer(out);
+    }
+
+    fn reset_election_timer(&mut self, out: &mut Vec<Effect>) {
+        let timer_id = self.alloc_timer_id();
+        self.active_election_timer = Some(timer_id);
+        let delay_ns = self
+            .rng
+            .gen_range_u64(ELECTION_TIMEOUT_MIN_NS, ELECTION_TIMEOUT_MAX_NS);
+        out.push(Effect::SetTimer {
+            timer_id,
+            kind: TimerKind::Election,
+            delay_ns,
+        });
+    }
+
+    fn schedule_heartbeat_timer(&mut self, out: &mut Vec<Effect>) {
+        let timer_id = self.alloc_timer_id();
+        self.active_heartbeat_timer = Some(timer_id);
+        out.push(Effect::SetTimer {
+            timer_id,
+            kind: TimerKind::Heartbeat,
+            delay_ns: HEARTBEAT_INTERVAL_NS,
+        });
+    }
+
+    fn alloc_timer_id(&mut self) -> u64 {
+        let id = self.next_timer_id;
+        self.next_timer_id += 1;
+        id
+    }
+
+    fn emit_persist(&self, out: &mut Vec<Effect>, include_fsync: bool) {
+        out.push(Effect::Persist {
+            state: self.persistent_state(),
+        });
+        if include_fsync {
+            out.push(Effect::Fsync);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::LogEntry;
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    #[derive(Debug, Clone)]
+    struct TestEvent {
+        ts: u64,
+        seq: u64,
+        node: NodeId,
+        input: Input,
+    }
+
+    impl PartialEq for TestEvent {
+        fn eq(&self, other: &Self) -> bool {
+            (self.ts, self.seq) == (other.ts, other.seq)
+        }
+    }
+    impl Eq for TestEvent {}
+    impl PartialOrd for TestEvent {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for TestEvent {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            (self.ts, self.seq).cmp(&(other.ts, other.seq))
+        }
+    }
+
+    fn empty_state() -> PersistentState {
+        PersistentState {
+            current_term: 0,
+            voted_for: None,
+            log: Vec::new(),
+        }
+    }
+
+    fn make_entry(index: LogIndex, term: Term) -> LogEntry {
+        LogEntry {
+            index,
+            term,
+            req_id: index,
+            client_id: 1,
+            cmd: KvCommand::Put {
+                key: "k0".into(),
+                value: format!("v{index}"),
+            },
+        }
+    }
+
+    fn run_cluster_until_ms(
+        seed: u64,
+        duration_ms: u64,
+        drop_votes_first_round: bool,
+    ) -> Vec<RaftNode> {
+        let all_ids: Vec<NodeId> = (0..5).collect();
+        let mut nodes: Vec<RaftNode> = all_ids
+            .iter()
+            .map(|&id| RaftNode::new(id, all_ids.clone(), empty_state(), BugConfig::default(), seed))
+            .collect();
+        let mut heap: BinaryHeap<Reverse<TestEvent>> = BinaryHeap::new();
+        let mut seq = 0u64;
+        let mut push_ev = |ts: u64, node: NodeId, input: Input, heap: &mut BinaryHeap<Reverse<TestEvent>>| {
+            heap.push(Reverse(TestEvent { ts, seq, node, input }));
+            seq += 1;
+        };
+
+        for node in &mut nodes {
+            let effects = node.start();
+            for eff in effects {
+                if let Effect::SetTimer {
+                    timer_id,
+                    kind,
+                    delay_ns,
+                } = eff
+                {
+                    push_ev(delay_ns, node.id, Input::TimerFired { timer_id, kind }, &mut heap);
+                }
+            }
+        }
+
+        let end_ns = duration_ms * 1_000_000;
+        while let Some(Reverse(ev)) = heap.pop() {
+            if ev.ts > end_ns {
+                break;
+            }
+            let from = ev.node;
+            let effects = nodes[from as usize].step(ev.input);
+            for eff in effects {
+                match eff {
+                    Effect::SetTimer {
+                        timer_id,
+                        kind,
+                        delay_ns,
+                    } => {
+                        push_ev(ev.ts + delay_ns, from, Input::TimerFired { timer_id, kind }, &mut heap);
+                    }
+                    Effect::Send { to, rpc } => {
+                        if drop_votes_first_round {
+                            if let RaftRpc::RequestVoteReply { term: 1, .. } = rpc {
+                                continue;
+                            }
+                        }
+                        push_ev(ev.ts + 5_000_000, to, Input::Message { from, rpc }, &mut heap);
+                    }
+                    Effect::Persist { .. } | Effect::Fsync | Effect::ClientReply { .. } => {}
+                }
+            }
+        }
+        nodes
+    }
+
+    #[test]
+    fn raft_log_one_based_sentinel_truncation_and_up_to_date() {
+        let mut log = RaftLog::new(Vec::new());
+        assert_eq!(log.last_log_index(), 0);
+        assert_eq!(log.last_log_term(), 0);
+        assert_eq!(log.term_at(0), Some(0));
+        assert_eq!(log.entry_at(0), None);
+        assert_eq!(log.term_at(1), None);
+
+        log.push(make_entry(1, 1));
+        log.push(make_entry(2, 2));
+        log.push(make_entry(3, 2));
+        assert_eq!(log.last_log_index(), 3);
+        assert_eq!(log.last_log_term(), 2);
+        assert_eq!(log.term_at(1), Some(1));
+        assert_eq!(log.slice_from(2).len(), 2);
+
+        // Higher term beats longer lower-term log; equal term compares index.
+        assert!(log.is_log_up_to_date(1, 3));
+        assert!(!log.is_log_up_to_date(10, 1));
+        assert!(!log.is_log_up_to_date(2, 2));
+        assert!(log.is_log_up_to_date(3, 2));
+
+        log.truncate_from(2);
+        assert_eq!(log.last_log_index(), 1);
+        assert_eq!(log.last_log_term(), 1);
+        log.truncate_from(0);
+        assert!(log.is_empty());
+        assert_eq!(log.term_at(0), Some(0));
+    }
+
+    #[test]
+    fn five_nodes_elect_exactly_one_leader() {
+        let nodes = run_cluster_until_ms(42, 600, false);
+        let leaders: Vec<NodeId> = nodes
+            .iter()
+            .filter(|n| n.role == Role::Leader)
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(leaders.len(), 1, "expected exactly 1 leader, got {leaders:?}");
+    }
+
+    #[test]
+    fn split_vote_triggers_new_term_and_elects_leader() {
+        let nodes = run_cluster_until_ms(7, 900, true);
+        let leaders: Vec<&RaftNode> = nodes.iter().filter(|n| n.role == Role::Leader).collect();
+        assert_eq!(leaders.len(), 1);
+        assert!(leaders[0].current_term >= 2, "leader must advance past split-vote term 1");
+    }
+
+    #[test]
+    fn stale_timer_id_is_ignored() {
+        let mut node = RaftNode::new(0, vec![0, 1, 2, 3, 4], empty_state(), BugConfig::default(), 1);
+        let start_effects = node.start();
+        let first_timer = match start_effects[0] {
+            Effect::SetTimer {
+                timer_id,
+                kind: TimerKind::Election,
+                ..
+            } => timer_id,
+            _ => panic!("expected initial election SetTimer"),
+        };
+
+        // Receiving a valid heartbeat resets active_election_timer.
+        let _ = node.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::AppendEntries {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: Vec::new(),
+                leader_commit: 0,
+                read_round: 0,
+            },
+        });
+
+        let effects = node.step(Input::TimerFired {
+            timer_id: first_timer,
+            kind: TimerKind::Election,
+        });
+        assert!(effects.is_empty(), "stale election timer must be dropped");
+        assert_eq!(node.role, Role::Follower);
+        assert_eq!(node.current_term, 1);
+    }
+
+    #[test]
+    fn candidate_with_behind_log_is_denied_vote() {
+        let persisted = PersistentState {
+            current_term: 2,
+            voted_for: None,
+            log: vec![make_entry(1, 1), make_entry(2, 2)],
+        };
+        let mut node = RaftNode::new(0, vec![0, 1, 2], persisted, BugConfig::default(), 5);
+        let effects = node.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::RequestVote {
+                term: 3,
+                candidate_id: 1,
+                last_log_index: 5,
+                last_log_term: 1, // lower term despite longer log
+            },
+        });
+        assert!(effects.contains(&Effect::Fsync));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Send {
+                to: 1,
+                rpc: RaftRpc::RequestVoteReply {
+                    term: 3,
+                    vote_granted: false
+                }
+            }
+        )));
+    }
+
+    #[test]
+    fn missing_fsync_vote_omits_fsync_and_normal_mode_persists_before_reply() {
+        // Normal mode emits Persist, Fsync, then RequestVoteReply(true).
+        let mut safe = RaftNode::new(0, vec![0, 1, 2], empty_state(), BugConfig::default(), 11);
+        let safe_eff = safe.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::RequestVote {
+                term: 1,
+                candidate_id: 1,
+                last_log_index: 0,
+                last_log_term: 0,
+            },
+        });
+        let p_idx = safe_eff.iter().position(|e| matches!(e, Effect::Persist { .. })).unwrap();
+        let f_idx = safe_eff.iter().position(|e| matches!(e, Effect::Fsync)).unwrap();
+        let r_idx = safe_eff
+            .iter()
+            .position(|e| matches!(e, Effect::Send { rpc: RaftRpc::RequestVoteReply { vote_granted: true, .. }, .. }))
+            .unwrap();
+        assert!(p_idx < f_idx && f_idx < r_idx);
+
+        // Bug 3 omits Effect::Fsync on both RequestVote grant and election start.
+        let bugs = BugConfig {
+            missing_fsync_vote: true,
+            ..BugConfig::default()
+        };
+        let mut buggy = RaftNode::new(0, vec![0, 1, 2], empty_state(), bugs, 11);
+        let vote_eff = buggy.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::RequestVote {
+                term: 1,
+                candidate_id: 1,
+                last_log_index: 0,
+                last_log_term: 0,
+            },
+        });
+        assert!(vote_eff.iter().any(|e| matches!(e, Effect::Persist { .. })));
+        assert!(!vote_eff.iter().any(|e| matches!(e, Effect::Fsync)));
+
+        let start_eff = buggy.start();
+        let timer_id = match start_eff[0] {
+            Effect::SetTimer { timer_id, .. } => timer_id,
+            _ => panic!("expected timer"),
+        };
+        let elect_eff = buggy.step(Input::TimerFired {
+            timer_id,
+            kind: TimerKind::Election,
+        });
+        assert!(elect_eff.iter().any(|e| matches!(e, Effect::Persist { .. })));
+        assert!(!elect_eff.iter().any(|e| matches!(e, Effect::Fsync)));
+    }
+
+    #[test]
+    fn missing_term_guard_accepts_stale_append_entries() {
+        let persisted = PersistentState {
+            current_term: 5,
+            voted_for: None,
+            log: Vec::new(),
+        };
+        let stale_ae = Input::Message {
+            from: 1,
+            rpc: RaftRpc::AppendEntries {
+                term: 2,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: Vec::new(),
+                leader_commit: 0,
+                read_round: 0,
+            },
+        };
+
+        let mut safe = RaftNode::new(0, vec![0, 1, 2], persisted.clone(), BugConfig::default(), 3);
+        let safe_eff = safe.step(stale_ae.clone());
+        assert!(safe_eff.iter().any(|e| matches!(
+            e,
+            Effect::Send {
+                rpc: RaftRpc::AppendEntriesReply {
+                    term: 5,
+                    success: false,
+                    ..
+                },
+                ..
+            }
+        )));
+
+        let bugs = BugConfig {
+            missing_term_guard: true,
+            ..BugConfig::default()
+        };
+        let mut buggy = RaftNode::new(0, vec![0, 1, 2], persisted, bugs, 3);
+        let buggy_eff = buggy.step(stale_ae);
+        assert!(buggy_eff.iter().any(|e| matches!(
+            e,
+            Effect::Send {
+                rpc: RaftRpc::AppendEntriesReply {
+                    term: 2,
+                    success: true,
+                    ..
+                },
+                ..
+            }
+        )));
+    }
+}
