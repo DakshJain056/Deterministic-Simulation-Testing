@@ -9,7 +9,7 @@
 | `T02` | Phase 1 | `sim-kernel` | Helium | DONE | Directed asymmetric network + durable/volatile disk (8 tests in `sim-kernel`) |
 | `T03` | Phase 2 | `raft-core` | Hydrogen | DONE | Raft state, election, persist-before-reply, Bugs 3 & 4 (11 tests in `raft-core`) |
 | `T04` | Phase 2 | `raft-core` | Hydrogen | DONE | Log replication, fast-backtrack, strict commit, Bugs 1, 4 & 5 (15 tests) |
-| `T05` | Phase 2 | `raft-core` | Hydrogen | TODO | KV state machine (`Put`/`Get`/`CAS`) + `ReadIndex` + 10k-op test |
+| `T05` | Phase 2 | `raft-core` / `sim-kernel` | Hydrogen | DONE | KV SM + `ReadIndex` + Bug 2 + 10k-op failover gate (17 + 8 + 1 passed) |
 | `T06` | Phase 3 | `sim-kernel` | Helium | TODO | 4 chaos profiles + heal window + small-keyspace client workload |
 | `T07` | Phase 4 | `oracle` | Helium | TODO | White-box invariants after every event + Blake3 + JSON trace |
 | `T08` | Phase 4 | `oracle` | Hydrogen | TODO | Per-key Wing & Gong linearizability checker + counterexamples |

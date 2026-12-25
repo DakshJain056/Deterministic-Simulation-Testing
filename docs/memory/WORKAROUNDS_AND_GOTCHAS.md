@@ -35,3 +35,10 @@
 - **Root Cause:** The workspace uses `rand = "0.8"`, where `rand::rng` is a module (`rand::rng()` replaced `thread_rng()` in `rand 0.9`). Clippy validates `disallowed-methods` paths in `clippy.toml` when compiling crates that depend on `rand`.
 - **Fix / Workaround:** Left `clippy.toml` untouched during T01 to respect ticket file scope; a maintenance pass can add `allow-invalid = true` to that entry or remove it while on `rand 0.8`.
 - **Rule for Future Agents:** **Do not confuse the `clippy.toml:13` `rand::rng` warning with a determinism lint failure in your own crate; check your crate's actual diagnostics.**
+
+## GOTCHA-004: `Effect::Persist` Full-Log Clone Is $O(N^2)$ on Long Debug Runs
+- **Ticket / Files:** T05 (`crates/raft-core/src/node.rs`, `crates/sim-kernel/tests/phase2_cluster.rs`)
+- **Symptom:** `phase2_10k_ops_and_failover` passes cleanly but takes `71.45s` in unoptimized debug builds (triggering Cargo's 60-second running notice).
+- **Root Cause:** The locked `Effect::Persist { state: PersistentState }` contract clones the entire `Vec<LogEntry>` (including heap `String`s) on every write across all 5 nodes, making a 10,000-entry run do ~50M entry clones in debug mode.
+- **Fix / Workaround:** Accepted the locked contract for `T05` so `gate_ticket.sh` stays green with zero contract churn. Future high-throughput fuzzing (`T10`, `T13`) should run in `--release` or keep per-seed logs short (hundreds of ops).
+- **Rule for Future Agents:** **Expect `./scripts/gate_ticket.sh` to take ~70s in debug mode due to `phase2_10k_ops_and_failover`, and run multi-seed fuzzing/benchmarks in `--release` (or mark slow tests carefully only if explicitly agreed).**

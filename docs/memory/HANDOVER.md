@@ -86,3 +86,14 @@
 - **Verification Output:**
   - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 15 passed, `sim-kernel`: 8 passed, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
 - **Notes for Next Ticket (`T05`):** `Put`/`Cas` append, replicate, and advance `commit_index`; `apply_kv_command` exists in `node.rs`. In `T05`, add `apply_committed_entries(out)` (returning `KvResult::Ok` / `KvResult::CasResult` to the leader's pending client requests only), implement `ReadIndex` quorum confirmation for `Get` using `AppendEntries.read_round`, wire Bug 2 (`stale_leader_read`), and abort pending client requests/reads with `NotLeader` on `step_down` / role loss.
+
+## Handover — T05: Replicated KV State Machine, ReadIndex & 10k-Op Clean Cluster Test
+- **Date / Model Used:** 2026-12-25 / Hydrogen
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/raft-core/src/node.rs` — `apply_committed_entries`, `pending_writes`, watermark `ReadIndex` (`pending_reads` + empty-key `Get` leader no-op), Bug 2 (`stale_leader_read`), `abort_pending_client_requests` on role loss, and 2 new unit tests
+  - `crates/sim-kernel/tests/phase2_cluster.rs` — `phase2_10k_ops_and_failover` integration test (10,000 `Put`/`Get`/`CAS` ops, 5-node convergence, leader kill failover + commit recovery `<= 500ms`)
+- **Decisions & Gotchas Logged:** `ADR-009`, `GOTCHA-004`
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 17 passed, `sim-kernel` unit: 8 passed, `phase2_cluster`: 1 passed in `71.45s`, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
+- **Notes for Next Ticket (`T06`):** Phase 2 (`raft-core`) is complete with all 5 bugs wired (`figure8`, `stale_leader_read`, `missing_fsync_vote`, `missing_term_guard`, `unordered_commit`). Keep per-seed op counts reasonable in debug fuzzing (`GOTCHA-004`) and note that `phase2_cluster.rs` provides a working reference loop wiring `EventQueue` + `VirtualNetwork` + `VirtualDisk` + `RaftNode`.

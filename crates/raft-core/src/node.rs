@@ -15,6 +15,16 @@ use crate::state::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// In-flight client `Get` waiting on `ReadIndex` quorum confirmation and state-machine catch-up.
+#[derive(Debug, Clone)]
+struct PendingRead {
+    req_id: u64,
+    client_id: u64,
+    key: String,
+    read_index: LogIndex,
+    acks: BTreeSet<NodeId>,
+}
+
 /// Deterministic Sans-IO Raft consensus node with zero I/O, threads, or wall-clock access.
 #[derive(Debug, Clone)]
 pub struct RaftNode {
@@ -35,8 +45,15 @@ pub struct RaftNode {
     pub match_index: BTreeMap<NodeId, LogIndex>,
     /// Votes granted in the current candidate term.
     pub votes_received: BTreeSet<NodeId>,
-    /// Materialized KV state machine (populated starting in T05).
+    /// Materialized replicated KV state machine.
     pub kv: BTreeMap<String, String>,
+    /// Pending client writes keyed by log index: `(term, req_id, client_id)`.
+    pending_writes: BTreeMap<LogIndex, (Term, u64, u64)>,
+    /// Pending client reads keyed by monotonic `read_round` (watermark protocol).
+    pending_reads: BTreeMap<u64, PendingRead>,
+    next_read_round: u64,
+    /// Index of the current-term no-op entry appended on `become_leader` (0 if none).
+    leader_noop_index: LogIndex,
     next_timer_id: u64,
     active_election_timer: Option<u64>,
     active_heartbeat_timer: Option<u64>,
@@ -74,6 +91,10 @@ impl RaftNode {
             match_index: BTreeMap::new(),
             votes_received: BTreeSet::new(),
             kv: BTreeMap::new(),
+            pending_writes: BTreeMap::new(),
+            pending_reads: BTreeMap::new(),
+            next_read_round: 0,
+            leader_noop_index: 0,
             next_timer_id: 1,
             active_election_timer: None,
             active_heartbeat_timer: None,
@@ -355,6 +376,8 @@ impl RaftNode {
             self.role = Role::Follower;
             self.votes_received.clear();
             self.active_heartbeat_timer = None;
+            self.leader_id = Some(leader_id);
+            self.abort_pending_client_requests(out);
         }
 
         self.leader_id = Some(leader_id);
@@ -477,6 +500,7 @@ impl RaftNode {
             let new_commit = leader_commit.min(last_new_index);
             if new_commit > self.commit_index {
                 self.commit_index = new_commit;
+                self.apply_committed_entries(out);
             }
         }
 
@@ -502,7 +526,7 @@ impl RaftNode {
         match_index: LogIndex,
         conflict_term: Option<Term>,
         conflict_index: LogIndex,
-        _read_round: u64,
+        read_round: u64,
         out: &mut Vec<Effect>,
     ) {
         if term > self.current_term {
@@ -512,6 +536,12 @@ impl RaftNode {
         }
         if self.role != Role::Leader || term < self.current_term {
             return;
+        }
+
+        // Any reply in current_term confirms leader authority even if log prefix mismatched.
+        if read_round > 0 {
+            self.record_read_ack(from, read_round);
+            self.flush_ready_reads(out);
         }
 
         if !success {
@@ -547,7 +577,7 @@ impl RaftNode {
         self.advance_commit_index(out);
     }
 
-    fn advance_commit_index(&mut self, _out: &mut Vec<Effect>) {
+    fn advance_commit_index(&mut self, out: &mut Vec<Effect>) {
         let quorum = self.quorum_size();
         for n in (self.commit_index + 1..=self.log.last_log_index()).rev() {
             let mut replicas = 1usize; // self
@@ -564,6 +594,29 @@ impl RaftNode {
                 }
             }
         }
+        self.apply_committed_entries(out);
+        self.flush_ready_reads(out);
+    }
+
+    fn apply_committed_entries(&mut self, out: &mut Vec<Effect>) {
+        while self.commit_index > self.last_applied {
+            let next_idx = self.last_applied + 1;
+            let Some(entry) = self.log.entry_at(next_idx).cloned() else {
+                // Avoid panicking if Bug 5 (unordered_commit) created a log gap.
+                break;
+            };
+            self.last_applied = next_idx;
+            let result = self.apply_kv_command(&entry.cmd);
+            if let Some((pending_term, req_id, client_id)) = self.pending_writes.remove(&next_idx) {
+                if pending_term == entry.term && self.role == Role::Leader {
+                    out.push(Effect::ClientReply {
+                        req_id,
+                        client_id,
+                        result,
+                    });
+                }
+            }
+        }
     }
 
     fn find_last_index_with_term(&self, target_term: Term) -> Option<LogIndex> {
@@ -572,22 +625,92 @@ impl RaftNode {
             .find(|&idx| self.log.term_at(idx) == Some(target_term))
     }
 
-    fn apply_kv_command(&mut self, cmd: &KvCommand) {
+    fn apply_kv_command(&mut self, cmd: &KvCommand) -> KvResult {
         match cmd {
             KvCommand::Put { key, value } => {
                 self.kv.insert(key.clone(), value.clone());
+                KvResult::Ok
             }
             KvCommand::Cas {
                 key,
                 expected,
                 new_value,
             } => {
-                let current = self.kv.get(key);
-                if current == expected.as_ref() {
+                let current = self.kv.get(key).cloned();
+                if current == *expected {
                     self.kv.insert(key.clone(), new_value.clone());
+                    KvResult::CasResult {
+                        swapped: true,
+                        current: Some(new_value.clone()),
+                    }
+                } else {
+                    KvResult::CasResult {
+                        swapped: false,
+                        current,
+                    }
                 }
             }
-            KvCommand::Get { .. } => {}
+            KvCommand::Get { key } => {
+                if key.is_empty() {
+                    // Internal leader no-op sentinel appended on become_leader.
+                    KvResult::Value(None)
+                } else {
+                    KvResult::Value(self.kv.get(key).cloned())
+                }
+            }
+        }
+    }
+
+    fn record_read_ack(&mut self, from: NodeId, read_round: u64) {
+        // Watermark rule: a reply echoing read_round confirms every pending read <= read_round.
+        for (&round, pending) in &mut self.pending_reads {
+            if round <= read_round {
+                pending.acks.insert(from);
+            }
+        }
+    }
+
+    fn flush_ready_reads(&mut self, out: &mut Vec<Effect>) {
+        if self.role != Role::Leader {
+            return;
+        }
+        let quorum = self.quorum_size();
+        let ready_rounds: Vec<u64> = self
+            .pending_reads
+            .iter()
+            .filter(|(_, p)| p.acks.len() >= quorum && self.last_applied >= p.read_index)
+            .map(|(&round, _)| round)
+            .collect();
+
+        for round in ready_rounds {
+            if let Some(pending) = self.pending_reads.remove(&round) {
+                let value = self.kv.get(&pending.key).cloned();
+                out.push(Effect::ClientReply {
+                    req_id: pending.req_id,
+                    client_id: pending.client_id,
+                    result: KvResult::Value(value),
+                });
+            }
+        }
+    }
+
+    fn abort_pending_client_requests(&mut self, out: &mut Vec<Effect>) {
+        let hint = self.leader_id;
+        let writes = std::mem::take(&mut self.pending_writes);
+        for (_, (_, req_id, client_id)) in writes {
+            out.push(Effect::ClientReply {
+                req_id,
+                client_id,
+                result: KvResult::NotLeader { leader_hint: hint },
+            });
+        }
+        let reads = std::mem::take(&mut self.pending_reads);
+        for (_, pending) in reads {
+            out.push(Effect::ClientReply {
+                req_id: pending.req_id,
+                client_id: pending.client_id,
+                result: KvResult::NotLeader { leader_hint: hint },
+            });
         }
     }
 
@@ -611,24 +734,52 @@ impl RaftNode {
 
         match cmd {
             KvCommand::Put { .. } | KvCommand::Cas { .. } => {
+                let index = self.log.last_log_index() + 1;
                 let entry = LogEntry {
-                    index: self.log.last_log_index() + 1,
+                    index,
                     term: self.current_term,
                     req_id,
                     client_id,
                     cmd,
                 };
                 self.log.push(entry);
+                self.pending_writes
+                    .insert(index, (self.current_term, req_id, client_id));
                 self.emit_persist(out, true);
                 self.broadcast_append_entries(out);
                 self.advance_commit_index(out);
             }
-            KvCommand::Get { .. } => {
-                out.push(Effect::ClientReply {
-                    req_id,
-                    client_id,
-                    result: KvResult::Error("ReadIndex not yet implemented (T05)".into()),
-                });
+            KvCommand::Get { key } => {
+                // Bug 2: serve stale local state without ReadIndex quorum confirmation.
+                if self.bugs.stale_leader_read {
+                    out.push(Effect::ClientReply {
+                        req_id,
+                        client_id,
+                        result: KvResult::Value(self.kv.get(&key).cloned()),
+                    });
+                    return;
+                }
+
+                self.next_read_round += 1;
+                let round = self.next_read_round;
+                let read_index = self.commit_index.max(self.leader_noop_index);
+                let mut acks = BTreeSet::new();
+                acks.insert(self.id);
+                self.pending_reads.insert(
+                    round,
+                    PendingRead {
+                        req_id,
+                        client_id,
+                        key,
+                        read_index,
+                        acks,
+                    },
+                );
+                if self.quorum_size() == 1 {
+                    self.flush_ready_reads(out);
+                } else {
+                    self.broadcast_append_entries(out);
+                }
             }
         }
     }
@@ -639,6 +790,8 @@ impl RaftNode {
         self.active_election_timer = None;
         self.next_index.clear();
         self.match_index.clear();
+        self.pending_writes.clear();
+        self.pending_reads.clear();
 
         let next_idx = self.log.last_log_index() + 1;
         for &peer in &self.peers {
@@ -646,7 +799,21 @@ impl RaftNode {
             self.match_index.insert(peer, 0);
         }
 
+        // Raft §8: append a current-term no-op (empty-key Get sentinel) so commit_index advances
+        // even under read-only traffic, keeping locked KvCommand contract unchanged.
+        let noop_entry = LogEntry {
+            index: next_idx,
+            term: self.current_term,
+            req_id: 0,
+            client_id: 0,
+            cmd: KvCommand::Get { key: String::new() },
+        };
+        self.log.push(noop_entry);
+        self.leader_noop_index = next_idx;
+        self.emit_persist(out, true);
+
         self.broadcast_append_entries(out);
+        self.advance_commit_index(out);
         self.schedule_heartbeat_timer(out);
     }
 
@@ -661,6 +828,11 @@ impl RaftNode {
         let prev_log_index = next_idx.saturating_sub(1);
         let prev_log_term = self.log.term_at(prev_log_index).unwrap_or(0);
         let entries = self.log.slice_from(next_idx);
+        let read_round = if self.pending_reads.is_empty() {
+            0
+        } else {
+            self.next_read_round
+        };
         out.push(Effect::Send {
             to: peer,
             rpc: RaftRpc::AppendEntries {
@@ -670,7 +842,7 @@ impl RaftNode {
                 prev_log_term,
                 entries,
                 leader_commit: self.commit_index,
-                read_round: 0,
+                read_round,
             },
         });
     }
@@ -680,8 +852,10 @@ impl RaftNode {
         self.voted_for = None;
         self.role = Role::Follower;
         self.leader_id = None;
+        self.leader_noop_index = 0;
         self.votes_received.clear();
         self.active_heartbeat_timer = None;
+        self.abort_pending_client_requests(out);
         self.reset_election_timer(out);
     }
 
@@ -1298,5 +1472,237 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn read_index_waits_for_quorum_and_noop_while_stale_bug_bypasses() {
+        let mut leader = RaftNode::new(0, vec![0, 1, 2], empty_state(), BugConfig::default(), 21);
+        leader.current_term = 1;
+        leader.voted_for = Some(0);
+        leader.become_leader(&mut Vec::new());
+        assert_eq!(leader.leader_noop_index, 1);
+
+        // Client Get arrives before no-op commits: must NOT reply yet, must broadcast read_round=1.
+        let eff = leader.step(Input::ClientRequest {
+            req_id: 77,
+            client_id: 10,
+            cmd: KvCommand::Get { key: "k0".into() },
+        });
+        assert!(
+            !eff.iter().any(|e| matches!(e, Effect::ClientReply { .. })),
+            "ReadIndex must not reply before quorum ack and noop commit"
+        );
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            Effect::Send {
+                rpc: RaftRpc::AppendEntries { read_round: 1, .. },
+                ..
+            }
+        )));
+
+        // Follower 1 acks read_round=1 with match_index=0 (log behind): read_round quorum met,
+        // but noop (index 1) not yet applied -> still must wait!
+        let eff_behind = leader.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 1,
+                success: false,
+                match_index: 0,
+                conflict_term: None,
+                conflict_index: 1,
+                read_round: 1,
+            },
+        });
+        assert!(
+            !eff_behind.iter().any(|e| matches!(e, Effect::ClientReply { .. })),
+            "ReadIndex must wait until last_applied >= leader_noop_index"
+        );
+
+        // Once follower 1 replicates index 1, noop commits/applies and Get resolves cleanly!
+        let eff_ready = leader.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 1,
+                success: true,
+                match_index: 1,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round: 1,
+            },
+        });
+        assert_eq!(leader.last_applied, 1);
+        assert!(leader.kv.is_empty(), "no-op sentinel must not mutate KV");
+        assert!(eff_ready.iter().any(|e| matches!(
+            e,
+            Effect::ClientReply {
+                req_id: 77,
+                client_id: 10,
+                result: KvResult::Value(None),
+            }
+        )));
+
+        // Bug 2 (stale_leader_read) replies immediately without sending AppendEntries.
+        let bugs = BugConfig {
+            stale_leader_read: true,
+            ..BugConfig::default()
+        };
+        let mut buggy = RaftNode::new(0, vec![0, 1, 2], empty_state(), bugs, 21);
+        buggy.role = Role::Leader;
+        buggy.leader_id = Some(0);
+        buggy.kv.insert("k0".into(), "stale".into());
+        let buggy_eff = buggy.step(Input::ClientRequest {
+            req_id: 88,
+            client_id: 10,
+            cmd: KvCommand::Get { key: "k0".into() },
+        });
+        assert!(!buggy_eff.iter().any(|e| matches!(e, Effect::Send { .. })));
+        assert!(buggy_eff.iter().any(|e| matches!(
+            e,
+            Effect::ClientReply {
+                req_id: 88,
+                client_id: 10,
+                result: KvResult::Value(Some(v)),
+            } if v == "stale"
+        )));
+    }
+
+    #[test]
+    fn cas_swaps_conditionally_and_step_down_aborts_pending_requests() {
+        let mut leader = RaftNode::new(0, vec![0, 1, 2], empty_state(), BugConfig::default(), 5);
+        leader.current_term = 1;
+        leader.become_leader(&mut Vec::new());
+
+        // Commit Put(k0=v1) at index 2.
+        let _ = leader.step(Input::ClientRequest {
+            req_id: 1,
+            client_id: 100,
+            cmd: KvCommand::Put {
+                key: "k0".into(),
+                value: "v1".into(),
+            },
+        });
+        let put_reply = leader.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 1,
+                success: true,
+                match_index: 2,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round: 0,
+            },
+        });
+        assert!(put_reply.iter().any(|e| matches!(
+            e,
+            Effect::ClientReply {
+                req_id: 1,
+                client_id: 100,
+                result: KvResult::Ok,
+            }
+        )));
+
+        // Matching CAS swaps to v2.
+        let _ = leader.step(Input::ClientRequest {
+            req_id: 2,
+            client_id: 100,
+            cmd: KvCommand::Cas {
+                key: "k0".into(),
+                expected: Some("v1".into()),
+                new_value: "v2".into(),
+            },
+        });
+        let cas_ok = leader.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 1,
+                success: true,
+                match_index: 3,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round: 0,
+            },
+        });
+        assert!(cas_ok.iter().any(|e| matches!(
+            e,
+            Effect::ClientReply {
+                req_id: 2,
+                client_id: 100,
+                result: KvResult::CasResult {
+                    swapped: true,
+                    current: Some(v),
+                },
+            } if v == "v2"
+        )));
+
+        // Failing CAS leaves value as v2.
+        let _ = leader.step(Input::ClientRequest {
+            req_id: 3,
+            client_id: 100,
+            cmd: KvCommand::Cas {
+                key: "k0".into(),
+                expected: Some("v1".into()),
+                new_value: "v3".into(),
+            },
+        });
+        let cas_fail = leader.step(Input::Message {
+            from: 1,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 1,
+                success: true,
+                match_index: 4,
+                conflict_term: None,
+                conflict_index: 0,
+                read_round: 0,
+            },
+        });
+        assert!(cas_fail.iter().any(|e| matches!(
+            e,
+            Effect::ClientReply {
+                req_id: 3,
+                client_id: 100,
+                result: KvResult::CasResult {
+                    swapped: false,
+                    current: Some(v),
+                },
+            } if v == "v2"
+        )));
+
+        // Pending write + pending read must abort with NotLeader when stepping down.
+        let _ = leader.step(Input::ClientRequest {
+            req_id: 4,
+            client_id: 100,
+            cmd: KvCommand::Put {
+                key: "k0".into(),
+                value: "v4".into(),
+            },
+        });
+        let _ = leader.step(Input::ClientRequest {
+            req_id: 5,
+            client_id: 100,
+            cmd: KvCommand::Get { key: "k0".into() },
+        });
+        let abort_eff = leader.step(Input::Message {
+            from: 2,
+            rpc: RaftRpc::AppendEntriesReply {
+                term: 2,
+                success: false,
+                match_index: 0,
+                conflict_term: None,
+                conflict_index: 1,
+                read_round: 0,
+            },
+        });
+        let aborted: Vec<u64> = abort_eff
+            .iter()
+            .filter_map(|e| match e {
+                Effect::ClientReply {
+                    req_id,
+                    result: KvResult::NotLeader { .. },
+                    ..
+                } => Some(*req_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(aborted, vec![4, 5]);
     }
 }
