@@ -41,3 +41,14 @@
 - **Verification Output:**
   - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 4 passed, 0 failed; all other crates: 0 tests; 0 clippy warnings)
 - **Notes for Next Ticket (`T01`):** All locked contract types are re-exported from `raft_core::*`. `TraceEventKind` uses `#[serde(tag = "type")]`, `delivered_ns` is `Option<u64>`, and `violation` is `Option<ViolationReport>`.
+
+## Handover — T01: Discrete-Event Kernel & Virtual Clock
+- **Date / Model Used:** 2026-12-25 / Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/sim-kernel/src/kernel.rs` — `SimEvent<P>`, `EventQueue<P>`, ordering unit test, and 50,000-event 5-node Ping-Pong Blake3 determinism test
+  - `crates/sim-kernel/src/lib.rs` — exported `kernel` module and re-exported `EventQueue`, `SimEvent`
+- **Decisions & Gotchas Logged:** `ADR-005`, `GOTCHA-003`
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`raft-core`: 4 passed, `sim-kernel`: 2 passed, 0 failed; 1 benign `clippy.toml:13` warning on `rand::rng` module in `rand 0.8`, 0 code warnings)
+- **Notes for Next Ticket (`T02`):** `EventQueue::rng()` returns `&mut ChaCha8Rng`; use `EventQueue::schedule(delay_ns, payload)` for monotonic `seq_id` and saturating timestamp advancement. `finish_hash()` is non-destructive (`&self`).

@@ -28,3 +28,10 @@
 - **Root Cause:** A timed-out write has `complete_ns = None`: it may have committed on the cluster (observed by a later `Get`) OR may have been dropped before committing. Treating it strictly as "failed" or strictly as "succeeded" causes false alarms.
 - **Fix / Workaround:** In the Wing & Gong DFS, allow any incomplete (`complete_ns == None`) write to EITHER be linearized at any point after its `invoke_ns` OR be omitted entirely if never observed.
 - **Rule for Future Agents:** **Never force an indeterminate (`complete_ns: None`) client write to be linearized unless a subsequent read requires its effect.**
+
+## GOTCHA-003: Benign Clippy Warning on `rand::rng` in `clippy.toml`
+- **Ticket / Files:** T01 (`clippy.toml` line 13)
+- **Symptom:** `cargo clippy` emits `warning: expected a function, found a module` pointing at `path = "rand::rng"` in `clippy.toml`, though exit status stays `0` even with `-D warnings`.
+- **Root Cause:** The workspace uses `rand = "0.8"`, where `rand::rng` is a module (`rand::rng()` replaced `thread_rng()` in `rand 0.9`). Clippy validates `disallowed-methods` paths in `clippy.toml` when compiling crates that depend on `rand`.
+- **Fix / Workaround:** Left `clippy.toml` untouched during T01 to respect ticket file scope; a maintenance pass can add `allow-invalid = true` to that entry or remove it while on `rand 0.8`.
+- **Rule for Future Agents:** **Do not confuse the `clippy.toml:13` `rand::rng` warning with a determinism lint failure in your own crate; check your crate's actual diagnostics.**

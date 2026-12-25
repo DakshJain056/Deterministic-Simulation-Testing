@@ -47,3 +47,11 @@
 - **Decision:** Model `TraceEventKind::RpcSent::delivered_ns` as `Option<u64>`, `TraceFile::violation` as `Option<ViolationReport>`, `PartitionChange::blocked_links` as `Vec<(NodeId, NodeId)>`, and expose `BugConfig::all_bug_names()` returning the 5 injectable bug names (excluding `"none"`).
 - **Alternatives Considered:** Using sentinel `0` for undelivered timestamps or omitting `violation` with `skip_serializing_if`. Rejected because JSON `null` is unambiguous for `viewer/index.html` while `Some(...)` matches the exact schema in `specs/contracts.md`.
 - **Consequences / Notes for Later Agents:** Downstream crates should emit `delivered_ns: None` when `dropped == true` and `violation: None` for passing traces. `BugConfig::all_bug_names()` is safe to iterate directly in mutation suites.
+
+## ADR-005: Payload-Agnostic Ordering & Saturating Virtual Clock in `EventQueue`
+- **Date / Ticket:** 2026-12-25 / T01
+- **Status:** Accepted
+- **Context:** `SimEvent<P>` sits inside `BinaryHeap<Reverse<SimEvent<P>>>`, which requires `Ord` and `Eq`. Deriving `Ord` would force every future simulation payload enum (including `RaftRpc` or nested structs) to implement `Ord`.
+- **Decision:** Implement `PartialEq`, `Eq`, `PartialOrd`, and `Ord` manually on `SimEvent<P>` comparing strictly `(self.timestamp_ns, self.seq_id)`. Advance timestamps via `self.now_ns.saturating_add(delay_ns)` and assert monotonicity on `pop_next`.
+- **Alternatives Considered:** `#[derive(Ord)]` on `SimEvent<P>`. Rejected because `RaftRpc`/`LogEntry` contain types that shouldn't require artificial `Ord` impls, and monotonic `seq_id` already defines a unique total order.
+- **Consequences / Notes for Later Agents:** Never reuse a `seq_id` or compare `SimEvent` instances from different `EventQueue` instances; callers explicitly feed canonical bytes into `record_hash_bytes` to update the Blake3 digest.
