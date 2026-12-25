@@ -1,0 +1,15 @@
+# Compiler-enforced Determinism Guardrails for chaos-sim
+# Any violation fails `cargo clippy --workspace --all-targets -- -D warnings`.
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Randomized SipHash iteration breaks DST determinism. Use BTreeMap." },
+    { path = "std::collections::HashSet", reason = "Randomized SipHash iteration breaks DST determinism. Use BTreeSet." },
+    { path = "std::time::Instant", reason = "Wall-clock time breaks DST determinism. Pass virtual now_ns: u64 instead." },
+    { path = "std::time::SystemTime", reason = "Wall-clock time breaks DST determinism. Pass virtual now_ns: u64 instead." },
+]
+
+disallowed-methods = [
+    { path = "rand::thread_rng", reason = "Unseeded RNG breaks DST determinism. Pass &mut ChaCha8Rng explicitly." },
+    { path = "rand::rng", reason = "Unseeded RNG breaks DST determinism. Pass &mut ChaCha8Rng explicitly." },
+    { path = "rand::random", reason = "Unseeded RNG breaks DST determinism. Pass &mut ChaCha8Rng explicitly." },
+]

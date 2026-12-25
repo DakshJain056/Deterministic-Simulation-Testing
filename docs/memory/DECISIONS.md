@@ -1,0 +1,41 @@
+# Architectural Decision Records (ADR Log)
+
+> **Purpose:** Explains *why* design choices were made so the human author and later agents understand trade-offs without reverse-engineering the code.
+> **Rule:** Append new entries at the bottom. Never delete past ADRs (mark superseded if changed).
+
+## Template
+```markdown
+## ADR-NNN: <Short Title>
+- **Date / Ticket:** YYYY-MM-DD / TXX
+- **Status:** Accepted | Superseded by ADR-MMM
+- **Context:** What problem or constraint forced this choice?
+- **Decision:** What exact approach did we take?
+- **Alternatives Considered:** What else could we have done, and why was it rejected?
+- **Consequences / Notes for Later Agents:** What must future tickets respect because of this?
+```
+
+---
+
+## ADR-001: Compiler-Enforced Determinism via `clippy.toml`
+- **Date / Ticket:** Pre-flight / Factory Setup
+- **Status:** Accepted
+- **Context:** In Rust DST engines, a single accidental `HashMap` or `Instant::now()` silently destroys single-seed reproducibility. Prompt rules alone can be overlooked by smaller/faster models.
+- **Decision:** Enforce `disallowed-types` (`HashMap`, `HashSet`, `Instant`, `SystemTime`) and `disallowed-methods` (`rand::thread_rng`, `rand::random`) in root `clippy.toml` and run `cargo clippy --workspace --all-targets -- -D warnings` on every ticket gate.
+- **Alternatives Considered:** Relying only on code review or runtime assertions. Rejected because HashMap iteration nondeterminism may only manifest sporadically across runs.
+- **Consequences / Notes for Later Agents:** Always use `BTreeMap`/`BTreeSet`. Only `crates/real-runtime` and `crates/chaos-cli` wall-clock benchmark timers may use narrowly scoped `#[allow(clippy::disallowed_types)]` with an explanatory comment.
+
+## ADR-002: 1-Based Raft Log Indexing with Sentinel Index 0
+- **Date / Ticket:** Pre-flight / Factory Setup
+- **Status:** Accepted
+- **Context:** The Raft paper uses 1-based log indexing (`prev_log_index = 0` means empty log). Mixing 0-based `Vec` indexing with 1-based Raft indices is the #1 source of off-by-one bugs.
+- **Decision:** Store log entries in `raft-core` with explicit helper methods (`last_log_index()`, `term_at(index)`, `entry_at(index)`) where index `0` is always a sentinel `(index: 0, term: 0)` and the first real entry is at index `1`.
+- **Alternatives Considered:** Raw 0-based `Vec` indexing with `- 1` scattered across RPC handlers. Rejected because it is error-prone during conflict backtracking and truncation.
+- **Consequences / Notes for Later Agents:** `prev_log_index = 0, prev_log_term = 0` is always valid for an empty log. Never index `self.log[raft_idx]` directly without using helper accessors.
+
+## ADR-003: Per-Key Partitioning for Jepsen-Style Linearizability Verification
+- **Date / Ticket:** Pre-flight / Factory Setup
+- **Status:** Accepted
+- **Context:** Global linearizability verification is NP-complete and explodes exponentially on histories with >30 concurrent operations.
+- **Decision:** Because `Put`, `Get`, and `CAS` operate on single keys independently, partition `OpRecord` histories by `key` and run memoized Wing & Gong DFS independently per key over a small high-contention keyspace (`k0..k4`).
+- **Alternatives Considered:** Global multi-key checker. Rejected due to exponential runtime blowup with zero extra bug-finding power for single-key KV ops.
+- **Consequences / Notes for Later Agents:** Keep client workloads concentrated on 3–5 keys (`k0..k4`) so concurrency bugs collide frequently while keeping per-key verification fast (milliseconds).

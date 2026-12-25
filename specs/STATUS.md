@@ -1,0 +1,20 @@
+# chaos-sim Factory Kanban Board
+
+> Update this table ONLY after `./scripts/gate_ticket.sh` passes and `docs/memory/HANDOVER.md` is updated.
+
+| Ticket | Phase | Crate(s) | Recommended Model | Status | Verification Metric / Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `T00` | Phase 0 | `raft-core` | Helium | TODO | Shared contracts + serde round-trip tests |
+| `T01` | Phase 1 | `sim-kernel` | Helium | TODO | Discrete-event heap + ChaCha8Rng + Ping-Pong Blake3 gate |
+| `T02` | Phase 1 | `sim-kernel` | Helium | TODO | Directed asymmetric network + durable/volatile disk |
+| `T03` | Phase 2 | `raft-core` | Hydrogen | TODO | Raft state, election, persist-before-reply, 2 bug flags |
+| `T04` | Phase 2 | `raft-core` | Hydrogen | TODO | Log replication, fast-backtrack, strict commit, 2 bug flags |
+| `T05` | Phase 2 | `raft-core` | Hydrogen | TODO | KV state machine (`Put`/`Get`/`CAS`) + `ReadIndex` + 10k-op test |
+| `T06` | Phase 3 | `sim-kernel` | Helium | TODO | 4 chaos profiles + heal window + small-keyspace client workload |
+| `T07` | Phase 4 | `oracle` | Helium | TODO | White-box invariants after every event + Blake3 + JSON trace |
+| `T08` | Phase 4 | `oracle` | Hydrogen | TODO | Per-key Wing & Gong linearizability checker + counterexamples |
+| `T09` | Phase 4 | `oracle` | Hydrogen | TODO | Delta-debugging failure minimizer (`--shrink`) |
+| `T10` | Phase 5 | `chaos-cli` | Helium | TODO | `rayon` parallel fuzz, single-seed replay, mutation benchmarks |
+| `T11` | Phase 5 | `real-runtime` | Hydrogen | TODO | Localhost Tokio TCP + `sync_all` runtime & DST vs TCP bench |
+| `T12` | Phase 5 | `viewer` | Helium | TODO | Zero-build HTML5 Canvas Lamport trace viewer |
+| `T13` | Final | All / `README.md` | Hydrogen | TODO | 10k seeds, 5/5 mutation table, sample traces, final README |

@@ -1,0 +1,11 @@
+[package]
+name = "sim-kernel"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+raft-core = { path = "../raft-core" }
+rand.workspace = true
+rand_chacha.workspace = true
+blake3.workspace = true
+serde.workspace = true

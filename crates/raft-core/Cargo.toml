@@ -1,0 +1,9 @@
+[package]
+name = "raft-core"
+version.workspace = true
+edition.workspace = true
+
+# STRICT SANS-IO RULE:
+# NEVER add tokio, std::net, std::fs, std::thread, or wall-clock crates here.
+[dependencies]
+serde.workspace = true

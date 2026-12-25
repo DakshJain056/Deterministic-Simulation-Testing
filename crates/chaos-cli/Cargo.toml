@@ -1,0 +1,12 @@
+[package]
+name = "chaos-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+raft-core = { path = "../raft-core" }
+sim-kernel = { path = "../sim-kernel" }
+oracle = { path = "../oracle" }
+clap.workspace = true
+rayon.workspace = true
+serde_json.workspace = true

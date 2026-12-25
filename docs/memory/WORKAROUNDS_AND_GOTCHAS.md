@@ -1,0 +1,30 @@
+# Workarounds, Pitfalls & Gotchas Ledger
+
+> **Purpose:** Living institutional memory of every tricky bug, borrow-checker fight, Raft edge case, or workaround discovered during development.
+> **Mandatory Protocol:** READ this file before starting any ticket. APPEND here whenever you hit an issue that took >1 attempt to resolve.
+
+## Template
+```markdown
+## GOTCHA-NNN: <Short Descriptive Name>
+- **Ticket / Files:** TXX (`path/to/file.rs`)
+- **Symptom:** Exact error message, failing invariant, or unexpected behavior.
+- **Root Cause:** Why it actually happened.
+- **Fix / Workaround:** Exact change that resolved it cleanly.
+- **Rule for Future Agents:** One bold, actionable rule to prevent repeating this mistake.
+```
+
+---
+
+## GOTCHA-001: Stale Timers Firing After Role Change or Reset
+- **Ticket / Files:** Pre-flight Seed (`crates/raft-core`, `crates/sim-kernel`)
+- **Symptom:** A node that just became Leader or just received a valid heartbeat abruptly starts an election a few milliseconds later.
+- **Root Cause:** `SimKernel`'s `BinaryHeap` cannot efficiently cancel previously scheduled `TimerFired` events, so obsolete timers remain in the queue and eventually fire.
+- **Fix / Workaround:** Assign every timer a monotonically increasing `timer_id: u64`. Store `active_election_timer: Option<u64>` and `active_heartbeat_timer: Option<u64>` on `RaftNode`, and drop any `TimerFired` whose `timer_id` does not match.
+- **Rule for Future Agents:** **Always validate `timer_id` at the top of `handle_timer_fired` before mutating any Raft state.**
+
+## GOTCHA-002: Indeterminate (Timed-Out) Client Writes in Linearizability Checks
+- **Ticket / Files:** Pre-flight Seed (`crates/oracle/src/linearizability.rs`)
+- **Symptom:** Linearizability checker reports false-positive violations when a client `Put` or `CAS` times out during a leader crash, even though the cluster behaved legally.
+- **Root Cause:** A timed-out write has `complete_ns = None`: it may have committed on the cluster (observed by a later `Get`) OR may have been dropped before committing. Treating it strictly as "failed" or strictly as "succeeded" causes false alarms.
+- **Fix / Workaround:** In the Wing & Gong DFS, allow any incomplete (`complete_ns == None`) write to EITHER be linearized at any point after its `invoke_ns` OR be omitted entirely if never observed.
+- **Rule for Future Agents:** **Never force an indeterminate (`complete_ns: None`) client write to be linearized unless a subsequent read requires its effect.**
