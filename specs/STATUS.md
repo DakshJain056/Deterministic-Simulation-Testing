@@ -13,7 +13,7 @@
 | `T06` | Phase 3 | `sim-kernel` | Helium | DONE | 5 profiles + fault masking + heal window + `ClientWorkload` (17 + 10 + 1 passed) |
 | `T07` | Phase 4 | `oracle` | Helium | DONE | White-box invariants + `TraceRecorder` + `OracleObserver` (8 + 17 + 10 + 1 passed) |
 | `T08` | Phase 4 | `oracle` | Hydrogen | DONE | Per-key Wing & Gong linearizability checker + witness-preserving counterexamples (16 + 17 + 10 + 1 passed) |
-| `T09` | Phase 4 | `oracle` | Hydrogen | TODO | Delta-debugging failure minimizer (`--shrink`) |
+| `T09` | Phase 4 | `oracle` | Hydrogen | DONE | Delta-debugging `ddmin` fault minimizer + post-shrink trace truncation (18 + 17 + 10 + 1 passed) |
 | `T10` | Phase 5 | `chaos-cli` | Helium | TODO | `rayon` parallel fuzz, single-seed replay, mutation benchmarks |
 | `T11` | Phase 5 | `real-runtime` | Hydrogen | TODO | Localhost Tokio TCP + `sync_all` runtime & DST vs TCP bench |
 | `T12` | Phase 5 | `viewer` | Helium | DONE | Zero-build HTML5 Canvas Lamport viewer (node + live browser verified, 0 JS errors; samples pending `T13`) |

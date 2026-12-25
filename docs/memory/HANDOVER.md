@@ -145,3 +145,15 @@
 - **Verification Output:**
   - `./scripts/gate_ticket.sh`: exit `0` (`oracle`: 16 passed in `1.03s`, `raft-core`: 17 passed, `sim-kernel` unit: 10 passed in `0.66s`, `phase2_cluster`: 1 passed in `27.35s`, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
 - **Notes for Next Ticket (`T09`):** `oracle::check_linearizability(&outcome.history)` plugs directly into `T09`'s predicate combining white-box (`OracleObserver`) and black-box linearizability checks over `SimOutcome::scheduled_faults` / `disabled_faults`.
+
+## Handover — T09: Failure-Trace Minimizer (Delta Debugging)
+- **Date / Model Used:** 2026-12-25 / Helium
+- **Status:** DONE
+- **Files Created / Modified:**
+  - `crates/oracle/src/shrinker.rs` — `ShrinkConfig`, `ShrinkResult`, `shrink`, `shrink_with_config`, deterministic cached Zeller `ddmin`, `run_with_oracles` (`OracleObserver` + `check_linearizability`), `bug_label`, plus synthetic `ddmin` unit test and real `stale-leader-read` shrink integration test (verified truncation cutoff and replay oracle match)
+  - `crates/oracle/src/lib.rs` — exported `shrinker` module and public API re-exports
+- **Decisions & Gotchas Logged:** `ADR-014`, `GOTCHA-009`
+- **Verification Output:**
+  - `./scripts/gate_ticket.sh`: exit `0` (`oracle`: 18 passed in `20.35s`, `raft-core`: 17 passed, `sim-kernel` unit: 10 passed in `0.67s`, `phase2_cluster`: 1 passed in `55.83s`, 0 failed; 1 benign `clippy.toml:13` warning, 0 code warnings)
+  - Observed real shrink run (`--nocapture`): `seed=1` (`PartitionStorm`, `stale-leader-read`, `oracle=Linearizability`) shrunk from `3 -> 2` faults, catching `Get(k0) => Value(Some("v16"))` after `Cas(k0: v16->c23)` and subsequent `Put`s up to `v80`.
+- **Notes for Next Ticket (`T10`):** Phase 4 (`oracle`) is complete. `chaos-cli` can wire `oracle::run_with_oracles` for `fuzz`/`replay` and `oracle::shrink` for `--shrink`. Tip: if `minimize_conflict` makes `stale-leader-read` shrinking slow on full 30s histories in debug mode (`~19s` on `seed=1`), run `chaos-cli` in `--release` (and optionally add a `skip_minimize` helper during intermediate `ddmin` trials if needed).

@@ -70,3 +70,10 @@
 - **Root Cause:** `specs/contracts.md` left `CasResult::current`'s pre- vs post-swap meaning implicit, so `T05` implemented post-swap while `T08.md` assumed pre-swap. Because post-swap hides `expected` from `result.current`, naive value-reachability pruning would also miss indeterminate writes observed solely via a swapping `CAS`'s `expected` field.
 - **Fix / Workaround:** Aligned `SingleKeyModel::apply` with the live `raft-core` contract (`current: Some(new_value)` on `swapped: true`) without expanding `T08` scope, and included `expected` of completed swapping `CAS`es in both `referenced_values` and `is_sole_writer_for_observed_value` (covered by `timed_out_put_observed_only_by_swapping_cas_expected_passes`).
 - **Rule for Future Agents:** **Always verify `KvCommand`/`KvResult` semantics against `crates/raft-core/src/node.rs` before writing oracle models, and treat a swapping `CAS`'s `expected` as an observed value.**
+
+## GOTCHA-009: Truncating `SimConfig::duration_ns` During `--shrink` Wipes Out the Fault Schedule
+- **Ticket / Files:** T09 (`crates/oracle/src/shrinker.rs`, `crates/sim-kernel/src/chaos.rs`)
+- **Symptom:** If a shrinker lowers `SimConfig::duration_ns` to `V.timestamp_ns + 500ms` before re-running `ddmin` on a 30s simulation (e.g., violation at `t = 3.9s`), `generate_fault_schedule` returns an empty `Vec` and `BeginHeal` fires immediately.
+- **Root Cause:** `chaos.rs:156` computes `heal_start_ns = duration_ns.saturating_sub(HEAL_WINDOW_NS)` (10s) and feeds `heal_start_ns` directly into `rng.gen_range(...)` bounds, so changing `duration_ns` shifts every RNG draw and collapses the schedule whenever `duration_ns <= 11.1s`.
+- **Fix / Workaround:** Hold `SimConfig::duration_ns` constant throughout all `ddmin` trials and the final shrunk replay; apply `truncate_after_violation_ns` (default 500 ms) only as a post-filter on `trace_file.events` and `trace_file.metadata.duration_ns`.
+- **Rule for Future Agents:** **Never mutate `SimConfig::duration_ns` when replaying or shrinking a seed; truncate exported `TraceFile` events after capture instead.**
