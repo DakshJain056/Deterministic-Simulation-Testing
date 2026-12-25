@@ -1,6 +1,5 @@
 # chaos-sim: Linearizability Verifier, Localhost Chaos Proxy & Live WASM DST Lab
 
-[![CI](https://github.com/DakshJain056/Deterministic-Simulation-Testing/actions/workflows/ci.yml/badge.svg)](https://github.com/DakshJain056/Deterministic-Simulation-Testing/actions/workflows/ci.yml)
 [![Deploy WASM Viewer to GitHub Pages](https://github.com/DakshJain056/Deterministic-Simulation-Testing/actions/workflows/pages.yml/badge.svg)](https://github.com/DakshJain056/Deterministic-Simulation-Testing/actions/workflows/pages.yml)
 
 > **One Rust binary (`chaos-cli`) + one zero-build browser lab to catch concurrency and consensus bugs before production.** Built in the lineage of FoundationDB and TigerBeetle (`VOPR`).
