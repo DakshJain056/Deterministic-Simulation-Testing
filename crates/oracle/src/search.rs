@@ -270,30 +270,37 @@ impl<'a, M: SearchModel> SearchCtx<'a, M> {
             });
         }
 
-        let trimmed_mask = trim_trailing_zeros(&self.mask);
+        let trimmed_len = trimmed_mask_len(&self.mask);
         let state_bytes = self.model.state_bytes(&self.state);
-        let entry_bytes = visited_entry_bytes(&trimmed_mask, state_bytes);
-        let frame_bytes = frame_cost_bytes(candidates.len(), state_bytes);
-        let visit_key = (trimmed_mask, self.state.clone());
+        let budget_check = visited_entry_bytes(trimmed_len, state_bytes).and_then(|entry| {
+            frame_cost_bytes(candidates.len(), state_bytes)
+                .and_then(|frame| entry.checked_add(frame).map(|req| (entry, frame, req)))
+        });
+        let over_budget = !matches!(
+            budget_check,
+            Some((_, _, required_bytes)) if !self.would_exceed_memory(required_bytes)
+        );
+        // Avoid allocating `trimmed_mask` or cloning `self.state` when the table is empty and the
+        // entry cannot fit under `max_memory_bytes`. When non-empty, keep lookup ahead of rejection
+        // so already-visited duplicates (which add zero bytes) still prune without failing budget.
+        if self.visited.is_empty() && over_budget {
+            let used_bytes = self.total_bytes();
+            self.rollback_undo(undo_start, chosen_op);
+            return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
+        }
+
+        let visit_key = (self.mask[..trimmed_len].to_vec(), self.state.clone());
 
         if self.visited.contains(&visit_key) {
             self.rollback_undo(undo_start, chosen_op);
             return EnterOutcome::NotLinearizable;
         }
 
-        let required_bytes = match entry_bytes.checked_add(frame_bytes) {
-            Some(b) => b,
-            None => {
-                let used_bytes = self.total_bytes();
-                self.rollback_undo(undo_start, chosen_op);
-                return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
-            }
-        };
-        if self.would_exceed_memory(required_bytes) {
+        let Some((entry_bytes, frame_bytes, _)) = budget_check.filter(|_| !over_budget) else {
             let used_bytes = self.total_bytes();
             self.rollback_undo(undo_start, chosen_op);
             return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
-        }
+        };
 
         // Reserve 1 unit for `visited.insert` + frame push and 1 unit for the eventual frame pop.
         if !self.charge_work(2) {
@@ -632,21 +639,20 @@ fn charge_work(work_units: &mut usize, max_work: Option<usize>, delta: usize) ->
     }
 }
 
-fn visited_entry_bytes(trimmed_mask: &[u64], state_bytes: usize) -> usize {
+fn visited_entry_bytes(trimmed_mask_words: usize, state_bytes: usize) -> Option<usize> {
     VISITED_ENTRY_OVERHEAD_BYTES
-        .saturating_add(trimmed_mask.len().saturating_mul(8))
-        .saturating_add(state_bytes)
+        .checked_add(trimmed_mask_words.checked_mul(8)?)?
+        .checked_add(state_bytes)
 }
 
-fn frame_cost_bytes(candidate_count: usize, state_bytes: usize) -> usize {
+fn frame_cost_bytes(candidate_count: usize, state_bytes: usize) -> Option<usize> {
     FRAME_OVERHEAD_BYTES
-        .saturating_add(candidate_count.saturating_mul(8))
-        .saturating_add(state_bytes)
+        .checked_add(candidate_count.checked_mul(8)?)?
+        .checked_add(state_bytes)
 }
 
-fn trim_trailing_zeros(mask: &[u64]) -> Vec<u64> {
-    let end = mask.iter().rposition(|&w| w != 0).map_or(0, |i| i + 1);
-    mask[..end].to_vec()
+fn trimmed_mask_len(mask: &[u64]) -> usize {
+    mask.iter().rposition(|&w| w != 0).map_or(0, |i| i + 1)
 }
 
 #[inline]
@@ -662,4 +668,225 @@ fn set_bit(mask: &mut [u64], idx: usize) {
 #[inline]
 fn clear_bit(mask: &mut [u64], idx: usize) {
     mask[idx / 64] &= !(1u64 << (idx % 64));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct ToyModel {
+        reject_states: &'static [usize],
+    }
+
+    #[derive(Clone, Copy)]
+    struct ToyOp {
+        invoke: u64,
+        complete: Option<u64>,
+        delta: usize,
+    }
+
+    impl SearchModel for ToyModel {
+        type Op = ToyOp;
+        type State = usize;
+
+        fn initial_state(&self) -> Self::State {
+            0
+        }
+
+        fn invoke_ns(&self, op: &Self::Op) -> u64 {
+            op.invoke
+        }
+
+        fn complete_ns(&self, op: &Self::Op) -> Option<u64> {
+            op.complete
+        }
+
+        fn apply_checked(
+            &self,
+            state: &Self::State,
+            op: &PreparedOp<'_, Self::Op>,
+        ) -> Option<Self::State> {
+            let next = state + op.record.delta;
+            if self.reject_states.contains(&next) {
+                None
+            } else {
+                Some(next)
+            }
+        }
+
+        fn state_bytes(&self, _state: &Self::State) -> usize {
+            32
+        }
+    }
+
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct TrackedState<'a> {
+        val: usize,
+        clones: &'a Cell<usize>,
+    }
+
+    struct TrackedCloneModel<'a> {
+        clones: &'a Cell<usize>,
+    }
+
+    impl<'a> Clone for TrackedState<'a> {
+        fn clone(&self) -> Self {
+            self.clones.set(self.clones.get() + 1);
+            Self {
+                val: self.val,
+                clones: self.clones,
+            }
+        }
+    }
+
+    impl<'a> SearchModel for TrackedCloneModel<'a> {
+        type Op = ToyOp;
+        type State = TrackedState<'a>;
+
+        fn initial_state(&self) -> Self::State {
+            TrackedState {
+                val: 0,
+                clones: self.clones,
+            }
+        }
+
+        fn invoke_ns(&self, op: &Self::Op) -> u64 {
+            op.invoke
+        }
+
+        fn complete_ns(&self, op: &Self::Op) -> Option<u64> {
+            op.complete
+        }
+
+        fn apply_checked(
+            &self,
+            state: &Self::State,
+            op: &PreparedOp<'_, Self::Op>,
+        ) -> Option<Self::State> {
+            Some(TrackedState {
+                val: state.val + op.record.delta,
+                clones: self.clones,
+            })
+        }
+
+        fn state_bytes(&self, _state: &Self::State) -> usize {
+            32
+        }
+    }
+
+    #[test]
+    fn byte_accounting_checks_overflow_and_trims_zero_words() {
+        assert_eq!(visited_entry_bytes(0, 16), Some(80));
+        assert_eq!(visited_entry_bytes(3, 41), Some(129));
+        assert_eq!(visited_entry_bytes(usize::MAX, 0), None);
+        assert_eq!(visited_entry_bytes(1, usize::MAX), None);
+
+        assert_eq!(frame_cost_bytes(0, 16), Some(80));
+        assert_eq!(frame_cost_bytes(2, 41), Some(121));
+        assert_eq!(frame_cost_bytes(usize::MAX, 0), None);
+        assert_eq!(frame_cost_bytes(1, usize::MAX), None);
+
+        assert_eq!(trimmed_mask_len(&[]), 0);
+        assert_eq!(trimmed_mask_len(&[0, 0]), 0);
+        assert_eq!(trimmed_mask_len(&[1, 0, 2, 0]), 3);
+    }
+
+    #[test]
+    fn empty_visited_over_budget_skips_state_clone_and_nonempty_still_prunes_duplicates() {
+        // 1. Empty `visited` + over-budget root returns `BudgetExceeded(Memory)` with 0 clones.
+        let ops = [
+            ToyOp {
+                invoke: 0,
+                complete: Some(10),
+                delta: 1,
+            },
+            ToyOp {
+                invoke: 0,
+                complete: Some(10),
+                delta: 1,
+            },
+        ];
+        let prepared: Vec<PreparedOp<'_, ToyOp>> = ops
+            .iter()
+            .map(|r| PreparedOp {
+                record: r,
+                is_complete: true,
+            })
+            .collect();
+        let clones = Cell::new(0);
+        let outcome = run_search(
+            &TrackedCloneModel { clones: &clones },
+            &prepared,
+            2,
+            &SearchLimits {
+                max_nodes: 100,
+                max_memory_bytes: 0,
+            },
+        );
+        assert_eq!(
+            outcome,
+            SearchOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes: 0 })
+        );
+        assert_eq!(clones.get(), 0);
+
+        // 2. Non-empty `visited` still prunes duplicate `([3], state=2)` even when inserting a new
+        //    entry at that point would exceed `max_memory_bytes` (`656 + 216 = 872 > 672`).
+        let ops_dup = [
+            ToyOp {
+                invoke: 0,
+                complete: Some(10),
+                delta: 1,
+            },
+            ToyOp {
+                invoke: 0,
+                complete: Some(10),
+                delta: 1,
+            },
+            ToyOp {
+                invoke: 0,
+                complete: Some(10),
+                delta: 10,
+            },
+            ToyOp {
+                invoke: 0,
+                complete: Some(10),
+                delta: 10,
+            },
+        ];
+        let prepared_dup: Vec<PreparedOp<'_, ToyOp>> = ops_dup
+            .iter()
+            .map(|r| PreparedOp {
+                record: r,
+                is_complete: true,
+            })
+            .collect();
+        let model_dup = ToyModel {
+            reject_states: &[10, 11, 22],
+        };
+        assert_eq!(
+            run_search(
+                &model_dup,
+                &prepared_dup,
+                4,
+                &SearchLimits {
+                    max_nodes: 100,
+                    max_memory_bytes: 671,
+                },
+            ),
+            SearchOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes: 664 })
+        );
+        assert_eq!(
+            run_search(
+                &model_dup,
+                &prepared_dup,
+                4,
+                &SearchLimits {
+                    max_nodes: 100,
+                    max_memory_bytes: 672,
+                },
+            ),
+            SearchOutcome::NotLinearizable
+        );
+    }
 }
