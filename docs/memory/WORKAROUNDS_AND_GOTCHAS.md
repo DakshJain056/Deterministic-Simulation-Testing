@@ -202,3 +202,11 @@
 - **Root Cause:** Both ticket cards under `specs/tickets/` omitted the leading `../` when linking `specs/BACKEND_REMEDIATION.md`, unlike `../BACKEND_ROADMAP.md#execution` on line 13. `mktemp -d` and Cargo default to `/tmp` and `$snapshot/target` when `TMPDIR`/`CARGO_TARGET_DIR` are unset.
 - **Fix / Workaround:** Updated both links to `../BACKEND_REMEDIATION.md#candidate-matrix` (within `Q00`'s `specs/tickets/` scope) and passed `TMPDIR` and `CARGO_TARGET_DIR` under `.git/ticket-evidence/Q00/` on `/home` when invoking `ship_ticket.sh` (cleaning the temporary target dir afterward).
 - **Rule for Future Agents:** **Always validate ticket links relative to `specs/tickets/` (`../` for sibling `specs/` docs) and set `TMPDIR` and `CARGO_TARGET_DIR` on `/home` when running `scripts/ship_ticket.sh` on tmpfs-constrained hosts.**
+
+## GOTCHA-027: `SplitMix64` Salt Multiplication Overflow Without Explicit `u64` Type
+
+- **Ticket / Files:** T28 (`crates/oracle/tests/history_cases.rs`)
+- **Symptom:** `generators_are_deterministic_and_meet_minimum_counts` panicked in debug mode with `attempt to multiply with overflow` on `salt * 0x9E37_79B9_7F4A_7C15` (`salt == 2`); switching to `salt.wrapping_mul(...)` alone failed with `E0689: can't call method wrapping_mul on ambiguous numeric type {integer}`.
+- **Root Cause:** `let salt = match model { ... }` inferred `{integer}` rather than `u64` until typed, and debug overflow checks trapped the golden-ratio constant multiplication.
+- **Fix / Workaround:** Annotated `let salt: u64 = match model { ... }` and used `salt.wrapping_mul(0x9E37_79B9_7F4A_7C15)`. No other compiler, Clippy, or oracle issues arose in `T28`.
+- **Rule for Future Agents:** **Type integer seed/salt bindings explicitly as `u64` and use `wrapping_mul`/`wrapping_add` for `SplitMix64` constants.**

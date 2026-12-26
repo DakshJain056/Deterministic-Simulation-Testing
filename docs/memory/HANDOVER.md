@@ -440,3 +440,31 @@
 - **Determinism / WASM parity:** not required by roadmap for factory/docs-only changes (zero runtime/oracle/recorder diffs).
 - **Evidence:** Local Git directory `.git/ticket-evidence/Q00/` (`reuse.json`, `candidate-diff.log`, `q00-gate.log`, `worktree-gate.log`, `worktree-gate.exit`).
 - **Remaining uncertainty / open items:** `ship_ticket.sh` still relies on caller-supplied `TMPDIR`/`CARGO_TARGET_DIR` to stay off `/tmp` tmpfs (`GOTCHA-026`). `T28` (`Preserve the independent reference checker`, Pass 1, suggested model Sol) is now unblocked.
+
+## Handover — T28: Preserve the independent reference checker
+
+- **Date:** 2026-12-26 (suggested worker Sol; executed on Gemini Helium)
+- **Files:** `crates/oracle/tests/history_cases.rs`, `crates/oracle/tests/reference_models.rs`, `specs/STATUS.md` (`T28` `DONE`), `docs/memory/DECISIONS.md` (`ADR-032`), `docs/memory/WORKAROUNDS_AND_GOTCHAS.md` (`GOTCHA-027`), and this handover.
+- **Decisions & Gotchas Logged:** `ADR-032`, `GOTCHA-027`.
+- Reuse: preflight query `check_linearizability|check_generic_linearizability|SingleKeyModel|SplitMix|ChaCha|HistoryOp|OpRecord` (264 hits in `HEAD` plus `git grep` for `fn (mk_|make_|build_|gen_|reference|brute)|sample_valid|sample_buggy`); reused public contract types (`OpRecord`, `KvCommand`, `KvResult`, `HistoryOp`, `GenericOp`, `GenericResult`, `ModelKind`) and checked-in fixtures `examples/sample_valid_kv.jsonl` and `examples/sample_buggy_lock.jsonl` parsed via `serde_json`. Deliberately did NOT reuse `SingleKeyModel::apply`, `apply_model`, `validate_*`, `parse_jsonl_history`, pruning, bitsets, or production DFS.
+- Diff: `ticket_quality.py report T28` measured production `+0/-0`, tests `+1994/-0` (`crates/oracle/tests/history_cases.rs` `+1344/-0`, `crates/oracle/tests/reference_models.rs` `+650/-0`); zero `src/`, `Cargo.toml`, `Cargo.lock`, or contract edits.
+- Duplication: intentional independence — `ref_v1_apply`/`ref_v2_apply` in `reference_models.rs` are deliberately decoupled from both production transitions and `timeline_v1_step`/`timeline_v2_step` in `history_cases.rs` (`ADR-032`); targeted builders (`build_targeted_v1_cases`, `build_targeted_v2_cases`) share local `mk`/`put`/`cas` closures, and `V1`/`V2` generators stay separate because their types and CAS conventions diverge.
+- Safety: zero production changes to Raft safety or Oracle semantics; all `12,920` deterministic bounded histories matched the independent reference with `0` disagreements, `0` inconclusives, and `0` invalid records, and deliberate response perturbations on both V1 and V2 triggered expected disagreement reports.
+- **Regression & corpus metrics (`.git/ticket-evidence/T28/test-oracle-ref-debug.log`):**
+  - `V1`: `total=2408 valid=1215 violation=1193 inconclusive=0 invalid=0 disagreements=0`
+  - `V1-targeted`: `total=8 valid=5 violation=3 inconclusive=0 invalid=0 disagreements=0` (includes post-swap valid vs pre-swap rejected, indeterminate `Put` seen only via swapping `CAS` expected, `NotLeader`/`Error` & indeterminate `Get`, zero-length touching intervals, `u64::MAX` read, multi-key failure, ABA indeterminate `CAS` chain)
+  - `V2-targeted`: `total=10 valid=6 violation=4 inconclusive=0 invalid=0 disagreements=0` (includes pre-swap valid vs post-swap rejected, indeterminate `Delete`, re-entrant `Lock`, `Counter` `i64::MAX` indeterminate overflow vs completed wrap, `Queue` FIFO vs LIFO & indeterminate enqueue consumed, `Register` `u64::MAX`)
+  - `V2-fixtures`: `total=2 valid=1 violation=1 inconclusive=0 invalid=0 disagreements=0` (`sample_valid_kv.jsonl`, `sample_buggy_lock.jsonl`)
+  - `V2/kv`: `total=2100 valid=1142 violation=958 inconclusive=0 invalid=0 disagreements=0`
+  - `V2/register`: `total=2100 valid=1190 violation=910 inconclusive=0 invalid=0 disagreements=0`
+  - `V2/lock`: `total=2100 valid=959 violation=1141 inconclusive=0 invalid=0 disagreements=0`
+  - `V2/counter`: `total=2100 valid=785 violation=1315 inconclusive=0 invalid=0 disagreements=0`
+  - `V2/queue`: `total=2100 valid=1183 violation=917 inconclusive=0 invalid=0 disagreements=0`
+  - Perturbation check (`harness_detects_deliberately_perturbed_expected_response`): caught both V1 and V2 `reference=Valid vs production=Violation` with `inconclusive=0`.
+- **Exact verification commands & results:**
+  - `TMPDIR="$EV/tmp" RUST_TEST_THREADS=1 cargo test --locked -p oracle --test history_cases --test reference_models -- --nocapture`: exit `0` (`history_cases`: 1 in `0.08s`, `reference_models`: 5 in `0.32s`).
+  - `TMPDIR="$EV/tmp" RUST_TEST_THREADS=1 cargo test --locked --release -p oracle`: exit `0` (`oracle` lib: 58 in `2.78s`, `history_cases`: 1 in `0.04s`, `reference_models`: 5 in `0.11s`).
+  - `TMPDIR="$EV/tmp" RUST_TEST_THREADS=1 CARGO_BUILD_JOBS=2 ./scripts/gate_ticket.sh`: exit `0` — `OK: raft-core is strictly Sans-IO.`, Clippy `-D warnings` OK (only benign `clippy.toml:13` `rand::rng` warning per `GOTCHA-003`), `PASS: All mechanical gates succeeded!`, `130` passed, `0` failed, `0` ignored (`chaos-cli`: 13 in `23.31s`, `chaos-proxy`: 13 in `0.09s`, `chaos-wasm`: 6 in `5.10s`, `oracle` lib: 58 in `11.97s`, `history_cases`: 1 in `0.10s`, `reference_models`: 5 in `0.36s`, `raft-core`: 19 in `0.01s`, `real-runtime`: 4 in `0.03s`, `sim-kernel` unit: 10 in `1.32s`, `phase2_cluster`: 1 in `35.17s`).
+  - `TMPDIR="$EV/tmp" ./scripts/check_determinism.sh 42 apocalypse 30s`: exit `0` — Run 1 & Run 2 Blake3: `00160bd3cd3e36e04a985c4ca6bbddb8379178160b17c0d420bf3a05c08a3fe9`.
+- **Evidence:** Local Git directory `.git/ticket-evidence/T28/` (`reuse.json`, `test-oracle-debug.log`, `test-oracle-ref-debug.log`, `test-oracle-release.log`, `test-oracle-release.exit`, `worktree-gate.log`, `worktree-gate.exit`, `determinism.log`, `determinism.exit`).
+- **Remaining uncertainty / open items:** Exhaustive subset enumeration is intentionally bounded to small histories (`<= 16` indeterminate ops, `1..=5` ops per key in random cases); large-history stack/budget behavior stays verified by `T27` unit tests, and executed `wasm32` parity awaits `T39`. Next ticket: `Q01` (`Retain partial verdicts in backend exports`, Pass Q, suggested model Sol; `Q02` also unlocked).
