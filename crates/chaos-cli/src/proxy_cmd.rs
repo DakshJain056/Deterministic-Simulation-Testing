@@ -323,6 +323,148 @@ with open(pidfile, "w") as f:
 time.sleep(60)
 "#;
 
+    const ZERO_CHAOS_TOML: &str = "\n[chaos]\n\
+drop_prob = 0.0\n\
+min_delay_ms = 0\n\
+max_delay_ms = 0\n\
+partition_interval_secs = 0\n\
+crash_interval_secs = 0\n\
+heal_window_secs = 1\n";
+
+    const VALID_KV_JSONL: &str = concat!(
+        "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":100,\"complete_ns\":200,\"op\":{\"type\":\"Put\",\"value\":\"v1\"},\"result\":{\"type\":\"Ok\"}}\n",
+        "{\"op_id\":2,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":300,\"complete_ns\":400,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"v1\"}}\n",
+    );
+
+    const BUGGY_LOCK_JSONL: &str = concat!(
+        "{\"op_id\":1,\"client_id\":1,\"key\":\"lock:a\",\"invoke_ns\":100,\"complete_ns\":500,\"op\":{\"type\":\"Acquire\",\"owner\":\"A\"},\"result\":{\"type\":\"Bool\",\"ok\":true}}\n",
+        "{\"op_id\":2,\"client_id\":2,\"key\":\"lock:a\",\"invoke_ns\":200,\"complete_ns\":600,\"op\":{\"type\":\"Acquire\",\"owner\":\"B\"},\"result\":{\"type\":\"Bool\",\"ok\":true}}\n",
+    );
+
+    struct ProxyTomlSpec<'a> {
+        duration_secs: u64,
+        seed: u64,
+        model: &'a str,
+        run_extra: &'a str,
+        chaos_toml: &'a str,
+    }
+
+    impl<'a> ProxyTomlSpec<'a> {
+        fn new(seed: u64, model: &'a str) -> Self {
+            Self {
+                duration_secs: 1,
+                seed,
+                model,
+                run_extra: "",
+                chaos_toml: "",
+            }
+        }
+    }
+
+    fn format_args_toml(args: &[String]) -> String {
+        args.iter()
+            .map(|a| format!("\"{a}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn node_toml(
+        id: u32,
+        listen_port: u16,
+        proxy_port: u16,
+        script: &Path,
+        extra_args: &[String],
+    ) -> String {
+        let mut args = Vec::with_capacity(extra_args.len() + 1);
+        args.push(script.display().to_string());
+        args.extend(extra_args.iter().cloned());
+        format!(
+            "\n[[nodes]]\nid = {id}\nlisten_addr = \"127.0.0.1:{listen_port}\"\nproxy_addr = \"127.0.0.1:{proxy_port}\"\ncmd = \"python3\"\nargs = [{}]\n",
+            format_args_toml(&args),
+        )
+    }
+
+    fn echo_node_toml(
+        id: u32,
+        listen_port: u16,
+        proxy_port: u16,
+        echo_py: &Path,
+        pid_file: &Path,
+    ) -> String {
+        node_toml(
+            id,
+            listen_port,
+            proxy_port,
+            echo_py,
+            &[listen_port.to_string(), pid_file.display().to_string()],
+        )
+    }
+
+    fn failing_nodes_toml(fail_node_py: &Path, pid_files: &[PathBuf]) -> String {
+        let mut out = String::new();
+        for (id, pid_path) in pid_files.iter().enumerate() {
+            out.push_str(&node_toml(
+                id as u32,
+                pick_free_port(),
+                pick_free_port(),
+                fail_node_py,
+                &[pid_path.display().to_string()],
+            ));
+        }
+        out
+    }
+
+    fn workload_toml(script: &Path, extra_args: &[String]) -> String {
+        let mut args = Vec::with_capacity(extra_args.len() + 1);
+        args.push(script.display().to_string());
+        args.extend(extra_args.iter().cloned());
+        format!(
+            "\n[workload]\ncmd = \"python3\"\nargs = [{}]\n",
+            format_args_toml(&args),
+        )
+    }
+
+    fn write_proxy_toml(
+        path: &Path,
+        spec: &ProxyTomlSpec<'_>,
+        nodes_toml: &str,
+        workload_section: &str,
+    ) {
+        fs::write(
+            path,
+            format!(
+                "[run]\nduration_secs = {}\nseed = {}\nmodel = \"{}\"\n{}{}{}{}",
+                spec.duration_secs,
+                spec.seed,
+                spec.model,
+                spec.run_extra,
+                nodes_toml,
+                spec.chaos_toml,
+                workload_section,
+            ),
+        )
+        .unwrap();
+    }
+
+    fn write_single_node_config(
+        dir: &Path,
+        label: &str,
+        spec: &ProxyTomlSpec<'_>,
+        node_toml_fn: impl FnOnce(u16, u16, &Path) -> String,
+        workload: Option<(&Path, Vec<String>)>,
+    ) -> (PathBuf, PathBuf) {
+        let listen_port = pick_free_port();
+        let proxy_port = pick_free_port();
+        let pid_file = dir.join(format!("{label}.pid"));
+        let cfg_file = dir.join(format!("{label}.toml"));
+        let nodes = node_toml_fn(listen_port, proxy_port, &pid_file);
+        let wl = workload
+            .map(|(script, args)| workload_toml(script, &args))
+            .unwrap_or_default();
+        write_proxy_toml(&cfg_file, spec, &nodes, &wl);
+        (cfg_file, pid_file)
+    }
+
     #[test]
     fn cli_proxy_test_valid_and_buggy_e2e_with_clean_teardown() {
         let dir = unique_dir("e2e");
@@ -339,43 +481,21 @@ time.sleep(60)
         let pid_file = dir.join("node0.pid");
         let ops_file = dir.join("valid_ops.jsonl");
         let toml_valid = dir.join("valid.toml");
-        fs::write(
+        write_proxy_toml(
             &toml_valid,
-            format!(
-                r#"
-[run]
-duration_secs = 2
-seed = 42
-model = "kv"
-shrink = true
-ops_log = "{ops}"
-
-[[nodes]]
-id = 0
-listen_addr = "127.0.0.1:{listen_port}"
-proxy_addr = "127.0.0.1:{proxy_port}"
-cmd = "python3"
-args = ["{node_py}", "{listen_port}", "{pid_file}"]
-
-[chaos]
-drop_prob = 0.0
-min_delay_ms = 0
-max_delay_ms = 0
-partition_interval_secs = 0
-crash_interval_secs = 0
-heal_window_secs = 1
-
-[workload]
-cmd = "python3"
-args = ["{client_py}", "{proxy_port}", "{{ops_log}}", "valid"]
-"#,
-                ops = ops_file.display(),
-                node_py = node_py.display(),
-                pid_file = pid_file.display(),
-                client_py = client_py.display(),
+            &ProxyTomlSpec {
+                duration_secs: 2,
+                seed: 42,
+                model: "kv",
+                run_extra: &format!("shrink = true\nops_log = \"{}\"\n", ops_file.display()),
+                chaos_toml: ZERO_CHAOS_TOML,
+            },
+            &echo_node_toml(0, listen_port, proxy_port, &node_py, &pid_file),
+            &workload_toml(
+                &client_py,
+                &[proxy_port.to_string(), "{ops_log}".into(), "valid".into()],
             ),
-        )
-        .unwrap();
+        );
 
         let parsed = Cli::try_parse_from([
             "chaos-cli",
@@ -401,34 +521,25 @@ args = ["{client_py}", "{proxy_port}", "{{ops_log}}", "valid"]
         let ops_file_rw = dir.join("rewritten_ops.jsonl");
         fs::write(&ops_file_rw, stale_marker).unwrap();
         let toml_rw = dir.join("valid_rewrite.toml");
-        fs::write(
+        write_proxy_toml(
             &toml_rw,
-            format!(
-                r#"
-[run]
-duration_secs = 1
-seed = 43
-model = "kv"
-ops_log = "{ops}"
-
-[[nodes]]
-id = 0
-listen_addr = "127.0.0.1:{listen_port_rw}"
-proxy_addr = "127.0.0.1:{proxy_port_rw}"
-cmd = "python3"
-args = ["{node_py}", "{listen_port_rw}", "{pid_file_rw}"]
-
-[workload]
-cmd = "python3"
-args = ["{client_py}", "{proxy_port_rw}", "{ops}", "valid"]
-"#,
-                ops = ops_file_rw.display(),
-                node_py = node_py.display(),
-                pid_file_rw = pid_file_rw.display(),
-                client_py = client_py.display(),
+            &ProxyTomlSpec {
+                duration_secs: 1,
+                seed: 43,
+                model: "kv",
+                run_extra: &format!("ops_log = \"{}\"\n", ops_file_rw.display()),
+                chaos_toml: "",
+            },
+            &echo_node_toml(0, listen_port_rw, proxy_port_rw, &node_py, &pid_file_rw),
+            &workload_toml(
+                &client_py,
+                &[
+                    proxy_port_rw.to_string(),
+                    ops_file_rw.display().to_string(),
+                    "valid".into(),
+                ],
             ),
-        )
-        .unwrap();
+        );
         assert_eq!(execute_proxy_test(&toml_rw), 0);
         assert_eq!(fs::read_to_string(&ops_file_rw).unwrap(), stale_marker);
         assert_pid_reaped(&pid_file_rw);
@@ -440,45 +551,29 @@ args = ["{client_py}", "{proxy_port_rw}", "{ops}", "valid"]
         let ops_file2 = dir.join("buggy_lock.jsonl");
         let html_file2 = dir.join("lock_report.html");
         let toml_bug = dir.join("buggy.toml");
-        fs::write(
+        write_proxy_toml(
             &toml_bug,
-            format!(
-                r#"
-[run]
-duration_secs = 2
-seed = 7
-model = "lock"
-shrink = true
-html_report = "{html}"
-ops_log = "{ops}"
-
-[[nodes]]
-id = 0
-listen_addr = "127.0.0.1:{listen_port2}"
-proxy_addr = "127.0.0.1:{proxy_port2}"
-cmd = "python3"
-args = ["{node_py}", "{listen_port2}", "{pid_file2}"]
-
-[chaos]
-drop_prob = 0.0
-min_delay_ms = 0
-max_delay_ms = 0
-partition_interval_secs = 0
-crash_interval_secs = 0
-heal_window_secs = 1
-
-[workload]
-cmd = "python3"
-args = ["{client_py}", "{proxy_port2}", "{ops}", "buggy_lock"]
-"#,
-                html = html_file2.display(),
-                ops = ops_file2.display(),
-                node_py = node_py.display(),
-                pid_file2 = pid_file2.display(),
-                client_py = client_py.display(),
+            &ProxyTomlSpec {
+                duration_secs: 2,
+                seed: 7,
+                model: "lock",
+                run_extra: &format!(
+                    "shrink = true\nhtml_report = \"{}\"\nops_log = \"{}\"\n",
+                    html_file2.display(),
+                    ops_file2.display(),
+                ),
+                chaos_toml: ZERO_CHAOS_TOML,
+            },
+            &echo_node_toml(0, listen_port2, proxy_port2, &node_py, &pid_file2),
+            &workload_toml(
+                &client_py,
+                &[
+                    proxy_port2.to_string(),
+                    ops_file2.display().to_string(),
+                    "buggy_lock".into(),
+                ],
             ),
-        )
-        .unwrap();
+        );
 
         assert_eq!(execute_proxy_test(&toml_bug), 1);
         let html = fs::read_to_string(&html_file2).expect("HTML report written");
@@ -503,71 +598,35 @@ args = ["{client_py}", "{proxy_port2}", "{ops}", "buggy_lock"]
         fs::write(&sleep_node_py, MOCK_SLEEP_NODE_PY).unwrap();
         fs::write(&workload_py, MOCK_FAULTY_WORKLOAD_PY).unwrap();
 
-        let valid_ops = concat!(
-            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":100,\"complete_ns\":200,\"op\":{\"type\":\"Put\",\"value\":\"v1\"},\"result\":{\"type\":\"Ok\"}}\n",
-            "{\"op_id\":2,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":300,\"complete_ns\":400,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"v1\"}}\n"
-        );
         let stale_ops = dir.join("stale_valid.jsonl");
-        fs::write(&stale_ops, valid_ops).unwrap();
+        fs::write(&stale_ops, VALID_KV_JSONL).unwrap();
+        let ops_extra = format!("ops_log = \"{}\"\n", stale_ops.display());
 
         // 1. Default verify mode without [workload] rejects config (even with stale valid file).
-        let lp_missing = pick_free_port();
-        let pp_missing = pick_free_port();
-        let toml_missing_wl = dir.join("missing_workload.toml");
-        fs::write(
-            &toml_missing_wl,
-            format!(
-                r#"
-[run]
-duration_secs = 1
-seed = 1
-model = "kv"
-ops_log = "{ops}"
-
-[[nodes]]
-id = 0
-listen_addr = "127.0.0.1:{lp_missing}"
-proxy_addr = "127.0.0.1:{pp_missing}"
-cmd = "python3"
-args = ["{echo_py}", "{lp_missing}", "{pid}"]
-"#,
-                ops = stale_ops.display(),
-                echo_py = echo_py.display(),
-                pid = dir.join("missing_wl.pid").display(),
-            ),
-        )
-        .unwrap();
+        let (toml_missing_wl, _) = write_single_node_config(
+            &dir,
+            "missing_wl",
+            &ProxyTomlSpec {
+                run_extra: &ops_extra,
+                ..ProxyTomlSpec::new(1, "kv")
+            },
+            |lp, pp, pid| echo_node_toml(0, lp, pp, &echo_py, pid),
+            None,
+        );
         assert_eq!(execute_proxy_test(&toml_missing_wl), 2);
 
         // 2. Explicit infra-only run succeeds when node is ready, without touching stale ops_log.
-        let lp_infra = pick_free_port();
-        let pp_infra = pick_free_port();
-        let pid_infra = dir.join("infra_ok.pid");
-        let toml_infra_ok = dir.join("infra_ok.toml");
-        fs::write(
-            &toml_infra_ok,
-            format!(
-                r#"
-[run]
-duration_secs = 1
-seed = 2
-model = "kv"
-mode = "infra-only"
-ops_log = "{ops}"
-
-[[nodes]]
-id = 0
-listen_addr = "127.0.0.1:{lp_infra}"
-proxy_addr = "127.0.0.1:{pp_infra}"
-cmd = "python3"
-args = ["{echo_py}", "{lp_infra}", "{pid}"]
-"#,
-                ops = stale_ops.display(),
-                echo_py = echo_py.display(),
-                pid = pid_infra.display(),
-            ),
-        )
-        .unwrap();
+        let infra_extra = format!("mode = \"infra-only\"\n{ops_extra}");
+        let (toml_infra_ok, pid_infra) = write_single_node_config(
+            &dir,
+            "infra_ok",
+            &ProxyTomlSpec {
+                run_extra: &infra_extra,
+                ..ProxyTomlSpec::new(2, "kv")
+            },
+            |lp, pp, pid| echo_node_toml(0, lp, pp, &echo_py, pid),
+            None,
+        );
         assert_eq!(execute_proxy_test(&toml_infra_ok), 0);
         assert_pid_reaped(&pid_infra);
 
@@ -578,30 +637,15 @@ args = ["{echo_py}", "{lp_infra}", "{pid}"]
             dir.join("fail_i2.pid"),
         ];
         let toml_three_fail_infra = dir.join("three_fail_infra.toml");
-        let mut nodes_toml = String::new();
-        for (id, pid_path) in fail_pids_infra.iter().enumerate() {
-            nodes_toml.push_str(&format!(
-                r#"
-[[nodes]]
-id = {id}
-listen_addr = "127.0.0.1:{lp}"
-proxy_addr = "127.0.0.1:{pp}"
-cmd = "python3"
-args = ["{fail_node_py}", "{pid}"]
-"#,
-                lp = pick_free_port(),
-                pp = pick_free_port(),
-                fail_node_py = fail_node_py.display(),
-                pid = pid_path.display(),
-            ));
-        }
-        fs::write(
+        write_proxy_toml(
             &toml_three_fail_infra,
-            format!(
-                "[run]\nduration_secs = 1\nseed = 3\nmodel = \"kv\"\nmode = \"infra-only\"\n{nodes_toml}"
-            ),
-        )
-        .unwrap();
+            &ProxyTomlSpec {
+                run_extra: "mode = \"infra-only\"\n",
+                ..ProxyTomlSpec::new(3, "kv")
+            },
+            &failing_nodes_toml(&fail_node_py, &fail_pids_infra),
+            "",
+        );
         assert_eq!(execute_proxy_test(&toml_three_fail_infra), 4);
         for pid_path in &fail_pids_infra {
             assert_pid_reaped(pid_path);
@@ -614,33 +658,16 @@ args = ["{fail_node_py}", "{pid}"]
             dir.join("fail_v2.pid"),
         ];
         let sentinel_three = dir.join("three_fail_workload.ran");
-        let mut nodes_toml = String::new();
-        for (id, pid_path) in fail_pids_verify.iter().enumerate() {
-            nodes_toml.push_str(&format!(
-                r#"
-[[nodes]]
-id = {id}
-listen_addr = "127.0.0.1:{lp}"
-proxy_addr = "127.0.0.1:{pp}"
-cmd = "python3"
-args = ["{fail_node_py}", "{pid}"]
-"#,
-                lp = pick_free_port(),
-                pp = pick_free_port(),
-                fail_node_py = fail_node_py.display(),
-                pid = pid_path.display(),
-            ));
-        }
         let toml_three_fail_verify = dir.join("three_fail_verify.toml");
-        fs::write(
+        write_proxy_toml(
             &toml_three_fail_verify,
-            format!(
-                "[run]\nduration_secs = 1\nseed = 4\nmodel = \"kv\"\n{nodes_toml}\n[workload]\ncmd = \"python3\"\nargs = [\"{}\", \"sentinel\", \"{}\"]\n",
-                workload_py.display(),
-                sentinel_three.display(),
+            &ProxyTomlSpec::new(4, "kv"),
+            &failing_nodes_toml(&fail_node_py, &fail_pids_verify),
+            &workload_toml(
+                &workload_py,
+                &["sentinel".into(), sentinel_three.display().to_string()],
             ),
-        )
-        .unwrap();
+        );
         assert_eq!(execute_proxy_test(&toml_three_fail_verify), 4);
         assert!(!sentinel_three.exists(), "workload must not start when nodes fail");
         for pid_path in &fail_pids_verify {
@@ -648,39 +675,20 @@ args = ["{fail_node_py}", "{pid}"]
         }
 
         // 5. Startup timeout -> exit 4, workload never spawned, node PID reaped.
-        let pid_timeout = dir.join("timeout_node.pid");
         let sentinel_timeout = dir.join("timeout_workload.ran");
-        let toml_timeout = dir.join("startup_timeout.toml");
-        fs::write(
-            &toml_timeout,
-            format!(
-                r#"
-[run]
-duration_secs = 1
-seed = 5
-model = "kv"
-startup_timeout_ms = 250
-
-[[nodes]]
-id = 0
-listen_addr = "127.0.0.1:{lp}"
-proxy_addr = "127.0.0.1:{pp}"
-cmd = "python3"
-args = ["{sleep_node_py}", "{pid}"]
-
-[workload]
-cmd = "python3"
-args = ["{workload_py}", "sentinel", "{sentinel}"]
-"#,
-                lp = pick_free_port(),
-                pp = pick_free_port(),
-                sleep_node_py = sleep_node_py.display(),
-                pid = pid_timeout.display(),
-                workload_py = workload_py.display(),
-                sentinel = sentinel_timeout.display(),
-            ),
-        )
-        .unwrap();
+        let (toml_timeout, pid_timeout) = write_single_node_config(
+            &dir,
+            "timeout_node",
+            &ProxyTomlSpec {
+                run_extra: "startup_timeout_ms = 250\n",
+                ..ProxyTomlSpec::new(5, "kv")
+            },
+            |lp, pp, pid| node_toml(0, lp, pp, &sleep_node_py, &[pid.display().to_string()]),
+            Some((
+                &workload_py,
+                vec!["sentinel".into(), sentinel_timeout.display().to_string()],
+            )),
+        );
         assert_eq!(execute_proxy_test(&toml_timeout), 4);
         assert!(
             !sentinel_timeout.exists(),
@@ -691,7 +699,7 @@ args = ["{workload_py}", "sentinel", "{sentinel}"]
         // 6. Verify-mode workload/artifact failures must all exit 4 and reap all children.
         let wrong_path = dir.join("wrong_hardcoded_ops.jsonl");
         let symlink_target = dir.join("symlink_target.jsonl");
-        fs::write(&symlink_target, valid_ops).unwrap();
+        fs::write(&symlink_target, VALID_KV_JSONL).unwrap();
         let cases: &[(&str, &str, Option<&Path>)] = &[
             ("stale_noop", "noop", None),
             ("stale_wrong_path", "write_wrong_path", Some(&wrong_path)),
@@ -703,42 +711,20 @@ args = ["{workload_py}", "sentinel", "{sentinel}"]
             ("signaled_workload", "sigterm", None),
         ];
         for (idx, (label, mode, extra)) in cases.iter().enumerate() {
-            let lp = pick_free_port();
-            let pp = pick_free_port();
-            let pid_file = dir.join(format!("{label}.pid"));
-            let cfg_file = dir.join(format!("{label}.toml"));
-            let extra_arg = extra
-                .map(|p| format!(", \"{}\"", p.display()))
-                .unwrap_or_default();
-            fs::write(
-                &cfg_file,
-                format!(
-                    r#"
-[run]
-duration_secs = 1
-seed = {seed}
-model = "kv"
-ops_log = "{ops}"
-
-[[nodes]]
-id = 0
-listen_addr = "127.0.0.1:{lp}"
-proxy_addr = "127.0.0.1:{pp}"
-cmd = "python3"
-args = ["{echo_py}", "{lp}", "{pid}"]
-
-[workload]
-cmd = "python3"
-args = ["{workload_py}", "{mode}"{extra_arg}]
-"#,
-                    seed = 10 + idx,
-                    ops = stale_ops.display(),
-                    echo_py = echo_py.display(),
-                    pid = pid_file.display(),
-                    workload_py = workload_py.display(),
-                ),
-            )
-            .unwrap();
+            let mut args = vec![(*mode).to_string()];
+            if let Some(p) = extra {
+                args.push(p.display().to_string());
+            }
+            let (cfg_file, pid_file) = write_single_node_config(
+                &dir,
+                label,
+                &ProxyTomlSpec {
+                    run_extra: &ops_extra,
+                    ..ProxyTomlSpec::new(10 + idx as u64, "kv")
+                },
+                |lp, pp, pid| echo_node_toml(0, lp, pp, &echo_py, pid),
+                Some((&workload_py, args)),
+            );
             assert_eq!(
                 execute_proxy_test(&cfg_file),
                 4,
@@ -749,39 +735,16 @@ args = ["{workload_py}", "{mode}"{extra_arg}]
 
         // 6b. Malformed session ops_log (reversed interval or missing result) -> exit 2 (invalid_input).
         for (idx, label) in ["reversed", "missing_result"].iter().enumerate() {
-            let lp = pick_free_port();
-            let pp = pick_free_port();
-            let pid_file = dir.join(format!("{label}.pid"));
-            let cfg_file = dir.join(format!("{label}.toml"));
-            fs::write(
-                &cfg_file,
-                format!(
-                    r#"
-[run]
-duration_secs = 1
-seed = {seed}
-model = "kv"
-ops_log = "{ops}"
-
-[[nodes]]
-id = 0
-listen_addr = "127.0.0.1:{lp}"
-proxy_addr = "127.0.0.1:{pp}"
-cmd = "python3"
-args = ["{echo_py}", "{lp}", "{pid}"]
-
-[workload]
-cmd = "python3"
-args = ["{workload_py}", "{label}"]
-"#,
-                    seed = 50 + idx,
-                    ops = stale_ops.display(),
-                    echo_py = echo_py.display(),
-                    pid = pid_file.display(),
-                    workload_py = workload_py.display(),
-                ),
-            )
-            .unwrap();
+            let (cfg_file, pid_file) = write_single_node_config(
+                &dir,
+                label,
+                &ProxyTomlSpec {
+                    run_extra: &ops_extra,
+                    ..ProxyTomlSpec::new(50 + idx as u64, "kv")
+                },
+                |lp, pp, pid| echo_node_toml(0, lp, pp, &echo_py, pid),
+                Some((&workload_py, vec![(*label).to_string()])),
+            );
             assert_eq!(
                 execute_proxy_test(&cfg_file),
                 2,
@@ -791,45 +754,25 @@ args = ["{workload_py}", "{label}"]
         }
 
         // 7. Hung workload -> killed after grace timeout, exit 4, both PIDs reaped.
-        let lp_hang = pick_free_port();
-        let pp_hang = pick_free_port();
-        let pid_hang_node = dir.join("hang_node.pid");
         let pid_hang_wl = dir.join("hang_wl.pid");
-        let toml_hang = dir.join("hang.toml");
-        fs::write(
-            &toml_hang,
-            format!(
-                r#"
-[run]
-duration_secs = 1
-seed = 99
-model = "kv"
-ops_log = "{ops}"
-
-[[nodes]]
-id = 0
-listen_addr = "127.0.0.1:{lp_hang}"
-proxy_addr = "127.0.0.1:{pp_hang}"
-cmd = "python3"
-args = ["{echo_py}", "{lp_hang}", "{node_pid}"]
-
-[workload]
-cmd = "python3"
-args = ["{workload_py}", "hang", "{wl_pid}"]
-"#,
-                ops = stale_ops.display(),
-                echo_py = echo_py.display(),
-                node_pid = pid_hang_node.display(),
-                workload_py = workload_py.display(),
-                wl_pid = pid_hang_wl.display(),
-            ),
-        )
-        .unwrap();
+        let (toml_hang, pid_hang_node) = write_single_node_config(
+            &dir,
+            "hang_node",
+            &ProxyTomlSpec {
+                run_extra: &ops_extra,
+                ..ProxyTomlSpec::new(99, "kv")
+            },
+            |lp, pp, pid| echo_node_toml(0, lp, pp, &echo_py, pid),
+            Some((
+                &workload_py,
+                vec!["hang".into(), pid_hang_wl.display().to_string()],
+            )),
+        );
         assert_eq!(execute_proxy_test(&toml_hang), 4);
         assert_pid_reaped(&pid_hang_wl);
         assert_pid_reaped(&pid_hang_node);
 
-        assert_eq!(fs::read_to_string(&stale_ops).unwrap(), valid_ops);
+        assert_eq!(fs::read_to_string(&stale_ops).unwrap(), VALID_KV_JSONL);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -856,14 +799,6 @@ with open(src, "r") as r, open(ops_path, "w") as w:
         )
         .unwrap();
 
-        let valid_kv = concat!(
-            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":100,\"complete_ns\":200,\"op\":{\"type\":\"Put\",\"value\":\"v1\"},\"result\":{\"type\":\"Ok\"}}\n",
-            "{\"op_id\":2,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":300,\"complete_ns\":400,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"v1\"}}\n",
-        );
-        let buggy_lock = concat!(
-            "{\"op_id\":1,\"client_id\":1,\"key\":\"lock:a\",\"invoke_ns\":100,\"complete_ns\":500,\"op\":{\"type\":\"Acquire\",\"owner\":\"A\"},\"result\":{\"type\":\"Bool\",\"ok\":true}}\n",
-            "{\"op_id\":2,\"client_id\":2,\"key\":\"lock:a\",\"invoke_ns\":200,\"complete_ns\":600,\"op\":{\"type\":\"Acquire\",\"owner\":\"B\"},\"result\":{\"type\":\"Bool\",\"ok\":true}}\n",
-        );
         let partial_kv = concat!(
             "{\"op_id\":1,\"client_id\":1,\"key\":\"a_big\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"1\"},\"result\":{\"type\":\"Ok\"}}\n",
             "{\"op_id\":2,\"client_id\":1,\"key\":\"a_big\",\"invoke_ns\":11,\"complete_ns\":20,\"op\":{\"type\":\"Put\",\"value\":\"2\"},\"result\":{\"type\":\"Ok\"}}\n",
@@ -896,26 +831,20 @@ with open(src, "r") as r, open(ops_path, "w") as w:
          -> (u8, usize, usize, usize, Option<String>) {
             let src_file = dir.join(format!("{label}_src.jsonl"));
             fs::write(&src_file, src_content).unwrap();
-            let lp = pick_free_port();
-            let pp = pick_free_port();
-            let pid_file = dir.join(format!("{label}.pid"));
             let html_line = html_out
                 .map(|p| format!("html_report = \"{}\"\n", p.display()))
                 .unwrap_or_default();
-            let cfg_file = dir.join(format!("{label}.toml"));
-            fs::write(
-                &cfg_file,
-                format!(
-                    "[run]\nduration_secs = 1\nseed = {seed}\nmodel = \"{model}\"\nshrink = {shrink}\n{html_line}\n\
-                     [[nodes]]\nid = 0\nlisten_addr = \"127.0.0.1:{lp}\"\nproxy_addr = \"127.0.0.1:{pp}\"\ncmd = \"python3\"\nargs = [\"{echo}\", \"{lp}\", \"{pid}\"]\n\n\
-                     [workload]\ncmd = \"python3\"\nargs = [\"{writer}\", \"{src}\"]\n",
-                    echo = echo_py.display(),
-                    pid = pid_file.display(),
-                    writer = writer_py.display(),
-                    src = src_file.display(),
-                ),
-            )
-            .unwrap();
+            let run_extra = format!("shrink = {shrink}\n{html_line}");
+            let (cfg_file, pid_file) = write_single_node_config(
+                &dir,
+                label,
+                &ProxyTomlSpec {
+                    run_extra: &run_extra,
+                    ..ProxyTomlSpec::new(seed, model)
+                },
+                |lp, pp, pid| echo_node_toml(0, lp, pp, &echo_py, pid),
+                Some((&writer_py, vec![src_file.display().to_string()])),
+            );
 
             let mut reads = 0usize;
             let mut parses = 0usize;
@@ -971,8 +900,16 @@ with open(src, "r") as r, open(ops_path, "w") as w:
         let default_cfg = LinearizabilityConfig::default();
 
         // 1. Valid session overwritten with violating JSON after read -> still exits 0, 1 pass each.
-        let (exit, r, p, a, _) =
-            run_case("valid_mut", "kv", false, None, valid_kv, Some(buggy_lock), &default_cfg, 100);
+        let (exit, r, p, a, _) = run_case(
+            "valid_mut",
+            "kv",
+            false,
+            None,
+            VALID_KV_JSONL,
+            Some(BUGGY_LOCK_JSONL),
+            &default_cfg,
+            100,
+        );
         assert_eq!((exit, r, p, a), (0, 1, 1, 1));
 
         // 2. Failing lock session overwritten with valid KV after read -> still exits 1 with HTML report.
@@ -982,8 +919,8 @@ with open(src, "r") as r, open(ops_path, "w") as w:
             "lock",
             true,
             Some(&lock_html),
-            buggy_lock,
-            Some(valid_kv),
+            BUGGY_LOCK_JSONL,
+            Some(VALID_KV_JSONL),
             &default_cfg,
             101,
         );
@@ -999,7 +936,7 @@ with open(src, "r") as r, open(ops_path, "w") as w:
             false,
             Some(&partial_html),
             partial_kv,
-            Some(valid_kv),
+            Some(VALID_KV_JSONL),
             &LinearizabilityConfig { max_nodes: 2 },
             102,
         );
@@ -1013,7 +950,7 @@ with open(src, "r") as r, open(ops_path, "w") as w:
             "kv",
             false,
             None,
-            valid_kv,
+            VALID_KV_JSONL,
             None,
             &LinearizabilityConfig { max_nodes: 1 },
             103,

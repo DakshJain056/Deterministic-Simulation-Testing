@@ -1121,6 +1121,296 @@ mod tests {
         }
     }
 
+    fn put_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        value: &str,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+    ) -> HistoryOp {
+        mk_op(
+            op_id,
+            client_id,
+            key,
+            invoke_ns,
+            complete_ns,
+            GenericOp::Put {
+                value: value.into(),
+            },
+            complete_ns.map(|_| GenericResult::Ok),
+        )
+    }
+
+    fn get_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+        value: Option<&str>,
+    ) -> HistoryOp {
+        mk_op(
+            op_id,
+            client_id,
+            key,
+            invoke_ns,
+            complete_ns,
+            GenericOp::Get,
+            Some(GenericResult::Value {
+                value: value.map(str::to_string),
+            }),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cas_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        expected: Option<&str>,
+        new_value: &str,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+        outcome: Option<(bool, Option<&str>)>,
+    ) -> HistoryOp {
+        mk_op(
+            op_id,
+            client_id,
+            key,
+            invoke_ns,
+            complete_ns,
+            GenericOp::Cas {
+                expected: expected.map(str::to_string),
+                new_value: new_value.into(),
+            },
+            outcome.map(|(swapped, current)| GenericResult::CasResult {
+                swapped,
+                current: current.map(str::to_string),
+            }),
+        )
+    }
+
+    fn delete_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+    ) -> HistoryOp {
+        mk_op(
+            op_id,
+            client_id,
+            key,
+            invoke_ns,
+            complete_ns,
+            GenericOp::Delete,
+            complete_ns.map(|_| GenericResult::Ok),
+        )
+    }
+
+    fn acquire_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        owner: &str,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+        ok: Option<bool>,
+    ) -> HistoryOp {
+        mk_op(
+            op_id,
+            client_id,
+            key,
+            invoke_ns,
+            complete_ns,
+            GenericOp::Acquire {
+                owner: owner.into(),
+            },
+            ok.map(|ok| GenericResult::Bool { ok }),
+        )
+    }
+
+    fn release_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        owner: &str,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+    ) -> HistoryOp {
+        mk_op(
+            op_id,
+            client_id,
+            key,
+            invoke_ns,
+            complete_ns,
+            GenericOp::Release {
+                owner: owner.into(),
+            },
+            complete_ns.map(|_| GenericResult::Bool { ok: true }),
+        )
+    }
+
+    fn current_owner_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+        owner: Option<&str>,
+    ) -> HistoryOp {
+        mk_op(
+            op_id,
+            client_id,
+            key,
+            invoke_ns,
+            complete_ns,
+            GenericOp::CurrentOwner,
+            Some(GenericResult::Owner {
+                owner: owner.map(str::to_string),
+            }),
+        )
+    }
+
+    fn inc_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        delta: i64,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+        value: Option<i64>,
+    ) -> HistoryOp {
+        mk_op(
+            op_id,
+            client_id,
+            key,
+            invoke_ns,
+            complete_ns,
+            GenericOp::Inc { delta },
+            value.map(|value| GenericResult::Int { value }),
+        )
+    }
+
+    fn read_counter_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+        value: i64,
+    ) -> HistoryOp {
+        mk_op(
+            op_id,
+            client_id,
+            key,
+            invoke_ns,
+            complete_ns,
+            GenericOp::ReadCounter,
+            Some(GenericResult::Int { value }),
+        )
+    }
+
+    fn enqueue_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        item: &str,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+    ) -> HistoryOp {
+        mk_op(
+            op_id,
+            client_id,
+            key,
+            invoke_ns,
+            complete_ns,
+            GenericOp::Enqueue { item: item.into() },
+            complete_ns.map(|_| GenericResult::Ok),
+        )
+    }
+
+    fn dequeue_op(
+        op_id: u64,
+        client_id: u64,
+        key: &str,
+        invoke_ns: u64,
+        complete_ns: Option<u64>,
+        item: Option<Option<&str>>,
+    ) -> HistoryOp {
+        mk_op(
+            op_id,
+            client_id,
+            key,
+            invoke_ns,
+            complete_ns,
+            GenericOp::Dequeue,
+            item.map(|it| GenericResult::Item {
+                item: it.map(str::to_string),
+            }),
+        )
+    }
+
+    fn append_seq_reads(
+        out: &mut Vec<HistoryOp>,
+        start_id: u64,
+        client_id: u64,
+        start_t: u64,
+        count: u64,
+        value: Option<&str>,
+    ) {
+        for i in 0..count {
+            let t = start_t + i * 10;
+            out.push(get_op(
+                start_id + i,
+                client_id,
+                "k0",
+                t,
+                Some(t + 5),
+                value,
+            ));
+        }
+    }
+
+    fn word_boundary_history(n: usize, valid: bool) -> Vec<HistoryOp> {
+        let none_reads = if valid { n - 2 } else { n - 3 };
+        let mut ops = Vec::with_capacity(n);
+        ops.push(put_op(1, 1, "k0", "late", 0, None));
+        append_seq_reads(&mut ops, 2, 2, 10, none_reads as u64, None);
+        let t_obs = 10 + (none_reads as u64) * 10;
+        let obs_id = if valid { n as u64 } else { (n - 1) as u64 };
+        ops.push(get_op(obs_id, 3, "k0", t_obs, Some(t_obs + 5), Some("late")));
+        if !valid {
+            let t_stale = t_obs + 10;
+            ops.push(get_op(n as u64, 2, "k0", t_stale, Some(t_stale + 5), None));
+        }
+        ops
+    }
+
+    fn hostile_overlap(writes: u64, end_ns: u64, prefix: &str) -> Vec<HistoryOp> {
+        let mut ops = Vec::with_capacity((writes + 1) as usize);
+        for i in 0..writes {
+            ops.push(put_op(
+                i + 1,
+                i + 1,
+                "k0",
+                &format!("{prefix}{i}"),
+                0,
+                Some(end_ns),
+            ));
+        }
+        ops.push(get_op(
+            writes + 1,
+            writes + 1,
+            "k0",
+            0,
+            Some(end_ns),
+            Some("ghost"),
+        ));
+        ops
+    }
+
     #[test]
     fn parse_jsonl_skips_blanks_and_reports_line_numbers() {
         let valid = r#"
@@ -1156,72 +1446,21 @@ mod tests {
     fn kv_valid_violation_delete_and_indeterminate_cases() {
         // Valid concurrent Put/Get/Cas/Delete with pre-swap CasResult::current.
         let valid = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                Some(50),
-                GenericOp::Put {
-                    value: "v1".into(),
-                },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k0",
-                20,
-                Some(60),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("v1".into()),
-                }),
-            ),
-            mk_op(
-                3,
-                3,
-                "k0",
-                70,
-                None,
-                GenericOp::Put {
-                    value: "v2".into(),
-                },
-                None,
-            ),
-            mk_op(
+            put_op(1, 1, "k0", "v1", 0, Some(50)),
+            get_op(2, 2, "k0", 20, Some(60), Some("v1")),
+            put_op(3, 3, "k0", "v2", 70, None),
+            cas_op(
                 4,
                 4,
                 "k0",
+                Some("v2"),
+                "v3",
                 80,
                 Some(120),
-                GenericOp::Cas {
-                    expected: Some("v2".into()),
-                    new_value: "v3".into(),
-                },
-                Some(GenericResult::CasResult {
-                    swapped: true,
-                    current: Some("v2".into()),
-                }),
+                Some((true, Some("v2"))),
             ),
-            mk_op(
-                5,
-                5,
-                "k0",
-                130,
-                Some(150),
-                GenericOp::Delete,
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                6,
-                6,
-                "k0",
-                160,
-                Some(190),
-                GenericOp::Get,
-                Some(GenericResult::Value { value: None }),
-            ),
+            delete_op(5, 5, "k0", 130, Some(150)),
+            get_op(6, 6, "k0", 160, Some(190), None),
         ];
         assert_eq!(
             check_generic_linearizability(&valid, ModelKind::Kv),
@@ -1229,65 +1468,13 @@ mod tests {
         );
 
         // Chained indeterminate CAS + 20 unobserved timeouts scale cleanly without blowup.
-        let mut chain = vec![mk_op(
-            1,
-            1,
-            "k0",
-            0,
-            Some(10),
-            GenericOp::Put {
-                value: "init".into(),
-            },
-            Some(GenericResult::Ok),
-        )];
+        let mut chain = vec![put_op(1, 1, "k0", "init", 0, Some(10))];
         for i in 0..20u64 {
-            chain.push(mk_op(
-                10 + i,
-                1,
-                "k0",
-                15 + i,
-                None,
-                GenericOp::Put {
-                    value: format!("dead{i}"),
-                },
-                None,
-            ));
+            chain.push(put_op(10 + i, 1, "k0", &format!("dead{i}"), 15 + i, None));
         }
-        chain.push(mk_op(
-            40,
-            2,
-            "k0",
-            40,
-            None,
-            GenericOp::Cas {
-                expected: Some("init".into()),
-                new_value: "mid".into(),
-            },
-            None,
-        ));
-        chain.push(mk_op(
-            41,
-            3,
-            "k0",
-            45,
-            None,
-            GenericOp::Cas {
-                expected: Some("mid".into()),
-                new_value: "end".into(),
-            },
-            None,
-        ));
-        chain.push(mk_op(
-            42,
-            4,
-            "k0",
-            80,
-            Some(90),
-            GenericOp::Get,
-            Some(GenericResult::Value {
-                value: Some("end".into()),
-            }),
-        ));
+        chain.push(cas_op(40, 2, "k0", Some("init"), "mid", 40, None, None));
+        chain.push(cas_op(41, 3, "k0", Some("mid"), "end", 45, None, None));
+        chain.push(get_op(42, 4, "k0", 80, Some(90), Some("end")));
         assert_eq!(
             check_generic_linearizability(&chain, ModelKind::Kv),
             GenericLinearizabilityResult::Valid
@@ -1295,27 +1482,9 @@ mod tests {
 
         // Indeterminate Delete explains subsequent None read.
         let indet_delete = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                Some(10),
-                GenericOp::Put {
-                    value: "a".into(),
-                },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(2, 2, "k0", 20, None, GenericOp::Delete, None),
-            mk_op(
-                3,
-                3,
-                "k0",
-                50,
-                Some(60),
-                GenericOp::Get,
-                Some(GenericResult::Value { value: None }),
-            ),
+            put_op(1, 1, "k0", "a", 0, Some(10)),
+            delete_op(2, 2, "k0", 20, None),
+            get_op(3, 3, "k0", 50, Some(60), None),
         ];
         assert_eq!(
             check_generic_linearizability(&indet_delete, ModelKind::Kv),
@@ -1324,37 +1493,9 @@ mod tests {
 
         // Reading a deleted value without a new write violates linearizability.
         let stale_after_delete = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                Some(10),
-                GenericOp::Put {
-                    value: "a".into(),
-                },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k0",
-                20,
-                Some(30),
-                GenericOp::Delete,
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                3,
-                3,
-                "k0",
-                40,
-                Some(50),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("a".into()),
-                }),
-            ),
+            put_op(1, 1, "k0", "a", 0, Some(10)),
+            delete_op(2, 2, "k0", 20, Some(30)),
+            get_op(3, 3, "k0", 40, Some(50), Some("a")),
         ];
         assert!(matches!(
             check_generic_linearizability(&stale_after_delete, ModelKind::Kv),
@@ -1363,28 +1504,8 @@ mod tests {
 
         // Indeterminate Put invoked strictly after a read cannot justify the read.
         let future_put = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                10,
-                Some(20),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("x".into()),
-                }),
-            ),
-            mk_op(
-                2,
-                2,
-                "k0",
-                50,
-                None,
-                GenericOp::Put {
-                    value: "x".into(),
-                },
-                None,
-            ),
+            get_op(1, 1, "k0", 10, Some(20), Some("x")),
+            put_op(2, 2, "k0", "x", 50, None),
         ];
         assert!(matches!(
             check_generic_linearizability(&future_put, ModelKind::Kv),
@@ -1395,39 +1516,9 @@ mod tests {
     #[test]
     fn register_concurrent_violation_timeout_and_unsupported_op() {
         let valid = vec![
-            mk_op(
-                1,
-                1,
-                "r",
-                0,
-                Some(40),
-                GenericOp::Put {
-                    value: "a".into(),
-                },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "r",
-                10,
-                None,
-                GenericOp::Put {
-                    value: "b".into(),
-                },
-                None,
-            ),
-            mk_op(
-                3,
-                3,
-                "r",
-                50,
-                Some(60),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("b".into()),
-                }),
-            ),
+            put_op(1, 1, "r", "a", 0, Some(40)),
+            put_op(2, 2, "r", "b", 10, None),
+            get_op(3, 3, "r", 50, Some(60), Some("b")),
         ];
         assert_eq!(
             check_generic_linearizability(&valid, ModelKind::Register),
@@ -1435,54 +1526,16 @@ mod tests {
         );
 
         let stale = vec![
-            mk_op(
-                1,
-                1,
-                "r",
-                0,
-                Some(10),
-                GenericOp::Put {
-                    value: "a".into(),
-                },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "r",
-                20,
-                Some(30),
-                GenericOp::Put {
-                    value: "b".into(),
-                },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                3,
-                3,
-                "r",
-                40,
-                Some(50),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("a".into()),
-                }),
-            ),
+            put_op(1, 1, "r", "a", 0, Some(10)),
+            put_op(2, 2, "r", "b", 20, Some(30)),
+            get_op(3, 3, "r", 40, Some(50), Some("a")),
         ];
         assert!(matches!(
             check_generic_linearizability(&stale, ModelKind::Register),
             GenericLinearizabilityResult::Violation { .. }
         ));
 
-        let unsupported = vec![mk_op(
-            1,
-            1,
-            "r",
-            0,
-            Some(10),
-            GenericOp::Delete,
-            Some(GenericResult::Ok),
-        )];
+        let unsupported = vec![delete_op(1, 1, "r", 0, Some(10))];
         assert!(matches!(
             check_generic_linearizability(&unsupported, ModelKind::Register),
             GenericLinearizabilityResult::Invalid { key, op_id, message, .. }
@@ -1493,74 +1546,14 @@ mod tests {
     #[test]
     fn lock_reentrancy_timeout_and_mutual_exclusion_violation() {
         let valid = vec![
-            mk_op(
-                1,
-                1,
-                "l",
-                0,
-                Some(20),
-                GenericOp::Acquire {
-                    owner: "A".into(),
-                },
-                Some(GenericResult::Bool { ok: true }),
-            ),
+            acquire_op(1, 1, "l", "A", 0, Some(20), Some(true)),
             // Re-entrant acquire by same owner succeeds.
-            mk_op(
-                2,
-                1,
-                "l",
-                25,
-                Some(35),
-                GenericOp::Acquire {
-                    owner: "A".into(),
-                },
-                Some(GenericResult::Bool { ok: true }),
-            ),
-            mk_op(
-                3,
-                2,
-                "l",
-                40,
-                Some(50),
-                GenericOp::Acquire {
-                    owner: "B".into(),
-                },
-                Some(GenericResult::Bool { ok: false }),
-            ),
-            mk_op(
-                4,
-                3,
-                "l",
-                55,
-                Some(65),
-                GenericOp::CurrentOwner,
-                Some(GenericResult::Owner {
-                    owner: Some("A".into()),
-                }),
-            ),
+            acquire_op(2, 1, "l", "A", 25, Some(35), Some(true)),
+            acquire_op(3, 2, "l", "B", 40, Some(50), Some(false)),
+            current_owner_op(4, 3, "l", 55, Some(65), Some("A")),
             // Timed-out release explains B's subsequent acquire.
-            mk_op(
-                5,
-                1,
-                "l",
-                70,
-                None,
-                GenericOp::Release {
-                    owner: "A".into(),
-                },
-                None,
-            ),
-            mk_op(
-                6,
-                2,
-                "l",
-                80,
-                Some(100),
-                GenericOp::Acquire {
-                    owner: "B".into(),
-                },
-                Some(GenericResult::Bool { ok: true }),
-            ),
+            release_op(5, 1, "l", "A", 70, None),
+            acquire_op(6, 2, "l", "B", 80, Some(100), Some(true)),
         ];
         assert_eq!(
             check_generic_linearizability(&valid, ModelKind::Lock),
@@ -1569,28 +1562,8 @@ mod tests {
 
         // Timed-out ghost Acquire can legitimately cause B's Acquire to fail.
         let ghost_acquire = vec![
-            mk_op(
-                1,
-                9,
-                "l",
-                0,
-                None,
-                GenericOp::Acquire {
-                    owner: "ghost".into(),
-                },
-                None,
-            ),
-            mk_op(
-                2,
-                2,
-                "l",
-                20,
-                Some(40),
-                GenericOp::Acquire {
-                    owner: "B".into(),
-                },
-                Some(GenericResult::Bool { ok: false }),
-            ),
+            acquire_op(1, 9, "l", "ghost", 0, None, None),
+            acquire_op(2, 2, "l", "B", 20, Some(40), Some(false)),
         ];
         assert_eq!(
             check_generic_linearizability(&ghost_acquire, ModelKind::Lock),
@@ -1598,28 +1571,8 @@ mod tests {
         );
 
         let double_acquire = vec![
-            mk_op(
-                1,
-                1,
-                "l",
-                0,
-                Some(20),
-                GenericOp::Acquire {
-                    owner: "A".into(),
-                },
-                Some(GenericResult::Bool { ok: true }),
-            ),
-            mk_op(
-                2,
-                2,
-                "l",
-                30,
-                Some(50),
-                GenericOp::Acquire {
-                    owner: "B".into(),
-                },
-                Some(GenericResult::Bool { ok: true }),
-            ),
+            acquire_op(1, 1, "l", "A", 0, Some(20), Some(true)),
+            acquire_op(2, 2, "l", "B", 30, Some(50), Some(true)),
         ];
         assert!(matches!(
             check_generic_linearizability(&double_acquire, ModelKind::Lock),
@@ -1630,43 +1583,11 @@ mod tests {
     #[test]
     fn counter_concurrent_timeout_and_violation() {
         let valid = vec![
-            mk_op(
-                1,
-                1,
-                "cnt",
-                0,
-                Some(50),
-                GenericOp::Inc { delta: 5 },
-                Some(GenericResult::Int { value: 5 }),
-            ),
-            mk_op(
-                2,
-                2,
-                "cnt",
-                10,
-                Some(60),
-                GenericOp::Inc { delta: -2 },
-                Some(GenericResult::Int { value: 3 }),
-            ),
+            inc_op(1, 1, "cnt", 5, 0, Some(50), Some(5)),
+            inc_op(2, 2, "cnt", -2, 10, Some(60), Some(3)),
             // Indeterminate Inc(+10) observed by ReadCounter(13).
-            mk_op(
-                3,
-                3,
-                "cnt",
-                65,
-                None,
-                GenericOp::Inc { delta: 10 },
-                None,
-            ),
-            mk_op(
-                4,
-                4,
-                "cnt",
-                70,
-                Some(90),
-                GenericOp::ReadCounter,
-                Some(GenericResult::Int { value: 13 }),
-            ),
+            inc_op(3, 3, "cnt", 10, 65, None, None),
+            read_counter_op(4, 4, "cnt", 70, Some(90), 13),
         ];
         assert_eq!(
             check_generic_linearizability(&valid, ModelKind::Counter),
@@ -1675,24 +1596,8 @@ mod tests {
 
         // Lost update: two concurrent +1 ops both return 1.
         let lost_update = vec![
-            mk_op(
-                1,
-                1,
-                "cnt",
-                0,
-                Some(50),
-                GenericOp::Inc { delta: 1 },
-                Some(GenericResult::Int { value: 1 }),
-            ),
-            mk_op(
-                2,
-                2,
-                "cnt",
-                10,
-                Some(60),
-                GenericOp::Inc { delta: 1 },
-                Some(GenericResult::Int { value: 1 }),
-            ),
+            inc_op(1, 1, "cnt", 1, 0, Some(50), Some(1)),
+            inc_op(2, 2, "cnt", 1, 10, Some(60), Some(1)),
         ];
         assert!(matches!(
             check_generic_linearizability(&lost_update, ModelKind::Counter),
@@ -1703,66 +1608,14 @@ mod tests {
     #[test]
     fn queue_fifo_timeout_and_ordering_violation() {
         let valid = vec![
-            mk_op(
-                1,
-                1,
-                "q",
-                0,
-                Some(30),
-                GenericOp::Enqueue { item: "a".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "q",
-                10,
-                Some(40),
-                GenericOp::Enqueue { item: "b".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                3,
-                3,
-                "q",
-                45,
-                None,
-                GenericOp::Enqueue { item: "c".into() },
-                None,
-            ),
+            enqueue_op(1, 1, "q", "a", 0, Some(30)),
+            enqueue_op(2, 2, "q", "b", 10, Some(40)),
+            enqueue_op(3, 3, "q", "c", 45, None),
             // Indeterminate dequeue consumes "a", leaving "b" for op 5.
-            mk_op(4, 4, "q", 50, None, GenericOp::Dequeue, None),
-            mk_op(
-                5,
-                5,
-                "q",
-                60,
-                Some(70),
-                GenericOp::Dequeue,
-                Some(GenericResult::Item {
-                    item: Some("b".into()),
-                }),
-            ),
-            mk_op(
-                6,
-                6,
-                "q",
-                80,
-                Some(90),
-                GenericOp::Dequeue,
-                Some(GenericResult::Item {
-                    item: Some("c".into()),
-                }),
-            ),
-            mk_op(
-                7,
-                7,
-                "q",
-                95,
-                Some(100),
-                GenericOp::Dequeue,
-                Some(GenericResult::Item { item: None }),
-            ),
+            dequeue_op(4, 4, "q", 50, None, None),
+            dequeue_op(5, 5, "q", 60, Some(70), Some(Some("b"))),
+            dequeue_op(6, 6, "q", 80, Some(90), Some(Some("c"))),
+            dequeue_op(7, 7, "q", 95, Some(100), Some(None)),
         ];
         assert_eq!(
             check_generic_linearizability(&valid, ModelKind::Queue),
@@ -1771,35 +1624,9 @@ mod tests {
 
         // Strictly ordered Enqueue("a") then Enqueue("b") cannot dequeue "b" first.
         let fifo_break = vec![
-            mk_op(
-                1,
-                1,
-                "q",
-                0,
-                Some(10),
-                GenericOp::Enqueue { item: "a".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                1,
-                "q",
-                20,
-                Some(30),
-                GenericOp::Enqueue { item: "b".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                3,
-                2,
-                "q",
-                40,
-                Some(50),
-                GenericOp::Dequeue,
-                Some(GenericResult::Item {
-                    item: Some("b".into()),
-                }),
-            ),
+            enqueue_op(1, 1, "q", "a", 0, Some(10)),
+            enqueue_op(2, 1, "q", "b", 20, Some(30)),
+            dequeue_op(3, 2, "q", 40, Some(50), Some(Some("b"))),
         ];
         assert!(matches!(
             check_generic_linearizability(&fifo_break, ModelKind::Queue),
@@ -1816,15 +1643,7 @@ mod tests {
                 if key == "k" && op_id == Some(1) && message.contains("missing result")
         ));
 
-        let backwards = vec![mk_op(
-            1,
-            1,
-            "k",
-            50,
-            Some(10),
-            GenericOp::Get,
-            Some(GenericResult::Value { value: None }),
-        )];
+        let backwards = vec![get_op(1, 1, "k", 50, Some(10), None)];
         assert!(matches!(
             check_generic_linearizability(&backwards, ModelKind::Kv),
             GenericLinearizabilityResult::Invalid { key, op_id, message, .. }
@@ -1836,26 +1655,8 @@ mod tests {
     fn separates_inconclusive_invalid_and_partial_witness_outcomes() {
         // 1. Valid KV with 1-state budget is Inconclusive (not Violation).
         let valid_kv = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                Some(10),
-                GenericOp::Put { value: "v1".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k0",
-                20,
-                Some(30),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("v1".into()),
-                }),
-            ),
+            put_op(1, 1, "k0", "v1", 0, Some(10)),
+            get_op(2, 2, "k0", 20, Some(30), Some("v1")),
         ];
         match check_generic_linearizability_with_config(
             &valid_kv,
@@ -1885,26 +1686,8 @@ mod tests {
 
         // 2. Whole-input validation rejects key 'b' reversed interval even if key 'a' violates.
         let viol_plus_reversed = vec![
-            mk_op(
-                1,
-                1,
-                "a",
-                10,
-                Some(20),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("ghost".into()),
-                }),
-            ),
-            mk_op(
-                2,
-                2,
-                "b",
-                50,
-                Some(10),
-                GenericOp::Get,
-                Some(GenericResult::Value { value: None }),
-            ),
+            get_op(1, 1, "a", 10, Some(20), Some("ghost")),
+            get_op(2, 2, "b", 50, Some(10), None),
         ];
         assert!(matches!(
             check_generic_linearizability(&viol_plus_reversed, ModelKind::Kv),
@@ -1915,55 +1698,11 @@ mod tests {
         // 3. Definite violation witness is preserved when another partition is inconclusive,
         //    regardless of key order, with partial coverage recorded.
         let inconclusive_then_viol = vec![
-            mk_op(
-                1,
-                1,
-                "a_big",
-                0,
-                Some(10),
-                GenericOp::Put { value: "1".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                1,
-                "a_big",
-                11,
-                Some(20),
-                GenericOp::Put { value: "2".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                3,
-                1,
-                "a_big",
-                21,
-                Some(30),
-                GenericOp::Put { value: "3".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                4,
-                2,
-                "a_big",
-                31,
-                Some(40),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("3".into()),
-                }),
-            ),
-            mk_op(
-                5,
-                2,
-                "b_viol",
-                10,
-                Some(20),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("ghost".into()),
-                }),
-            ),
+            put_op(1, 1, "a_big", "1", 0, Some(10)),
+            put_op(2, 1, "a_big", "2", 11, Some(20)),
+            put_op(3, 1, "a_big", "3", 21, Some(30)),
+            get_op(4, 2, "a_big", 31, Some(40), Some("3")),
+            get_op(5, 2, "b_viol", 10, Some(20), Some("ghost")),
         ];
         match check_generic_linearizability_with_config(
             &inconclusive_then_viol,
@@ -2028,17 +1767,7 @@ mod tests {
     #[test]
     fn impossible_reads_fail_at_both_2_and_u64_max() {
         for done in [2u64, u64::MAX] {
-            let history = vec![mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                Some(done),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("ghost".into()),
-                }),
-            )];
+            let history = vec![get_op(1, 1, "k0", 0, Some(done), Some("ghost"))];
             assert!(
                 matches!(
                     check_generic_linearizability(&history, ModelKind::Kv),
@@ -2048,31 +1777,13 @@ mod tests {
             );
         }
 
-        let zero_at_max = vec![mk_op(
-            1,
-            1,
-            "k0",
-            u64::MAX,
-            Some(u64::MAX),
-            GenericOp::Get,
-            Some(GenericResult::Value {
-                value: Some("ghost".into()),
-            }),
-        )];
+        let zero_at_max = vec![get_op(1, 1, "k0", u64::MAX, Some(u64::MAX), Some("ghost"))];
         assert!(matches!(
             check_generic_linearizability(&zero_at_max, ModelKind::Kv),
             GenericLinearizabilityResult::Violation { key, .. } if key == "k0"
         ));
 
-        let counter_at_max = vec![mk_op(
-            1,
-            1,
-            "cnt",
-            0,
-            Some(u64::MAX),
-            GenericOp::ReadCounter,
-            Some(GenericResult::Int { value: 99 }),
-        )];
+        let counter_at_max = vec![read_counter_op(1, 1, "cnt", 0, Some(u64::MAX), 99)];
         assert!(matches!(
             check_generic_linearizability(&counter_at_max, ModelKind::Counter),
             GenericLinearizabilityResult::Violation { key, .. } if key == "cnt"
@@ -2080,26 +1791,8 @@ mod tests {
 
         // Legal indeterminate mutation invoked at u64::MAX justifies read at [u64::MAX..=u64::MAX].
         let indet_at_max = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                u64::MAX,
-                None,
-                GenericOp::Put { value: "v".into() },
-                None,
-            ),
-            mk_op(
-                2,
-                2,
-                "k0",
-                u64::MAX,
-                Some(u64::MAX),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("v".into()),
-                }),
-            ),
+            put_op(1, 1, "k0", "v", u64::MAX, None),
+            get_op(2, 2, "k0", u64::MAX, Some(u64::MAX), Some("v")),
         ];
         assert_eq!(
             check_generic_linearizability(&indet_at_max, ModelKind::Kv),
@@ -2233,26 +1926,8 @@ mod tests {
     #[test]
     fn handles_zero_length_and_touching_intervals() {
         let zero_len = vec![
-            mk_op(
-                1,
-                1,
-                "k",
-                0,
-                Some(0),
-                GenericOp::Put { value: "a".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k",
-                10,
-                Some(10),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("a".into()),
-                }),
-            ),
+            put_op(1, 1, "k", "a", 0, Some(0)),
+            get_op(2, 2, "k", 10, Some(10), Some("a")),
         ];
         assert_eq!(
             check_generic_linearizability(&zero_len, ModelKind::Kv),
@@ -2260,24 +1935,8 @@ mod tests {
         );
 
         let touching_before = vec![
-            mk_op(
-                1,
-                1,
-                "k",
-                0,
-                Some(10),
-                GenericOp::Put { value: "a".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k",
-                10,
-                Some(20),
-                GenericOp::Get,
-                Some(GenericResult::Value { value: None }),
-            ),
+            put_op(1, 1, "k", "a", 0, Some(10)),
+            get_op(2, 2, "k", 10, Some(20), None),
         ];
         assert_eq!(
             check_generic_linearizability(&touching_before, ModelKind::Kv),
@@ -2285,26 +1944,8 @@ mod tests {
         );
 
         let touching_after = vec![
-            mk_op(
-                1,
-                1,
-                "k",
-                0,
-                Some(10),
-                GenericOp::Put { value: "a".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k",
-                10,
-                Some(10),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("a".into()),
-                }),
-            ),
+            put_op(1, 1, "k", "a", 0, Some(10)),
+            get_op(2, 2, "k", 10, Some(10), Some("a")),
         ];
         assert_eq!(
             check_generic_linearizability(&touching_after, ModelKind::Kv),
@@ -2312,24 +1953,8 @@ mod tests {
         );
 
         let disjoint = vec![
-            mk_op(
-                1,
-                1,
-                "k",
-                0,
-                Some(10),
-                GenericOp::Put { value: "a".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k",
-                11,
-                Some(20),
-                GenericOp::Get,
-                Some(GenericResult::Value { value: None }),
-            ),
+            put_op(1, 1, "k", "a", 0, Some(10)),
+            get_op(2, 2, "k", 11, Some(20), None),
         ];
         assert!(matches!(
             check_generic_linearizability(&disjoint, ModelKind::Kv),
@@ -2380,17 +2005,7 @@ mod tests {
     fn sequential_20k_and_100k_reads_complete_without_abort() {
         for n in [20_000u64, 100_000u64] {
             let mut history = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                history.push(mk_op(
-                    i + 1,
-                    1,
-                    "k0",
-                    i * 10,
-                    Some(i * 10 + 5),
-                    GenericOp::Get,
-                    Some(GenericResult::Value { value: None }),
-                ));
-            }
+            append_seq_reads(&mut history, 1, 1, 0, n, None);
             assert_eq!(
                 check_generic_linearizability(&history, ModelKind::Kv),
                 GenericLinearizabilityResult::Valid,
@@ -2400,61 +2015,12 @@ mod tests {
 
         // Prefix + small concurrent block + suffix exercises root compaction and mask trimming.
         let mut sandwiched = Vec::with_capacity(20_005);
-        for i in 0..10_000u64 {
-            sandwiched.push(mk_op(
-                i + 1,
-                1,
-                "k0",
-                i * 10,
-                Some(i * 10 + 5),
-                GenericOp::Get,
-                Some(GenericResult::Value { value: None }),
-            ));
-        }
+        append_seq_reads(&mut sandwiched, 1, 1, 0, 10_000, None);
         let base = 100_000u64;
-        sandwiched.push(mk_op(
-            10_001,
-            1,
-            "k0",
-            base,
-            Some(base + 50),
-            GenericOp::Put { value: "a".into() },
-            Some(GenericResult::Ok),
-        ));
-        sandwiched.push(mk_op(
-            10_002,
-            2,
-            "k0",
-            base + 5,
-            Some(base + 55),
-            GenericOp::Put { value: "b".into() },
-            Some(GenericResult::Ok),
-        ));
-        sandwiched.push(mk_op(
-            10_003,
-            3,
-            "k0",
-            base + 60,
-            Some(base + 65),
-            GenericOp::Get,
-            Some(GenericResult::Value {
-                value: Some("a".into()),
-            }),
-        ));
-        for i in 0..10_000u64 {
-            let t = base + 70 + i * 10;
-            sandwiched.push(mk_op(
-                10_004 + i,
-                1,
-                "k0",
-                t,
-                Some(t + 5),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("a".into()),
-                }),
-            ));
-        }
+        sandwiched.push(put_op(10_001, 1, "k0", "a", base, Some(base + 50)));
+        sandwiched.push(put_op(10_002, 2, "k0", "b", base + 5, Some(base + 55)));
+        sandwiched.push(get_op(10_003, 3, "k0", base + 60, Some(base + 65), Some("a")));
+        append_seq_reads(&mut sandwiched, 10_004, 1, base + 70, 10_000, Some("a"));
         assert_eq!(
             check_generic_linearizability(&sandwiched, ModelKind::Kv),
             GenericLinearizabilityResult::Valid
@@ -2464,94 +2030,14 @@ mod tests {
     #[test]
     fn word_boundaries_63_64_65_and_129_ops_preserve_full_mask() {
         for n in [63usize, 64, 65, 129] {
-            let mut valid = Vec::with_capacity(n);
-            valid.push(mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                None,
-                GenericOp::Put {
-                    value: "late".into(),
-                },
-                None,
-            ));
-            for i in 0..(n - 2) {
-                let t = 10 + (i as u64) * 10;
-                valid.push(mk_op(
-                    (i + 2) as u64,
-                    2,
-                    "k0",
-                    t,
-                    Some(t + 5),
-                    GenericOp::Get,
-                    Some(GenericResult::Value { value: None }),
-                ));
-            }
-            let last_t = 10 + ((n - 2) as u64) * 10;
-            valid.push(mk_op(
-                n as u64,
-                3,
-                "k0",
-                last_t,
-                Some(last_t + 5),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("late".into()),
-                }),
-            ));
+            let valid = word_boundary_history(n, true);
             assert_eq!(
                 check_generic_linearizability(&valid, ModelKind::Kv),
                 GenericLinearizabilityResult::Valid,
                 "valid n={n} word-boundary history failed"
             );
 
-            let mut invalid = Vec::with_capacity(n);
-            invalid.push(mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                None,
-                GenericOp::Put {
-                    value: "late".into(),
-                },
-                None,
-            ));
-            for i in 0..(n - 3) {
-                let t = 10 + (i as u64) * 10;
-                invalid.push(mk_op(
-                    (i + 2) as u64,
-                    2,
-                    "k0",
-                    t,
-                    Some(t + 5),
-                    GenericOp::Get,
-                    Some(GenericResult::Value { value: None }),
-                ));
-            }
-            let t_obs = 10 + ((n - 3) as u64) * 10;
-            invalid.push(mk_op(
-                (n - 1) as u64,
-                3,
-                "k0",
-                t_obs,
-                Some(t_obs + 5),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("late".into()),
-                }),
-            ));
-            let t_stale = t_obs + 10;
-            invalid.push(mk_op(
-                n as u64,
-                2,
-                "k0",
-                t_stale,
-                Some(t_stale + 5),
-                GenericOp::Get,
-                Some(GenericResult::Value { value: None }),
-            ));
+            let invalid = word_boundary_history(n, false);
             assert!(
                 matches!(
                     check_generic_linearizability(&invalid, ModelKind::Kv),
@@ -2565,66 +2051,12 @@ mod tests {
     #[test]
     fn branch_rollback_restores_mask_state_and_forced_peels() {
         let history = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                Some(50),
-                GenericOp::Put { value: "a".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k0",
-                0,
-                Some(50),
-                GenericOp::Put { value: "b".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                3,
-                3,
-                "k0",
-                60,
-                Some(70),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("a".into()),
-                }),
-            ),
-            mk_op(
-                4,
-                3,
-                "k0",
-                80,
-                Some(90),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("a".into()),
-                }),
-            ),
-            mk_op(
-                5,
-                4,
-                "k0",
-                100,
-                Some(110),
-                GenericOp::Put { value: "x".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                6,
-                3,
-                "k0",
-                120,
-                Some(130),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("x".into()),
-                }),
-            ),
+            put_op(1, 1, "k0", "a", 0, Some(50)),
+            put_op(2, 2, "k0", "b", 0, Some(50)),
+            get_op(3, 3, "k0", 60, Some(70), Some("a")),
+            get_op(4, 3, "k0", 80, Some(90), Some("a")),
+            put_op(5, 4, "k0", "x", 100, Some(110)),
+            get_op(6, 3, "k0", 120, Some(130), Some("x")),
         ];
         assert_eq!(
             check_generic_linearizability(&history, ModelKind::Kv),
@@ -2634,66 +2066,12 @@ mod tests {
         // Branch 1 peels 3 forced ops (Put("x"), Get("x"), Get("x")), fails at Get("y"),
         // rolls back all 3 `undo_bits`, and Branch 2 repeats before returning Violation.
         let multi_peel_rollback_viol = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                Some(50),
-                GenericOp::Put { value: "a".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k0",
-                0,
-                Some(50),
-                GenericOp::Put { value: "b".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                3,
-                3,
-                "k0",
-                60,
-                Some(70),
-                GenericOp::Put { value: "x".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                4,
-                3,
-                "k0",
-                80,
-                Some(90),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("x".into()),
-                }),
-            ),
-            mk_op(
-                5,
-                3,
-                "k0",
-                100,
-                Some(110),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("x".into()),
-                }),
-            ),
-            mk_op(
-                6,
-                3,
-                "k0",
-                120,
-                Some(130),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("y".into()),
-                }),
-            ),
+            put_op(1, 1, "k0", "a", 0, Some(50)),
+            put_op(2, 2, "k0", "b", 0, Some(50)),
+            put_op(3, 3, "k0", "x", 60, Some(70)),
+            get_op(4, 3, "k0", 80, Some(90), Some("x")),
+            get_op(5, 3, "k0", 100, Some(110), Some("x")),
+            get_op(6, 3, "k0", 120, Some(130), Some("y")),
         ];
         assert!(matches!(
             check_generic_linearizability(&multi_peel_rollback_viol, ModelKind::Kv),
@@ -2702,46 +2080,10 @@ mod tests {
 
         // Ensure multi-step rollback works cleanly for Queue as well (non-trivial heap state).
         let queue_rollback = vec![
-            mk_op(
-                1,
-                1,
-                "q",
-                0,
-                Some(50),
-                GenericOp::Enqueue { item: "a".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "q",
-                0,
-                Some(50),
-                GenericOp::Enqueue { item: "b".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                3,
-                3,
-                "q",
-                60,
-                Some(70),
-                GenericOp::Dequeue,
-                Some(GenericResult::Item {
-                    item: Some("b".into()),
-                }),
-            ),
-            mk_op(
-                4,
-                3,
-                "q",
-                80,
-                Some(90),
-                GenericOp::Dequeue,
-                Some(GenericResult::Item {
-                    item: Some("a".into()),
-                }),
-            ),
+            enqueue_op(1, 1, "q", "a", 0, Some(50)),
+            enqueue_op(2, 2, "q", "b", 0, Some(50)),
+            dequeue_op(3, 3, "q", 60, Some(70), Some(Some("b"))),
+            dequeue_op(4, 3, "q", 80, Some(90), Some(Some("a"))),
         ];
         assert_eq!(
             check_generic_linearizability(&queue_rollback, ModelKind::Queue),
@@ -2752,61 +2094,11 @@ mod tests {
     #[test]
     fn unresolved_writes_crossing_split_are_preserved() {
         let valid_put = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                Some(10),
-                GenericOp::Put {
-                    value: "init".into(),
-                },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k0",
-                20,
-                Some(30),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("init".into()),
-                }),
-            ),
-            mk_op(
-                3,
-                3,
-                "k0",
-                25,
-                None,
-                GenericOp::Put {
-                    value: "late".into(),
-                },
-                None,
-            ),
-            mk_op(
-                4,
-                2,
-                "k0",
-                40,
-                Some(50),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("init".into()),
-                }),
-            ),
-            mk_op(
-                5,
-                2,
-                "k0",
-                60,
-                Some(70),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("late".into()),
-                }),
-            ),
+            put_op(1, 1, "k0", "init", 0, Some(10)),
+            get_op(2, 2, "k0", 20, Some(30), Some("init")),
+            put_op(3, 3, "k0", "late", 25, None),
+            get_op(4, 2, "k0", 40, Some(50), Some("init")),
+            get_op(5, 2, "k0", 60, Some(70), Some("late")),
         ];
         assert_eq!(
             check_generic_linearizability(&valid_put, ModelKind::Kv),
@@ -2814,50 +2106,10 @@ mod tests {
         );
 
         let invalid_put = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                Some(10),
-                GenericOp::Put {
-                    value: "init".into(),
-                },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                3,
-                "k0",
-                25,
-                None,
-                GenericOp::Put {
-                    value: "late".into(),
-                },
-                None,
-            ),
-            mk_op(
-                3,
-                2,
-                "k0",
-                40,
-                Some(50),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("late".into()),
-                }),
-            ),
-            mk_op(
-                4,
-                2,
-                "k0",
-                60,
-                Some(70),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("init".into()),
-                }),
-            ),
+            put_op(1, 1, "k0", "init", 0, Some(10)),
+            put_op(2, 3, "k0", "late", 25, None),
+            get_op(3, 2, "k0", 40, Some(50), Some("late")),
+            get_op(4, 2, "k0", 60, Some(70), Some("init")),
         ];
         assert!(matches!(
             check_generic_linearizability(&invalid_put, ModelKind::Kv),
@@ -2866,49 +2118,11 @@ mod tests {
 
         // Unresolved Delete crossing a split must remain eligible to erase "init" later.
         let valid_delete = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                Some(10),
-                GenericOp::Put {
-                    value: "init".into(),
-                },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k0",
-                20,
-                Some(30),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("init".into()),
-                }),
-            ),
-            mk_op(3, 3, "k0", 25, None, GenericOp::Delete, None),
-            mk_op(
-                4,
-                2,
-                "k0",
-                40,
-                Some(50),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("init".into()),
-                }),
-            ),
-            mk_op(
-                5,
-                2,
-                "k0",
-                60,
-                Some(70),
-                GenericOp::Get,
-                Some(GenericResult::Value { value: None }),
-            ),
+            put_op(1, 1, "k0", "init", 0, Some(10)),
+            get_op(2, 2, "k0", 20, Some(30), Some("init")),
+            delete_op(3, 3, "k0", 25, None),
+            get_op(4, 2, "k0", 40, Some(50), Some("init")),
+            get_op(5, 2, "k0", 60, Some(70), None),
         ];
         assert_eq!(
             check_generic_linearizability(&valid_delete, ModelKind::Kv),
@@ -2918,31 +2132,7 @@ mod tests {
 
     #[test]
     fn hostile_overlap_returns_inconclusive_under_state_and_memory_bounds() {
-        let mut hostile = Vec::with_capacity(25);
-        for i in 0..24u64 {
-            hostile.push(mk_op(
-                i + 1,
-                i + 1,
-                "k0",
-                0,
-                Some(100),
-                GenericOp::Put {
-                    value: format!("v{i}"),
-                },
-                Some(GenericResult::Ok),
-            ));
-        }
-        hostile.push(mk_op(
-            25,
-            25,
-            "k0",
-            0,
-            Some(100),
-            GenericOp::Get,
-            Some(GenericResult::Value {
-                value: Some("ghost".into()),
-            }),
-        ));
+        let hostile = hostile_overlap(24, 100, "v");
 
         match check_generic_linearizability(&hostile, ModelKind::Kv) {
             GenericLinearizabilityResult::Inconclusive {
@@ -2973,31 +2163,7 @@ mod tests {
             other => panic!("expected Inconclusive (memory budget), got {other:?}"),
         }
 
-        let mut deep = Vec::with_capacity(5_001);
-        for i in 0..5_000u64 {
-            deep.push(mk_op(
-                i + 1,
-                i + 1,
-                "k0",
-                0,
-                Some(10_000),
-                GenericOp::Put {
-                    value: format!("d{i}"),
-                },
-                Some(GenericResult::Ok),
-            ));
-        }
-        deep.push(mk_op(
-            5_001,
-            5_001,
-            "k0",
-            0,
-            Some(10_000),
-            GenericOp::Get,
-            Some(GenericResult::Value {
-                value: Some("ghost".into()),
-            }),
-        ));
+        let deep = hostile_overlap(5_000, 10_000, "d");
         let deep_limits = SearchLimits {
             max_nodes: 200_000,
             max_memory_bytes: 8 * 1024 * 1024,
@@ -3013,26 +2179,8 @@ mod tests {
             max_memory_bytes: 0,
         };
         let two_concurrent = vec![
-            mk_op(
-                1,
-                1,
-                "k0",
-                0,
-                Some(10),
-                GenericOp::Put { value: "a".into() },
-                Some(GenericResult::Ok),
-            ),
-            mk_op(
-                2,
-                2,
-                "k0",
-                0,
-                Some(10),
-                GenericOp::Get,
-                Some(GenericResult::Value {
-                    value: Some("a".into()),
-                }),
-            ),
+            put_op(1, 1, "k0", "a", 0, Some(10)),
+            get_op(2, 2, "k0", 0, Some(10), Some("a")),
         ];
         assert!(matches!(
             check_generic_linearizability_with_limits(&two_concurrent, ModelKind::Kv, &zero_mem),
@@ -3132,15 +2280,7 @@ mod tests {
         assert!(err.message.contains("complete_ns < invoke_ns"), "{err:?}");
 
         // Valid `from_ops` rejects unvalidated input and keeps valid snapshots immutable.
-        let raw_bad = vec![mk_op(
-            1,
-            1,
-            "k0",
-            20,
-            Some(10),
-            GenericOp::Get,
-            Some(GenericResult::Value { value: None }),
-        )];
+        let raw_bad = vec![get_op(1, 1, "k0", 20, Some(10), None)];
         assert!(ValidatedGenericHistory::from_ops(raw_bad, ModelKind::Kv).is_err());
 
         // `parse` error returns `GenericHistoryError::Parse` with 1-based line number.

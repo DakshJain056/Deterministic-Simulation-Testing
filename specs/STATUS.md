@@ -46,7 +46,7 @@ Follow [the worker roadmap](BACKEND_ROADMAP.md). Only this table tracks backend 
 | Q03 | DONE | Sol | Q | P1 | Q02 | [Read and validate one history snapshot](tickets/Q03.md) |
 | Q04 | DONE | Sol | Q | P1 | Q02 | [Bound failure minimization work](tickets/Q04.md) |
 | Q05 | DONE | Sol | Q | P1 | Q02 | [Measure queue growth and memory accounting](tickets/Q05.md) |
-| Q06 | PLANNED | Luna | Q | P1 | Q01, Q02, Q03, Q04, Q05 | [Consolidate repetitive test fixtures](tickets/Q06.md) |
+| Q06 | DONE | Luna | Q | P1 | Q01, Q02, Q03, Q04, Q05 | [Consolidate repetitive test fixtures](tickets/Q06.md) |
 | Q07 | PLANNED | Astra | Q | P0 | Q06 | [Independently review the quality pass](tickets/Q07.md) |
 | T29 | PLANNED | Sol | 1 | P1 | T25, Q07 | [Make history formats and semantics explicit](tickets/T29.md) |
 | T30 | PLANNED | Sol | 1 | P0 | T28, T29 | [Preserve causal witnesses during history reduction](tickets/T30.md) |

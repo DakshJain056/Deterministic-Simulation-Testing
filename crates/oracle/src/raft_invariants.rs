@@ -385,32 +385,42 @@ mod tests {
         }
     }
 
+    fn node_view<'a>(
+        id: NodeId,
+        role: Role,
+        current_term: Term,
+        last_applied: LogIndex,
+        log: &'a [LogEntry],
+    ) -> NodeView<'a> {
+        NodeView {
+            id,
+            role,
+            current_term,
+            last_applied,
+            log,
+        }
+    }
+
+    fn follower_view<'a>(id: NodeId, current_term: Term, log: &'a [LogEntry]) -> NodeView<'a> {
+        node_view(id, Role::Follower, current_term, 0, log)
+    }
+
+    fn follower_pair<'a>(
+        term: Term,
+        log_a: &'a [LogEntry],
+        log_b: &'a [LogEntry],
+    ) -> [NodeView<'a>; 2] {
+        [follower_view(0, term, log_a), follower_view(1, term, log_b)]
+    }
+
     #[test]
     fn clean_cluster_views_pass_all_four_invariants() {
         let mut oracle = WhiteBoxOracle::new();
         let log = vec![entry(1, 1, "k0", "v1"), entry(2, 2, "k1", "v2")];
         let views = vec![
-            NodeView {
-                id: 0,
-                role: Role::Leader,
-                current_term: 2,
-                last_applied: 2,
-                log: &log,
-            },
-            NodeView {
-                id: 1,
-                role: Role::Follower,
-                current_term: 2,
-                last_applied: 2,
-                log: &log,
-            },
-            NodeView {
-                id: 2,
-                role: Role::Follower,
-                current_term: 2,
-                last_applied: 1,
-                log: &log[..1],
-            },
+            node_view(0, Role::Leader, 2, 2, &log),
+            node_view(1, Role::Follower, 2, 2, &log),
+            node_view(2, Role::Follower, 2, 1, &log[..1]),
         ];
         assert!(oracle.check_views(100, &views).is_ok());
 
@@ -419,13 +429,7 @@ mod tests {
             entry(2, 2, "k1", "v2"),
             entry(3, 2, "k0", "v3"),
         ];
-        let step2 = vec![NodeView {
-            id: 0,
-            role: Role::Leader,
-            current_term: 2,
-            last_applied: 3,
-            log: &extended,
-        }];
+        let step2 = vec![node_view(0, Role::Leader, 2, 3, &extended)];
         assert!(oracle.check_views(200, &step2).is_ok());
     }
 
@@ -434,22 +438,10 @@ mod tests {
         let mut oracle = WhiteBoxOracle::new();
         let empty: [LogEntry; 0] = [];
 
-        let step1 = [NodeView {
-            id: 0,
-            role: Role::Leader,
-            current_term: 3,
-            last_applied: 0,
-            log: &empty,
-        }];
+        let step1 = [node_view(0, Role::Leader, 3, 0, &empty)];
         assert!(oracle.check_views(10, &step1).is_ok());
 
-        let step2 = [NodeView {
-            id: 2,
-            role: Role::Leader,
-            current_term: 3,
-            last_applied: 0,
-            log: &empty,
-        }];
+        let step2 = [node_view(2, Role::Leader, 3, 0, &empty)];
         let err = oracle.check_views(20, &step2).unwrap_err();
         assert_eq!(err.oracle, "ElectionSafety");
         assert_eq!(err.timestamp_ns, 20);
@@ -460,35 +452,17 @@ mod tests {
     fn leader_append_only_catches_truncation_and_overwrite() {
         let mut oracle = WhiteBoxOracle::new();
         let initial = vec![entry(1, 1, "k0", "v1"), entry(2, 1, "k0", "v2")];
-        let ok_view = [NodeView {
-            id: 1,
-            role: Role::Leader,
-            current_term: 1,
-            last_applied: 0,
-            log: &initial,
-        }];
+        let ok_view = [node_view(1, Role::Leader, 1, 0, &initial)];
         assert!(oracle.check_views(10, &ok_view).is_ok());
 
         // Truncated log while still leader in term 1.
-        let truncated = [NodeView {
-            id: 1,
-            role: Role::Leader,
-            current_term: 1,
-            last_applied: 0,
-            log: &initial[..1],
-        }];
+        let truncated = [node_view(1, Role::Leader, 1, 0, &initial[..1])];
         let err = oracle.check_views(20, &truncated).unwrap_err();
         assert_eq!(err.oracle, "LeaderAppendOnly");
 
         // Overwritten entry at index 2 while still leader in term 1.
         let overwritten_log = vec![entry(1, 1, "k0", "v1"), entry(2, 1, "k0", "evil")];
-        let overwritten = [NodeView {
-            id: 1,
-            role: Role::Leader,
-            current_term: 1,
-            last_applied: 0,
-            log: &overwritten_log,
-        }];
+        let overwritten = [node_view(1, Role::Leader, 1, 0, &overwritten_log)];
         let err2 = oracle.check_views(30, &overwritten).unwrap_err();
         assert_eq!(err2.oracle, "LeaderAppendOnly");
     }
@@ -500,22 +474,7 @@ mod tests {
         // so sharing term 3 at index 2 is what violates Log Matching.
         let log_a = vec![entry(1, 1, "k0", "v1"), entry(2, 3, "k0", "v2")];
         let log_b = vec![entry(1, 2, "k0", "DIFFERENT"), entry(2, 3, "k0", "v2")];
-        let views = [
-            NodeView {
-                id: 0,
-                role: Role::Follower,
-                current_term: 2,
-                last_applied: 0,
-                log: &log_a,
-            },
-            NodeView {
-                id: 3,
-                role: Role::Follower,
-                current_term: 2,
-                last_applied: 0,
-                log: &log_b,
-            },
-        ];
+        let views = [follower_view(0, 2, &log_a), follower_view(3, 2, &log_b)];
         let err = oracle.check_views(50, &views).unwrap_err();
         assert_eq!(err.oracle, "LogMatching");
         assert!(err.message.contains("index 2"));
@@ -541,13 +500,7 @@ mod tests {
         // Out-of-order apply beyond node's log length (Bug 5 gap) must also trip immediately.
         let mut oracle_gap = WhiteBoxOracle::new();
         let short_log = vec![entry(1, 1, "k0", "v1")];
-        let gap_view = [NodeView {
-            id: 2,
-            role: Role::Follower,
-            current_term: 1,
-            last_applied: 3,
-            log: &short_log,
-        }];
+        let gap_view = [node_view(2, Role::Follower, 1, 3, &short_log)];
         let err_gap = oracle_gap.check_views(40, &gap_view).unwrap_err();
         assert_eq!(err_gap.oracle, "StateMachineSafety");
         assert!(err_gap.message.contains("beyond its log length"));
@@ -578,22 +531,7 @@ mod tests {
         let log_b = vec![entry(1, 1, "k0", "v2")];
 
         let mut oracle = WhiteBoxOracle::new();
-        let views = [
-            NodeView {
-                id: 0,
-                role: Role::Follower,
-                current_term: 1,
-                last_applied: 0,
-                log: &log_a,
-            },
-            NodeView {
-                id: 1,
-                role: Role::Follower,
-                current_term: 1,
-                last_applied: 0,
-                log: &log_b,
-            },
-        ];
+        let views = follower_pair(1, &log_a, &log_b);
         let err = oracle.check_views(10, &views).unwrap_err();
         assert_eq!(err.oracle, "LogMatching");
         assert!(err.message.contains("index 1"));
@@ -616,22 +554,7 @@ mod tests {
         let log_b = vec![entry_b];
 
         let mut oracle = WhiteBoxOracle::new();
-        let views = [
-            NodeView {
-                id: 0,
-                role: Role::Follower,
-                current_term: 1,
-                last_applied: 0,
-                log: &log_a,
-            },
-            NodeView {
-                id: 1,
-                role: Role::Follower,
-                current_term: 1,
-                last_applied: 0,
-                log: &log_b,
-            },
-        ];
+        let views = follower_pair(1, &log_a, &log_b);
         let err = oracle.check_views(15, &views).unwrap_err();
         assert_eq!(err.oracle, "LogMatching");
         assert!(err.message.contains("index 1"));
@@ -662,22 +585,7 @@ mod tests {
         log_b.push(entry(3, 2, "k0", "beta"));
 
         let mut oracle = WhiteBoxOracle::new();
-        let views = [
-            NodeView {
-                id: 0,
-                role: Role::Follower,
-                current_term: 2,
-                last_applied: 0,
-                log: &log_a,
-            },
-            NodeView {
-                id: 1,
-                role: Role::Follower,
-                current_term: 2,
-                last_applied: 0,
-                log: &log_b,
-            },
-        ];
+        let views = follower_pair(2, &log_a, &log_b);
         let err = oracle.check_views(20, &views).unwrap_err();
         assert_eq!(err.oracle, "LogMatching");
         assert!(err.message.contains("index 3"));
@@ -713,22 +621,7 @@ mod tests {
             entry(3, 4, "k0", "after-fork"),
         ];
         let mut oracle = WhiteBoxOracle::new();
-        let views = [
-            NodeView {
-                id: 0,
-                role: Role::Follower,
-                current_term: 4,
-                last_applied: 0,
-                log: &log_a,
-            },
-            NodeView {
-                id: 1,
-                role: Role::Follower,
-                current_term: 4,
-                last_applied: 0,
-                log: &log_b,
-            },
-        ];
+        let views = follower_pair(4, &log_a, &log_b);
         let err = oracle.check_views(30, &views).unwrap_err();
         assert_eq!(err.oracle, "LogMatching");
         assert!(err.message.contains("index 3"));
@@ -745,22 +638,7 @@ mod tests {
             entry(2, 2, "k0", "same-term-b"),
             entry(3, 4, "k0", "suffix-d"),
         ];
-        let views_cd = [
-            NodeView {
-                id: 0,
-                role: Role::Follower,
-                current_term: 4,
-                last_applied: 0,
-                log: &log_c,
-            },
-            NodeView {
-                id: 1,
-                role: Role::Follower,
-                current_term: 4,
-                last_applied: 0,
-                log: &log_d,
-            },
-        ];
+        let views_cd = follower_pair(4, &log_c, &log_d);
         let err_cd = oracle.check_views(35, &views_cd).unwrap_err();
         assert_eq!(err_cd.oracle, "LogMatching");
         assert!(err_cd.message.contains("index 2"));
@@ -828,20 +706,8 @@ mod tests {
         ];
         let mut oracle = WhiteBoxOracle::new();
         let views = [
-            NodeView {
-                id: 0,
-                role: Role::Follower,
-                current_term: 2,
-                last_applied: 1,
-                log: &log_a,
-            },
-            NodeView {
-                id: 1,
-                role: Role::Follower,
-                current_term: 4,
-                last_applied: 1,
-                log: &log_b,
-            },
+            node_view(0, Role::Follower, 2, 1, &log_a),
+            node_view(1, Role::Follower, 4, 1, &log_b),
         ];
         assert!(oracle.check_views(40, &views).is_ok());
 
@@ -864,22 +730,7 @@ mod tests {
     fn log_matching_requires_equal_index_and_term() {
         let log_a = vec![entry(1, 1, "k0", "a")];
         let log_b = vec![entry(2, 1, "k0", "b")];
-        let views = [
-            NodeView {
-                id: 0,
-                role: Role::Follower,
-                current_term: 1,
-                last_applied: 0,
-                log: &log_a,
-            },
-            NodeView {
-                id: 1,
-                role: Role::Follower,
-                current_term: 1,
-                last_applied: 0,
-                log: &log_b,
-            },
-        ];
+        let views = follower_pair(1, &log_a, &log_b);
         let oracle = WhiteBoxOracle::new();
         assert!(oracle.check_log_matching(55, &views).is_ok());
     }

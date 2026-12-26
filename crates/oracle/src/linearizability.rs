@@ -1310,6 +1310,62 @@ mod tests {
         }
     }
 
+    fn raw_op(
+        op_id: u64,
+        key: &str,
+        invoke: u64,
+        complete: Option<u64>,
+        cmd: KvCommand,
+        result: Option<KvResult>,
+    ) -> OpRecord {
+        OpRecord {
+            op_id,
+            client_id: 1,
+            key: key.to_string(),
+            invoke_ns: invoke,
+            complete_ns: complete,
+            cmd,
+            result,
+        }
+    }
+
+    fn append_seq_reads(
+        out: &mut Vec<OpRecord>,
+        start_id: u64,
+        start_t: u64,
+        count: u64,
+        val: Option<&str>,
+    ) {
+        for i in 0..count {
+            let t = start_t + i * 10;
+            out.push(get_op(start_id + i, "k0", t, t + 5, val));
+        }
+    }
+
+    fn hostile_overlap(writes: u64, end_ns: u64, prefix: &str) -> Vec<OpRecord> {
+        let mut ops = Vec::with_capacity((writes + 1) as usize);
+        for i in 0..writes {
+            ops.push(put_op(i + 1, "k0", &format!("{prefix}{i}"), 0, Some(end_ns)));
+        }
+        ops.push(get_op(writes + 1, "k0", 0, end_ns, Some("ghost")));
+        ops
+    }
+
+    fn word_boundary_history(n: usize, valid: bool) -> Vec<OpRecord> {
+        let none_reads = if valid { n - 2 } else { n - 3 };
+        let mut ops = Vec::with_capacity(n);
+        ops.push(put_op(1, "k0", "late", 0, None));
+        append_seq_reads(&mut ops, 2, 10, none_reads as u64, None);
+        let t_obs = 10 + (none_reads as u64) * 10;
+        let obs_id = if valid { n as u64 } else { (n - 1) as u64 };
+        ops.push(get_op(obs_id, "k0", t_obs, t_obs + 5, Some("late")));
+        if !valid {
+            let t_stale = t_obs + 10;
+            ops.push(get_op(n as u64, "k0", t_stale, t_stale + 5, None));
+        }
+        ops
+    }
+
     #[test]
     fn valid_concurrent_put_get_cas_overlapping_history_passes() {
         let history = vec![
@@ -1559,15 +1615,7 @@ mod tests {
 
         let viol_plus_missing_result = vec![
             get_op(1, "a", 10, 20, Some("ghost")),
-            OpRecord {
-                op_id: 2,
-                client_id: 1,
-                key: "b".into(),
-                invoke_ns: 0,
-                complete_ns: Some(10),
-                cmd: KvCommand::Get { key: "b".into() },
-                result: None,
-            },
+            raw_op(2, "b", 0, Some(10), KvCommand::Get { key: "b".into() }, None),
         ];
         assert!(matches!(
             check_linearizability(&viol_plus_missing_result),
@@ -1688,15 +1736,7 @@ mod tests {
                     current: Some("v".into()),
                 },
             };
-            let mismatch = vec![OpRecord {
-                op_id: 1,
-                client_id: 1,
-                key: "A".into(),
-                invoke_ns: 0,
-                complete_ns: Some(10),
-                cmd,
-                result: Some(result),
-            }];
+            let mismatch = vec![raw_op(1, "A", 0, Some(10), cmd, Some(result))];
             assert!(matches!(
                 check_linearizability(&mismatch),
                 LinearizabilityOutcome::Invalid(err)
@@ -1711,18 +1751,17 @@ mod tests {
             KvResult::NotLeader { leader_hint: None },
             KvResult::Error("err".into()),
         ] {
-            let null_with_res = vec![OpRecord {
-                op_id: 7,
-                client_id: 1,
-                key: "k".into(),
-                invoke_ns: 0,
-                complete_ns: None,
-                cmd: KvCommand::Put {
+            let null_with_res = vec![raw_op(
+                7,
+                "k",
+                0,
+                None,
+                KvCommand::Put {
                     key: "k".into(),
                     value: "v".into(),
                 },
-                result: Some(bad_res),
-            }];
+                Some(bad_res),
+            )];
             assert!(matches!(
                 check_linearizability(&null_with_res),
                 LinearizabilityOutcome::Invalid(err)
@@ -1758,15 +1797,7 @@ mod tests {
             ),
         ];
         for (idx, (cmd, result)) in wrong_variants.into_iter().enumerate() {
-            let ops = vec![OpRecord {
-                op_id: (idx + 1) as u64,
-                client_id: 1,
-                key: "k".into(),
-                invoke_ns: 0,
-                complete_ns: Some(5),
-                cmd,
-                result: Some(result),
-            }];
+            let ops = vec![raw_op((idx + 1) as u64, "k", 0, Some(5), cmd, Some(result))];
             assert!(matches!(
                 check_linearizability(&ops),
                 LinearizabilityOutcome::Invalid(err) if err.message.contains("mismatched result variant")
@@ -1775,29 +1806,27 @@ mod tests {
 
         // Completed NotLeader/Error replies remain valid and ignored.
         let non_linearized = vec![
-            OpRecord {
-                op_id: 1,
-                client_id: 1,
-                key: "k".into(),
-                invoke_ns: 0,
-                complete_ns: Some(5),
-                cmd: KvCommand::Get { key: "k".into() },
-                result: Some(KvResult::NotLeader {
+            raw_op(
+                1,
+                "k",
+                0,
+                Some(5),
+                KvCommand::Get { key: "k".into() },
+                Some(KvResult::NotLeader {
                     leader_hint: Some(2),
                 }),
-            },
-            OpRecord {
-                op_id: 2,
-                client_id: 1,
-                key: "k".into(),
-                invoke_ns: 6,
-                complete_ns: Some(10),
-                cmd: KvCommand::Put {
+            ),
+            raw_op(
+                2,
+                "k",
+                6,
+                Some(10),
+                KvCommand::Put {
                     key: "k".into(),
                     value: "v".into(),
                 },
-                result: Some(KvResult::Error("aborted".into())),
-            },
+                Some(KvResult::Error("aborted".into())),
+            ),
         ];
         assert_eq!(
             check_linearizability(&non_linearized),
@@ -1864,9 +1893,7 @@ mod tests {
     fn sequential_20k_and_100k_reads_complete_without_abort() {
         for n in [20_000u64, 100_000u64] {
             let mut history = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                history.push(get_op(i + 1, "k0", i * 10, i * 10 + 5, None));
-            }
+            append_seq_reads(&mut history, 1, 0, n, None);
             assert_eq!(
                 check_linearizability(&history),
                 LinearizabilityOutcome::Valid,
@@ -1876,17 +1903,12 @@ mod tests {
 
         // Prefix + small concurrent block + suffix exercises root compaction and mask trimming.
         let mut sandwiched = Vec::with_capacity(20_005);
-        for i in 0..10_000u64 {
-            sandwiched.push(get_op(i + 1, "k0", i * 10, i * 10 + 5, None));
-        }
+        append_seq_reads(&mut sandwiched, 1, 0, 10_000, None);
         let base = 100_000u64;
         sandwiched.push(put_op(10_001, "k0", "a", base, Some(base + 50)));
         sandwiched.push(put_op(10_002, "k0", "b", base + 5, Some(base + 55)));
         sandwiched.push(get_op(10_003, "k0", base + 60, base + 65, Some("a")));
-        for i in 0..10_000u64 {
-            let t = base + 70 + i * 10;
-            sandwiched.push(get_op(10_004 + i, "k0", t, t + 5, Some("a")));
-        }
+        append_seq_reads(&mut sandwiched, 10_004, base + 70, 10_000, Some("a"));
         assert_eq!(
             check_linearizability(&sandwiched),
             LinearizabilityOutcome::Valid
@@ -1898,14 +1920,7 @@ mod tests {
         for n in [63usize, 64, 65, 129] {
             // Keep active.len() == n by placing an unresolved write invoked at t=0
             // whose value is observed by the final Get, spanning all n-2 earlier reads.
-            let mut valid = Vec::with_capacity(n);
-            valid.push(put_op(1, "k0", "late", 0, None));
-            for i in 0..(n - 2) {
-                let t = 10 + (i as u64) * 10;
-                valid.push(get_op((i + 2) as u64, "k0", t, t + 5, None));
-            }
-            let last_t = 10 + ((n - 2) as u64) * 10;
-            valid.push(get_op(n as u64, "k0", last_t, last_t + 5, Some("late")));
+            let valid = word_boundary_history(n, true);
             assert_eq!(
                 check_linearizability(&valid),
                 LinearizabilityOutcome::Valid,
@@ -1913,22 +1928,7 @@ mod tests {
             );
 
             // Once the unresolved write is observed at step n-2, step n-1 cannot observe None.
-            let mut invalid = Vec::with_capacity(n);
-            invalid.push(put_op(1, "k0", "late", 0, None));
-            for i in 0..(n - 3) {
-                let t = 10 + (i as u64) * 10;
-                invalid.push(get_op((i + 2) as u64, "k0", t, t + 5, None));
-            }
-            let t_obs = 10 + ((n - 3) as u64) * 10;
-            invalid.push(get_op(
-                (n - 1) as u64,
-                "k0",
-                t_obs,
-                t_obs + 5,
-                Some("late"),
-            ));
-            let t_stale = t_obs + 10;
-            invalid.push(get_op(n as u64, "k0", t_stale, t_stale + 5, None));
+            let invalid = word_boundary_history(n, false);
             assert!(
                 matches!(
                     check_linearizability(&invalid),
@@ -2018,11 +2018,7 @@ mod tests {
 
     #[test]
     fn hostile_overlap_returns_inconclusive_under_state_and_memory_bounds() {
-        let mut hostile = Vec::with_capacity(25);
-        for i in 0..24u64 {
-            hostile.push(put_op(i + 1, "k0", &format!("v{i}"), 0, Some(100)));
-        }
-        hostile.push(get_op(25, "k0", 0, 100, Some("ghost")));
+        let hostile = hostile_overlap(24, 100, "v");
 
         // 1. Default state budget catches combinatorial explosion without abort or false verdict.
         match check_linearizability(&hostile) {
@@ -2056,11 +2052,7 @@ mod tests {
         }
 
         // 3. Deep 5k-op concurrent overlap stays stack-safe and terminates via memory budget.
-        let mut deep = Vec::with_capacity(5_001);
-        for i in 0..5_000u64 {
-            deep.push(put_op(i + 1, "k0", &format!("d{i}"), 0, Some(10_000)));
-        }
-        deep.push(get_op(5_001, "k0", 0, 10_000, Some("ghost")));
+        let deep = hostile_overlap(5_000, 10_000, "d");
         let deep_limits = SearchLimits {
             max_nodes: 200_000,
             max_memory_bytes: 8 * 1024 * 1024,
