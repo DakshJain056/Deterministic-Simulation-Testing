@@ -18,6 +18,7 @@ const FRAME_OVERHEAD_BYTES: usize = 64;
 pub(crate) enum BudgetReason {
     States,
     Memory { used_bytes: usize },
+    Work { used_work: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,12 @@ pub(crate) enum SearchOutcome {
     Linearizable,
     NotLinearizable,
     BudgetExceeded(BudgetReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SearchReport {
+    pub(crate) outcome: SearchOutcome,
+    pub(crate) work_units: usize,
 }
 
 enum EnterOutcome {
@@ -83,9 +90,16 @@ struct SearchCtx<'a, M: SearchModel> {
     undo_bits: Vec<usize>,
     stack: Vec<SearchFrame<M::State>>,
     expanded: usize,
+    max_work: Option<usize>,
+    work_units: usize,
 }
 
 impl<'a, M: SearchModel> SearchCtx<'a, M> {
+    #[inline]
+    fn charge_work(&mut self, delta: usize) -> bool {
+        charge_work(&mut self.work_units, self.max_work, delta)
+    }
+
     fn would_exceed_memory(&self, extra_bytes: usize) -> bool {
         match self
             .visited_bytes
@@ -101,23 +115,32 @@ impl<'a, M: SearchModel> SearchCtx<'a, M> {
         self.visited_bytes.saturating_add(self.live_frame_bytes)
     }
 
-    fn advance_complete_cursor(&mut self) {
+    fn advance_complete_cursor(&mut self) -> bool {
         while self.complete_cursor < self.complete_count
             && bit_is_set(&self.mask, self.complete_cursor)
         {
+            if !self.charge_work(1) {
+                return false;
+            }
             self.complete_cursor += 1;
         }
+        true
     }
 
-    fn advance_invoke_cursor(&mut self) {
+    fn advance_invoke_cursor(&mut self) -> bool {
         while self.invoke_cursor < self.invoke_order.len()
             && bit_is_set(&self.mask, self.invoke_order[self.invoke_cursor])
         {
+            if !self.charge_work(1) {
+                return false;
+            }
             self.invoke_cursor += 1;
         }
+        true
     }
 
     fn rollback_undo(&mut self, undo_start: usize, chosen_op: Option<usize>) {
+        // Each undo entry already reserved 1 rollback work unit when pushed in `enter_state`.
         let removed = self.undo_bits.len() - undo_start;
         for idx in self.undo_bits.drain(undo_start..) {
             clear_bit(&mut self.mask, idx);
@@ -132,7 +155,12 @@ impl<'a, M: SearchModel> SearchCtx<'a, M> {
 
     fn enter_state(&mut self, chosen_op: Option<usize>) -> EnterOutcome {
         let undo_start = self.undo_bits.len();
-        self.advance_complete_cursor();
+        if !self.advance_complete_cursor() {
+            self.rollback_undo(undo_start, chosen_op);
+            return EnterOutcome::BudgetExceeded(BudgetReason::Work {
+                used_work: self.work_units,
+            });
+        }
 
         let candidates = loop {
             if self.complete_cursor >= self.complete_count {
@@ -143,10 +171,21 @@ impl<'a, M: SearchModel> SearchCtx<'a, M> {
                 unreachable!("ops[0..complete_count] are all completed ops");
             };
 
-            self.advance_invoke_cursor();
+            if !self.advance_invoke_cursor() {
+                self.rollback_undo(undo_start, chosen_op);
+                return EnterOutcome::BudgetExceeded(BudgetReason::Work {
+                    used_work: self.work_units,
+                });
+            }
             let mut eligible = Vec::new();
             let mut p = self.invoke_cursor;
             while p < self.invoke_order.len() {
+                if !self.charge_work(1) {
+                    self.rollback_undo(undo_start, chosen_op);
+                    return EnterOutcome::BudgetExceeded(BudgetReason::Work {
+                        used_work: self.work_units,
+                    });
+                }
                 let idx = self.invoke_order[p];
                 if self.model.invoke_ns(self.ops[idx].record) > min_complete {
                     break;
@@ -171,6 +210,13 @@ impl<'a, M: SearchModel> SearchCtx<'a, M> {
                     self.rollback_undo(undo_start, chosen_op);
                     return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
                 }
+                // Charge 1 for `apply_checked` + 1 reserving the eventual undo rollback.
+                if !self.charge_work(2) {
+                    self.rollback_undo(undo_start, chosen_op);
+                    return EnterOutcome::BudgetExceeded(BudgetReason::Work {
+                        used_work: self.work_units,
+                    });
+                }
                 self.expanded += 1;
 
                 let Some(next_state) = self
@@ -184,12 +230,24 @@ impl<'a, M: SearchModel> SearchCtx<'a, M> {
                 self.undo_bits.push(forced_idx);
                 self.live_frame_bytes = self.live_frame_bytes.saturating_add(8);
                 self.state = next_state;
-                self.advance_complete_cursor();
+                if !self.advance_complete_cursor() {
+                    self.rollback_undo(undo_start, chosen_op);
+                    return EnterOutcome::BudgetExceeded(BudgetReason::Work {
+                        used_work: self.work_units,
+                    });
+                }
                 continue;
             }
 
             // Preserve historical deterministic order: completed ops (earliest completion first)
             // before indeterminate writes (invoke order).
+            let sort_cost = eligible.len().saturating_mul(ceil_log2_u64(eligible.len()));
+            if !self.charge_work(sort_cost) {
+                self.rollback_undo(undo_start, chosen_op);
+                return EnterOutcome::BudgetExceeded(BudgetReason::Work {
+                    used_work: self.work_units,
+                });
+            }
             eligible.sort_unstable();
             break eligible;
         };
@@ -197,6 +255,19 @@ impl<'a, M: SearchModel> SearchCtx<'a, M> {
         if self.expanded >= self.limits.max_nodes {
             self.rollback_undo(undo_start, chosen_op);
             return EnterOutcome::BudgetExceeded(BudgetReason::States);
+        }
+
+        // Charge trimming `mask`, lookup in `visited`, and reserved frame push/pop cost.
+        let lookup_cost = self
+            .mask
+            .len()
+            .saturating_add(ceil_log2_u64(self.visited.len().saturating_add(1)))
+            .saturating_add(1);
+        if !self.charge_work(lookup_cost) {
+            self.rollback_undo(undo_start, chosen_op);
+            return EnterOutcome::BudgetExceeded(BudgetReason::Work {
+                used_work: self.work_units,
+            });
         }
 
         let trimmed_mask = trim_trailing_zeros(&self.mask);
@@ -222,6 +293,14 @@ impl<'a, M: SearchModel> SearchCtx<'a, M> {
             let used_bytes = self.total_bytes();
             self.rollback_undo(undo_start, chosen_op);
             return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
+        }
+
+        // Reserve 1 unit for `visited.insert` + frame push and 1 unit for the eventual frame pop.
+        if !self.charge_work(2) {
+            self.rollback_undo(undo_start, chosen_op);
+            return EnterOutcome::BudgetExceeded(BudgetReason::Work {
+                used_work: self.work_units,
+            });
         }
 
         self.visited.insert(visit_key);
@@ -279,6 +358,11 @@ impl<'a, M: SearchModel> SearchCtx<'a, M> {
                 continue;
             };
 
+            if !self.charge_work(1) {
+                return SearchOutcome::BudgetExceeded(BudgetReason::Work {
+                    used_work: self.work_units,
+                });
+            }
             let Some(next_state) = self
                 .model
                 .apply_checked(&self.state, &self.ops[cand_idx])
@@ -290,8 +374,8 @@ impl<'a, M: SearchModel> SearchCtx<'a, M> {
             self.state = next_state;
             match self.enter_state(Some(cand_idx)) {
                 EnterOutcome::Linearizable => return SearchOutcome::Linearizable,
-                // Stop immediately once a deterministic state or memory limit is reached so the
-                // checker never burns exponential work scanning remaining sibling branches.
+                // Stop immediately once a deterministic state, memory, or work limit is reached so
+                // the checker never burns exponential work scanning remaining sibling branches.
                 EnterOutcome::BudgetExceeded(reason) => {
                     return SearchOutcome::BudgetExceeded(reason);
                 }
@@ -319,9 +403,33 @@ pub(crate) fn run_search<M: SearchModel>(
     complete_count: usize,
     limits: &SearchLimits,
 ) -> SearchOutcome {
+    run_search_with_work(model, prepared, complete_count, limits, None).outcome
+}
+
+/// Same traversal as [`run_search`], additionally enforcing and reporting an optional cumulative
+/// deterministic work limit across `invoke_order` preparation, scans, sorting, and expansions.
+pub(crate) fn run_search_with_work<M: SearchModel>(
+    model: &M,
+    prepared: &[PreparedOp<'_, M::Op>],
+    complete_count: usize,
+    limits: &SearchLimits,
+    max_work: Option<usize>,
+) -> SearchReport {
     debug_assert!(complete_count <= prepared.len());
     if complete_count == 0 {
-        return SearchOutcome::Linearizable;
+        return SearchReport {
+            outcome: SearchOutcome::Linearizable,
+            work_units: 0,
+        };
+    }
+
+    let mut work_units = 0usize;
+    let prep_cost = search_prep_work_units(prepared.len());
+    if !charge_work(&mut work_units, max_work, prep_cost) {
+        return SearchReport {
+            outcome: SearchOutcome::BudgetExceeded(BudgetReason::Work { used_work: 0 }),
+            work_units: 0,
+        };
     }
 
     let mut invoke_order: Vec<usize> = (0..prepared.len()).collect();
@@ -341,12 +449,28 @@ pub(crate) fn run_search<M: SearchModel>(
         debug_assert!(model.invoke_ns(forced_op.record) <= min_complete);
 
         while root_invoke < invoke_order.len() && invoke_order[root_invoke] < root_complete {
+            if !charge_work(&mut work_units, max_work, 1) {
+                return SearchReport {
+                    outcome: SearchOutcome::BudgetExceeded(BudgetReason::Work {
+                        used_work: work_units,
+                    }),
+                    work_units,
+                };
+            }
             root_invoke += 1;
         }
 
         let mut p = root_invoke;
         let mut eligible_count = 0usize;
         while p < invoke_order.len() {
+            if !charge_work(&mut work_units, max_work, 1) {
+                return SearchReport {
+                    outcome: SearchOutcome::BudgetExceeded(BudgetReason::Work {
+                        used_work: work_units,
+                    }),
+                    work_units,
+                };
+            }
             let idx = invoke_order[p];
             if model.invoke_ns(prepared[idx].record) > min_complete {
                 break;
@@ -365,7 +489,18 @@ pub(crate) fn run_search<M: SearchModel>(
         }
 
         if expanded >= limits.max_nodes {
-            return SearchOutcome::BudgetExceeded(BudgetReason::States);
+            return SearchReport {
+                outcome: SearchOutcome::BudgetExceeded(BudgetReason::States),
+                work_units,
+            };
+        }
+        if !charge_work(&mut work_units, max_work, 1) {
+            return SearchReport {
+                outcome: SearchOutcome::BudgetExceeded(BudgetReason::Work {
+                    used_work: work_units,
+                }),
+                work_units,
+            };
         }
         expanded += 1;
 
@@ -374,17 +509,36 @@ pub(crate) fn run_search<M: SearchModel>(
                 state = next_state;
                 root_complete += 1;
             }
-            None => return SearchOutcome::NotLinearizable,
+            None => {
+                return SearchReport {
+                    outcome: SearchOutcome::NotLinearizable,
+                    work_units,
+                };
+            }
         }
     }
 
     if root_complete == complete_count {
-        return SearchOutcome::Linearizable;
+        return SearchReport {
+            outcome: SearchOutcome::Linearizable,
+            work_units,
+        };
     }
 
     // Phase 2: compact past the permanently linearized root prefix and run iterative frame-based DFS.
     let active = &prepared[root_complete..];
     let active_complete_count = complete_count - root_complete;
+    let words = active.len().div_ceil(64);
+    let compact_cost = (invoke_order.len() - root_invoke).saturating_add(words);
+    if !charge_work(&mut work_units, max_work, compact_cost) {
+        return SearchReport {
+            outcome: SearchOutcome::BudgetExceeded(BudgetReason::Work {
+                used_work: work_units,
+            }),
+            work_units,
+        };
+    }
+
     let active_invoke_order: Vec<usize> = invoke_order[root_invoke..]
         .iter()
         .copied()
@@ -392,7 +546,6 @@ pub(crate) fn run_search<M: SearchModel>(
         .map(|idx| idx - root_complete)
         .collect();
 
-    let words = active.len().div_ceil(64);
     let mut ctx = SearchCtx {
         model,
         ops: active,
@@ -409,8 +562,15 @@ pub(crate) fn run_search<M: SearchModel>(
         undo_bits: Vec::new(),
         stack: Vec::new(),
         expanded,
+        max_work,
+        work_units,
     };
-    ctx.run()
+    let outcome = ctx.run();
+    debug_assert!(max_work.is_none_or(|limit| ctx.work_units <= limit));
+    SearchReport {
+        outcome,
+        work_units: ctx.work_units,
+    }
 }
 
 pub(crate) fn format_budget_message(
@@ -432,6 +592,43 @@ pub(crate) fn format_budget_message(
                 limits.max_memory_bytes
             )
         }
+        BudgetReason::Work { used_work } => {
+            format!(
+                "Key '{key}': search work budget (used {used_work}) exceeded across {op_count} ops"
+            )
+        }
+    }
+}
+
+/// Architecture-independent `ceil(log2(n))` computed on `u64` values (`0` for `n <= 1`).
+pub(crate) fn ceil_log2_u64(n: usize) -> usize {
+    let n = n as u64;
+    if n <= 1 {
+        0
+    } else {
+        (64 - (n - 1).leading_zeros()) as usize
+    }
+}
+
+fn search_prep_work_units(op_count: usize) -> usize {
+    let sort_work = op_count.saturating_mul(ceil_log2_u64(op_count));
+    op_count.saturating_add(sort_work)
+}
+
+#[inline]
+fn charge_work(work_units: &mut usize, max_work: Option<usize>, delta: usize) -> bool {
+    match max_work {
+        None => {
+            *work_units = work_units.saturating_add(delta);
+            true
+        }
+        Some(limit) => match work_units.checked_add(delta) {
+            Some(next) if next <= limit => {
+                *work_units = next;
+                true
+            }
+            _ => false,
+        },
     }
 }
 

@@ -3,7 +3,10 @@
 //! Partitions histories by key (`ADR-003`) and handles indeterminate timed-out writes
 //! (`complete_ns: None`, `result: None`) per `GOTCHA-002`.
 
-use crate::search::{format_budget_message, run_search, PreparedOp, SearchModel, SearchOutcome};
+use crate::search::{
+    format_budget_message, run_search, run_search_with_work, BudgetReason, PreparedOp, SearchModel,
+    SearchOutcome,
+};
 use raft_core::{KvCommand, KvResult, OpRecord, ViolationReport};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,8 +20,18 @@ pub const DEFAULT_MAX_NODES: usize = 200_000;
 /// identical search cutoffs without relying on wall-clock timers.
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Default cumulative deterministic work cap for conflict minimization across copying, scanning,
+/// and trial search.
+pub const DEFAULT_MINIMIZE_MAX_WORK: usize = 2_000_000;
+
 /// Conservative per-trial budget used during minimal counterexample extraction.
 const MINIMIZE_TRIAL_MAX_NODES: usize = 20_000;
+
+/// Maximum operations printed verbatim in `ViolationReport::message` before summarizing head/tail.
+const MAX_WITNESS_MESSAGE_OPS: usize = 64;
+
+/// Number of leading and trailing operations shown when a large witness summary is abbreviated.
+const WITNESS_PREVIEW_EDGE_OPS: usize = 8;
 
 /// Coverage attained across all key partitions during a linearizability check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +196,61 @@ impl From<&LinearizabilityConfig> for SearchLimits {
     fn from(config: &LinearizabilityConfig) -> Self {
         Self::from_config(config)
     }
+}
+
+/// Deterministic cumulative work and per-trial limits used when minimizing a proven violation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MinimizationConfig {
+    /// Cumulative work units allowed across index/prepared copies, scans, and trial searches.
+    pub max_work: usize,
+    /// Maximum states expanded per individual trial search.
+    pub trial_max_nodes: usize,
+    /// Maximum accounted bytes per individual trial search.
+    pub trial_max_memory_bytes: usize,
+}
+
+impl Default for MinimizationConfig {
+    fn default() -> Self {
+        Self {
+            max_work: DEFAULT_MINIMIZE_MAX_WORK,
+            trial_max_nodes: MINIMIZE_TRIAL_MAX_NODES,
+            trial_max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        }
+    }
+}
+
+/// Reason why conflict minimization stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinimizationStopReason {
+    /// All prefix and greedy drop checks completed conclusively.
+    #[default]
+    Complete,
+    /// Cumulative minimization work budget was exhausted; retained the last proven witness.
+    WorkBudgetExhausted,
+    /// Work budget remained, but at least one trial was inconclusive under per-trial limits.
+    TrialInconclusive,
+}
+
+/// Deterministic work accounting recorded during conflict minimization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MinimizationStats {
+    pub work_used: usize,
+    pub work_limit: usize,
+    pub copy_work: usize,
+    pub scan_work: usize,
+    pub search_work: usize,
+    pub trials_run: usize,
+    pub inconclusive_trials: usize,
+    pub complete: bool,
+    pub stop_reason: MinimizationStopReason,
+}
+
+/// Proven nonlinearizable single-key witness together with minimization accounting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinimizationResult {
+    pub witness: Vec<OpRecord>,
+    pub stats: MinimizationStats,
 }
 
 /// Sequential reference model for a single KV key (initial state is `None`).
@@ -367,6 +435,16 @@ pub fn check_linearizability_with_limits(
     history: &[OpRecord],
     limits: &SearchLimits,
 ) -> LinearizabilityOutcome {
+    check_linearizability_with_minimization(history, limits, &MinimizationConfig::default())
+}
+
+/// Validates the entire `history`, then checks every key partition independently with explicit
+/// search limits and bounded conflict minimization limits.
+pub fn check_linearizability_with_minimization(
+    history: &[OpRecord],
+    limits: &SearchLimits,
+    min_config: &MinimizationConfig,
+) -> LinearizabilityOutcome {
     if let Err(err) = validate_history(history) {
         return LinearizabilityOutcome::Invalid(err);
     }
@@ -383,7 +461,7 @@ pub fn check_linearizability_with_limits(
     let mut first_inconclusive: Option<(String, u64, String)> = None;
 
     for (key, ops) in by_key {
-        match check_key_linearizability(&key, &ops, limits) {
+        match check_key_linearizability(&key, &ops, limits, min_config) {
             KeyCheckOutcome::Valid => {
                 has_conclusive = true;
                 checks.push(KeyCheckSummary {
@@ -510,11 +588,31 @@ fn opt_string_bytes(state: &Option<String>) -> usize {
     }
 }
 
-fn check_key_linearizability(
-    key: &str,
-    raw_ops: &[OpRecord],
+/// Validates a single-key history, proves it nonlinearizable under `limits`, and minimizes it
+/// under `min_config`'s deterministic cumulative work bound.
+///
+/// Returns `None` if `ops` is invalid, empty, spans multiple keys, is linearizable, or cannot be
+/// proven nonlinearizable under `limits`.
+pub fn minimize_key_with_config(
+    ops: &[OpRecord],
     limits: &SearchLimits,
-) -> KeyCheckOutcome {
+    min_config: &MinimizationConfig,
+) -> Option<MinimizationResult> {
+    if ops.is_empty() || validate_history(ops).is_err() {
+        return None;
+    }
+    let key = ops[0].key.as_str();
+    if ops.iter().any(|op| op.key != key) {
+        return None;
+    }
+    let relevant = prepare_key_ops(ops);
+    if verify_prepared_ops(&relevant, limits) != SearchOutcome::NotLinearizable {
+        return None;
+    }
+    Some(minimize_proven_conflict(&relevant, min_config))
+}
+
+fn prepare_key_ops(raw_ops: &[OpRecord]) -> Vec<OpRecord> {
     let mut relevant: Vec<OpRecord> = raw_ops
         .iter()
         .filter(|op| should_include_op(op))
@@ -528,6 +626,16 @@ fn check_key_linearizability(
             op.op_id,
         )
     });
+    relevant
+}
+
+fn check_key_linearizability(
+    key: &str,
+    raw_ops: &[OpRecord],
+    limits: &SearchLimits,
+    min_config: &MinimizationConfig,
+) -> KeyCheckOutcome {
+    let relevant = prepare_key_ops(raw_ops);
 
     match verify_prepared_ops(&relevant, limits) {
         SearchOutcome::Linearizable => KeyCheckOutcome::Valid,
@@ -543,21 +651,17 @@ fn check_key_linearizability(
             }
         }
         SearchOutcome::NotLinearizable => {
-            let minimal = minimize_conflict(&relevant);
-            let timestamp_ns = minimal
+            let min_result = minimize_proven_conflict(&relevant, min_config);
+            let timestamp_ns = min_result
+                .witness
                 .iter()
                 .map(|op| op.complete_ns.unwrap_or(op.invoke_ns))
                 .max()
                 .unwrap_or(0);
-            let details: Vec<String> = minimal.iter().map(format_op).collect();
             KeyCheckOutcome::Violation(ViolationReport {
                 timestamp_ns,
                 oracle: "Linearizability".to_string(),
-                message: format!(
-                    "Key '{key}': no valid linearization for {} conflicting ops: [{}]",
-                    minimal.len(),
-                    details.join("; ")
-                ),
+                message: format_violation_message(key, &min_result),
             })
         }
     }
@@ -573,6 +677,47 @@ fn should_include_op(op: &OpRecord) -> bool {
     }
 }
 
+fn record_completed_observed_values(op: &OpRecord, values: &mut BTreeSet<String>) {
+    match &op.result {
+        Some(KvResult::Value(Some(v))) => {
+            values.insert(v.clone());
+        }
+        Some(KvResult::CasResult {
+            swapped: true,
+            current: Some(v),
+        }) => {
+            values.insert(v.clone());
+            // Post-swap `current` hides `expected`, yet a swapping CAS implicitly observed `expected`.
+            if let KvCommand::Cas {
+                expected: Some(exp),
+                ..
+            } = &op.cmd
+            {
+                values.insert(exp.clone());
+            }
+        }
+        Some(KvResult::CasResult {
+            swapped: false,
+            current: Some(v),
+        }) => {
+            values.insert(v.clone());
+        }
+        _ => {}
+    }
+}
+
+fn apply_indet_cas_rule(op: &OpRecord, values: &mut BTreeSet<String>) -> bool {
+    if let KvCommand::Cas {
+        expected: Some(exp),
+        new_value,
+        ..
+    } = &op.cmd
+    {
+        return values.contains(new_value) && values.insert(exp.clone());
+    }
+    false
+}
+
 /// Computes the smallest set of values that an indeterminate write could usefully produce.
 ///
 /// Any incomplete write whose written value is not in this set can never be observed by a
@@ -580,52 +725,16 @@ fn should_include_op(op: &OpRecord) -> bool {
 fn referenced_values(ops: &[OpRecord]) -> BTreeSet<String> {
     let mut values = BTreeSet::new();
     for op in ops {
-        if op.complete_ns.is_none() {
-            continue;
-        }
-        match &op.result {
-            Some(KvResult::Value(Some(v))) => {
-                values.insert(v.clone());
-            }
-            Some(KvResult::CasResult {
-                swapped: true,
-                current: Some(v),
-            }) => {
-                values.insert(v.clone());
-                // Post-swap `current` hides `expected`, yet a swapping CAS implicitly observed `expected`.
-                if let KvCommand::Cas {
-                    expected: Some(exp),
-                    ..
-                } = &op.cmd
-                {
-                    values.insert(exp.clone());
-                }
-            }
-            Some(KvResult::CasResult {
-                swapped: false,
-                current: Some(v),
-            }) => {
-                values.insert(v.clone());
-            }
-            _ => {}
+        if op.complete_ns.is_some() {
+            record_completed_observed_values(op, &mut values);
         }
     }
 
     loop {
         let mut changed = false;
         for op in ops {
-            if op.complete_ns.is_some() {
-                continue;
-            }
-            if let KvCommand::Cas {
-                expected: Some(exp),
-                new_value,
-                ..
-            } = &op.cmd
-            {
-                if values.contains(new_value) && values.insert(exp.clone()) {
-                    changed = true;
-                }
+            if op.complete_ns.is_none() && apply_indet_cas_rule(op, &mut values) {
+                changed = true;
             }
         }
         if !changed {
@@ -634,6 +743,51 @@ fn referenced_values(ops: &[OpRecord]) -> BTreeSet<String> {
     }
 
     values
+}
+
+fn referenced_values_indexed_bounded(
+    ops: &[OpRecord],
+    indices: &[usize],
+    meter: &mut WorkMeter,
+) -> Option<BTreeSet<String>> {
+    if !meter.try_charge_scan(indices.len()) {
+        return None;
+    }
+    let mut values = BTreeSet::new();
+    let mut indet_cas = Vec::new();
+    for &idx in indices {
+        let op = &ops[idx];
+        if op.complete_ns.is_some() {
+            record_completed_observed_values(op, &mut values);
+        } else if matches!(
+            &op.cmd,
+            KvCommand::Cas {
+                expected: Some(_),
+                ..
+            }
+        ) {
+            indet_cas.push(idx);
+        }
+    }
+
+    if !indet_cas.is_empty() {
+        loop {
+            if !meter.try_charge_scan(indet_cas.len()) {
+                return None;
+            }
+            let mut changed = false;
+            for &idx in &indet_cas {
+                if apply_indet_cas_rule(&ops[idx], &mut values) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    Some(values)
 }
 
 fn verify_prepared_ops(ops: &[OpRecord], limits: &SearchLimits) -> SearchOutcome {
@@ -665,93 +819,391 @@ fn verify_prepared_ops(ops: &[OpRecord], limits: &SearchLimits) -> SearchOutcome
     run_search(&V1SearchModel, &prepared, complete_count, limits)
 }
 
-/// Shrinks a nonlinearizable single-key history down to a minimal conflicting subset while
-/// preserving causal writers for observed values (so stale-read reports name the stale writer).
-fn minimize_conflict(ops: &[OpRecord]) -> Vec<OpRecord> {
-    if ops.len() <= 2 {
-        return ops.to_vec();
-    }
-
-    let trial_limits = SearchLimits {
-        max_nodes: MINIMIZE_TRIAL_MAX_NODES,
-        max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
-    };
-
-    // First narrow to the earliest failing completion cutoff while keeping all indeterminate
-    // writes invoked at or before that cutoff (sorted after all completed ops, including `u64::MAX`).
-    let mut active = ops.to_vec();
-    for len in 1..=ops.len() {
-        let Some(cutoff_ns) = ops[len - 1].complete_ns else {
-            break;
-        };
-        let mut prefix = Vec::with_capacity(len);
-        prefix.extend_from_slice(&ops[..len]);
-        for op in ops.iter().skip(len) {
-            if op.complete_ns.is_none() && op.invoke_ns <= cutoff_ns {
-                prefix.push(op.clone());
-            }
-        }
-        if verify_prepared_ops(&prefix, &trial_limits) == SearchOutcome::NotLinearizable {
-            active = prefix;
-            break;
-        }
-    }
-
-    // Greedily drop operations whose removal still produces a definite failure.
-    let mut i = 0;
-    while i < active.len() {
-        if is_sole_writer_for_observed_value(&active, i) {
-            i += 1;
-            continue;
-        }
-        let mut candidate = Vec::with_capacity(active.len() - 1);
-        candidate.extend_from_slice(&active[..i]);
-        candidate.extend_from_slice(&active[i + 1..]);
-
-        if verify_prepared_ops(&candidate, &trial_limits) == SearchOutcome::NotLinearizable {
-            active = candidate;
-        } else {
-            i += 1;
-        }
-    }
-
-    active
+struct WorkMeter {
+    limit: usize,
+    copy_work: usize,
+    scan_work: usize,
+    search_work: usize,
+    trials_run: usize,
+    inconclusive_trials: usize,
 }
 
-fn is_sole_writer_for_observed_value(ops: &[OpRecord], idx: usize) -> bool {
-    let Some(val) = written_value(&ops[idx].cmd) else {
-        return false;
-    };
-    let observed = ops.iter().enumerate().any(|(j, op)| {
-        j != idx
-            && op.complete_ns.is_some()
-            && match &op.result {
-                Some(KvResult::Value(Some(v))) => v == val,
-                Some(KvResult::CasResult {
-                    swapped: true,
-                    current: Some(v),
-                }) => {
-                    v == val
-                        || matches!(
-                            &op.cmd,
-                            KvCommand::Cas { expected: Some(exp), .. } if exp == val
-                        )
-                }
-                Some(KvResult::CasResult {
-                    swapped: false,
-                    current: Some(v),
-                }) => v == val,
-                _ => false,
+impl WorkMeter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            copy_work: 0,
+            scan_work: 0,
+            search_work: 0,
+            trials_run: 0,
+            inconclusive_trials: 0,
+        }
+    }
+
+    fn used(&self) -> usize {
+        self.copy_work
+            .saturating_add(self.scan_work)
+            .saturating_add(self.search_work)
+    }
+
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.used())
+    }
+
+    fn try_charge_copy(&mut self, units: usize) -> bool {
+        match self.used().checked_add(units) {
+            Some(next) if next <= self.limit => {
+                self.copy_work = self.copy_work.saturating_add(units);
+                true
             }
-    });
-    if !observed {
+            _ => false,
+        }
+    }
+
+    fn try_charge_scan(&mut self, units: usize) -> bool {
+        match self.used().checked_add(units) {
+            Some(next) if next <= self.limit => {
+                self.scan_work = self.scan_work.saturating_add(units);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn record_search(&mut self, units: usize) {
+        self.search_work = self.search_work.saturating_add(units);
+        debug_assert!(self.used() <= self.limit);
+    }
+
+    fn finish(&self, stop_reason: MinimizationStopReason) -> MinimizationStats {
+        let work_used = self.used();
+        debug_assert!(work_used <= self.limit);
+        MinimizationStats {
+            work_used,
+            work_limit: self.limit,
+            copy_work: self.copy_work,
+            scan_work: self.scan_work,
+            search_work: self.search_work,
+            trials_run: self.trials_run,
+            inconclusive_trials: self.inconclusive_trials,
+            complete: stop_reason == MinimizationStopReason::Complete,
+            stop_reason,
+        }
+    }
+}
+
+enum TrialOutcome {
+    Linearizable,
+    NotLinearizable,
+    Inconclusive,
+    WorkExhausted,
+}
+
+fn verify_indexed_ops_bounded(
+    ops: &[OpRecord],
+    indices: &[usize],
+    limits: &SearchLimits,
+    meter: &mut WorkMeter,
+) -> TrialOutcome {
+    let Some(ref_vals) = referenced_values_indexed_bounded(ops, indices, meter) else {
+        return TrialOutcome::WorkExhausted;
+    };
+    if !meter.try_charge_copy(indices.len()) {
+        return TrialOutcome::WorkExhausted;
+    }
+
+    let mut prepared = Vec::with_capacity(indices.len());
+    let mut complete_count = 0usize;
+    for &idx in indices {
+        let op = &ops[idx];
+        let is_complete = op.complete_ns.is_some();
+        if !is_complete {
+            let written = written_value(&op.cmd);
+            if !written.is_some_and(|v| ref_vals.contains(v)) {
+                continue;
+            }
+        } else {
+            debug_assert_eq!(
+                prepared.len(),
+                complete_count,
+                "completed ops must precede indeterminate ops"
+            );
+            complete_count += 1;
+        }
+        prepared.push(PreparedOp {
+            record: op,
+            is_complete,
+        });
+    }
+
+    let remaining = meter.remaining();
+    let report = run_search_with_work(
+        &V1SearchModel,
+        &prepared,
+        complete_count,
+        limits,
+        Some(remaining),
+    );
+    meter.trials_run = meter.trials_run.saturating_add(1);
+    meter.record_search(report.work_units);
+
+    match report.outcome {
+        SearchOutcome::Linearizable => TrialOutcome::Linearizable,
+        SearchOutcome::NotLinearizable => TrialOutcome::NotLinearizable,
+        SearchOutcome::BudgetExceeded(BudgetReason::Work { .. }) => TrialOutcome::WorkExhausted,
+        SearchOutcome::BudgetExceeded(BudgetReason::States | BudgetReason::Memory { .. }) => {
+            meter.inconclusive_trials = meter.inconclusive_trials.saturating_add(1);
+            TrialOutcome::Inconclusive
+        }
+    }
+}
+
+/// Shrinks a proven nonlinearizable single-key history under a deterministic cumulative work bound
+/// while preserving causal sole writers (so stale-read reports name the stale writer).
+///
+/// Works over indices into `ops` so intermediate trials never clone `OpRecord` values. On budget
+/// exhaustion or inconclusive trials, the last proven witness is retained untouched.
+fn minimize_proven_conflict(ops: &[OpRecord], config: &MinimizationConfig) -> MinimizationResult {
+    let mut meter = WorkMeter::new(config.max_work);
+    if ops.len() <= 2 {
+        return MinimizationResult {
+            witness: ops.to_vec(),
+            stats: meter.finish(MinimizationStopReason::Complete),
+        };
+    }
+
+    if !meter.try_charge_copy(ops.len()) || !meter.try_charge_scan(ops.len()) {
+        return MinimizationResult {
+            witness: ops.to_vec(),
+            stats: meter.finish(MinimizationStopReason::WorkBudgetExhausted),
+        };
+    }
+
+    let complete_count = ops
+        .iter()
+        .position(|op| op.complete_ns.is_none())
+        .unwrap_or(ops.len());
+    debug_assert!(ops[complete_count..].iter().all(|op| op.complete_ns.is_none()));
+    debug_assert!(ops[complete_count..]
+        .windows(2)
+        .all(|w| w[0].invoke_ns <= w[1].invoke_ns));
+
+    let trial_limits = SearchLimits {
+        max_nodes: config.trial_max_nodes,
+        max_memory_bytes: config.trial_max_memory_bytes,
+    };
+
+    let mut active: Vec<usize> = (0..ops.len()).collect();
+    let mut stopped_early = false;
+    let mut any_inconclusive = false;
+
+    // Phase 1: narrow to the earliest failing completion cutoff while keeping all indeterminate
+    // writes invoked at or before that cutoff (already sorted by `invoke_ns` after completed ops).
+    let mut indet_cursor = complete_count;
+    for len in 1..=complete_count {
+        let cutoff_ns = ops[len - 1]
+            .complete_ns
+            .expect("ops[0..complete_count] are all completed ops");
+        while indet_cursor < ops.len() && ops[indet_cursor].invoke_ns <= cutoff_ns {
+            if !meter.try_charge_scan(1) {
+                stopped_early = true;
+                break;
+            }
+            indet_cursor += 1;
+        }
+        if stopped_early {
+            break;
+        }
+
+        let indet_len = indet_cursor - complete_count;
+        let prefix_len = len + indet_len;
+        if prefix_len == ops.len() {
+            break;
+        }
+        if !meter.try_charge_copy(prefix_len) {
+            stopped_early = true;
+            break;
+        }
+
+        let mut prefix_indices = Vec::with_capacity(prefix_len);
+        prefix_indices.extend(0..len);
+        prefix_indices.extend(complete_count..indet_cursor);
+
+        match verify_indexed_ops_bounded(ops, &prefix_indices, &trial_limits, &mut meter) {
+            TrialOutcome::NotLinearizable => {
+                active = prefix_indices;
+                break;
+            }
+            TrialOutcome::Linearizable => {}
+            TrialOutcome::Inconclusive => {
+                any_inconclusive = true;
+            }
+            TrialOutcome::WorkExhausted => {
+                stopped_early = true;
+                break;
+            }
+        }
+    }
+
+    // Phase 2: greedily drop operations whose removal still yields a proven failure.
+    if !stopped_early {
+        let mut i = 0;
+        while i < active.len() && active.len() > 1 {
+            let Some(is_sole_writer) =
+                is_sole_writer_for_observed_value_indexed(ops, &active, i, &mut meter)
+            else {
+                stopped_early = true;
+                break;
+            };
+            if is_sole_writer {
+                i += 1;
+                continue;
+            }
+
+            let cand_len = active.len() - 1;
+            if !meter.try_charge_copy(cand_len) {
+                stopped_early = true;
+                break;
+            }
+            let mut candidate = Vec::with_capacity(cand_len);
+            candidate.extend_from_slice(&active[..i]);
+            candidate.extend_from_slice(&active[i + 1..]);
+
+            match verify_indexed_ops_bounded(ops, &candidate, &trial_limits, &mut meter) {
+                TrialOutcome::NotLinearizable => {
+                    active = candidate;
+                }
+                TrialOutcome::Linearizable => {
+                    i += 1;
+                }
+                TrialOutcome::Inconclusive => {
+                    any_inconclusive = true;
+                    i += 1;
+                }
+                TrialOutcome::WorkExhausted => {
+                    stopped_early = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let witness: Vec<OpRecord> = active.into_iter().map(|idx| ops[idx].clone()).collect();
+    let stop_reason = if stopped_early {
+        MinimizationStopReason::WorkBudgetExhausted
+    } else if any_inconclusive {
+        MinimizationStopReason::TrialInconclusive
+    } else {
+        MinimizationStopReason::Complete
+    };
+
+    MinimizationResult {
+        witness,
+        stats: meter.finish(stop_reason),
+    }
+}
+
+fn op_observes_value(op: &OpRecord, val: &str) -> bool {
+    if op.complete_ns.is_none() {
         return false;
     }
-    let other_writers = ops
+    match &op.result {
+        Some(KvResult::Value(Some(v))) => v == val,
+        Some(KvResult::CasResult {
+            swapped: true,
+            current: Some(v),
+        }) => {
+            v == val
+                || matches!(
+                    &op.cmd,
+                    KvCommand::Cas { expected: Some(exp), .. } if exp == val
+                )
+        }
+        Some(KvResult::CasResult {
+            swapped: false,
+            current: Some(v),
+        }) => v == val,
+        _ => false,
+    }
+}
+
+fn is_sole_writer_for_observed_value_indexed(
+    ops: &[OpRecord],
+    active: &[usize],
+    pos: usize,
+    meter: &mut WorkMeter,
+) -> Option<bool> {
+    if !meter.try_charge_scan(1) {
+        return None;
+    }
+    let Some(val) = written_value(&ops[active[pos]].cmd) else {
+        return Some(false);
+    };
+    let mut observed = false;
+    for (j, &op_idx) in active.iter().enumerate() {
+        if !meter.try_charge_scan(1) {
+            return None;
+        }
+        if j != pos && op_observes_value(&ops[op_idx], val) {
+            observed = true;
+            break;
+        }
+    }
+    if !observed {
+        return Some(false);
+    }
+    for (j, &op_idx) in active.iter().enumerate() {
+        if !meter.try_charge_scan(1) {
+            return None;
+        }
+        if j != pos && written_value(&ops[op_idx].cmd) == Some(val) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn format_violation_message(key: &str, min_result: &MinimizationResult) -> String {
+    let summary = format_witness_details(&min_result.witness);
+    let stats = &min_result.stats;
+    match stats.stop_reason {
+        MinimizationStopReason::Complete => format!(
+            "Key '{key}': no valid linearization for {} conflicting ops: [{summary}]",
+            min_result.witness.len()
+        ),
+        MinimizationStopReason::WorkBudgetExhausted => format!(
+            "Key '{key}': no valid linearization for {} conflicting ops (minimization incomplete: work budget {}/{} exhausted, {} trials, {} inconclusive): [{summary}]",
+            min_result.witness.len(),
+            stats.work_used,
+            stats.work_limit,
+            stats.trials_run,
+            stats.inconclusive_trials
+        ),
+        MinimizationStopReason::TrialInconclusive => format!(
+            "Key '{key}': no valid linearization for {} conflicting ops (minimization incomplete: {} of {} trials inconclusive, work {}/{}): [{summary}]",
+            min_result.witness.len(),
+            stats.inconclusive_trials,
+            stats.trials_run,
+            stats.work_used,
+            stats.work_limit
+        ),
+    }
+}
+
+fn format_witness_details(witness: &[OpRecord]) -> String {
+    if witness.len() <= MAX_WITNESS_MESSAGE_OPS {
+        let details: Vec<String> = witness.iter().map(format_op).collect();
+        return details.join("; ");
+    }
+    let head = witness[..WITNESS_PREVIEW_EDGE_OPS].iter().map(format_op);
+    let tail = witness[witness.len() - WITNESS_PREVIEW_EDGE_OPS..]
         .iter()
-        .enumerate()
-        .any(|(j, op)| j != idx && written_value(&op.cmd) == Some(val));
-    !other_writers
+        .map(format_op);
+    let omitted = witness.len() - WITNESS_PREVIEW_EDGE_OPS * 2;
+    let mut parts: Vec<String> = head.collect();
+    parts.push(format!("... ({omitted} more ops omitted from summary) ..."));
+    parts.extend(tail);
+    parts.join("; ")
 }
 
 fn written_value(cmd: &KvCommand) -> Option<&str> {
