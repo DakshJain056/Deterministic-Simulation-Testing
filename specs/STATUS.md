@@ -41,7 +41,7 @@ Follow [the worker roadmap](BACKEND_ROADMAP.md). Only this table tracks backend 
 | T27 | DONE | Sol | 1 | P0 | T25 | [Make both search engines stack-safe](tickets/T27.md) |
 | Q00 | DONE | Luna | Q | P0 | T27 | [Version the complete worker setup](tickets/Q00.md) |
 | T28 | DONE | Sol | 1 | P1 | T27, Q00 | [Preserve the independent reference checker](tickets/T28.md) |
-| Q01 | PLANNED | Sol | Q | P0 | T28 | [Retain partial verdicts in backend exports](tickets/Q01.md) |
+| Q01 | DONE | Sol | Q | P0 | T28 | [Retain partial verdicts in backend exports](tickets/Q01.md) |
 | Q02 | PLANNED | Sol | Q | P0 | T28 | [Share the production search engine](tickets/Q02.md) |
 | Q03 | PLANNED | Sol | Q | P1 | Q02 | [Read and validate one history snapshot](tickets/Q03.md) |
 | Q04 | PLANNED | Sol | Q | P1 | Q02 | [Bound failure minimization work](tickets/Q04.md) |

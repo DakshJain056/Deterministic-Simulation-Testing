@@ -153,3 +153,13 @@ to the legacy CLI. A command adopting the versioned CI verdict documents
 its exit changes. The legacy NDJSON records keep pre-swap KV CAS semantics.
 Existing proxy config and WASM methods remain available, with versioned
 artifacts exposed through separate outputs or entry points.
+
+Additive `WasmChaosLab` exports for `verdict_version: 1` (`Q01`) return
+`TraceVerdictExportV1` JSON (`{ "verdict": VerdictV1, "trace": TraceFile | null }`)
+while leaving all legacy methods in section 3 unchanged:
+- `run_duration_ms_verdict_v1(duration_ms: u64) -> String`
+- `run_duration_ms_verdict_v1_with_max_nodes(duration_ms: u64, max_nodes: u32) -> String`
+- `step_ms_verdict_v1(delta_ms: u64) -> String`
+- `step_ms_verdict_v1_with_max_nodes(delta_ms: u64, max_nodes: u32) -> String`
+- `shrink_and_export_verdict_v1(duration_ms: u64) -> String`
+- Free export `evaluate_history_verdict_v1(history_json: &str, max_nodes: u32) -> String` (returns `VerdictV1` JSON for a JSON array of V1 `OpRecord`s).

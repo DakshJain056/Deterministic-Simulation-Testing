@@ -1,12 +1,237 @@
 //! Trace recorder, rolling Blake3 event hasher, `TraceFile` JSON builder, and `OracleObserver`.
 
+use crate::linearizability::{CheckCoverage, InvalidHistoryError, KeyCheckSummary, PartitionCheckOutcome};
 use crate::raft_invariants::WhiteBoxOracle;
 use raft_core::{
     LogIndex, NodeId, NodeSnapshot, RaftNode, RaftRpc, Role, Term, TraceEvent, TraceEventKind,
     TraceFile, TraceMetadata, ViolationReport,
 };
+use serde::{Deserialize, Serialize};
 use sim_kernel::SimObserver;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Explicit schema version for [`VerdictV1`] JSON exports (`specs/backend_versions.md`).
+pub const VERDICT_VERSION: u32 = 1;
+
+/// Execution mode carried on [`VerdictV1`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictMode {
+    Ci,
+    Diagnostic,
+}
+
+/// Top-level outcome values defined by Verdict version 1 (`specs/backend_versions.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerdictOutcome {
+    Verified,
+    Violation,
+    ExpectationUnmet,
+    InvalidInput,
+    Inconclusive,
+    InfrastructureFailure,
+    Interrupted,
+}
+
+/// Per-check entry preserved inside [`VerdictV1::checks`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictCheckV1 {
+    pub scope: String,
+    pub key: Option<String>,
+    pub outcome: String,
+    pub reason: String,
+    pub coverage: CheckCoverage,
+    pub witness_refs: Vec<String>,
+}
+
+/// Versioned verdict object (`verdict_version: 1`) preserving coverage and per-key checks.
+///
+/// External readers MUST decode through [`VerdictV1::from_json_str`] so `verdict_version == 1`
+/// and required nullable fields are enforced without silent downgrading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictV1 {
+    pub verdict_version: u32,
+    pub mode: VerdictMode,
+    pub outcome: VerdictOutcome,
+    pub reason: String,
+    pub coverage: CheckCoverage,
+    pub inconclusive_keys: Vec<String>,
+    pub violation: Option<ViolationReport>,
+    pub invalid_input: Option<InvalidHistoryError>,
+    pub checks: Vec<VerdictCheckV1>,
+}
+
+impl VerdictV1 {
+    /// Converts per-key linearizability summaries into [`VerdictCheckV1`] entries.
+    ///
+    /// Attaches `witness_refs` strictly to the check matching `violation.message`
+    /// (`Key '<key>': ...`); if `violation` does not match any linearizability summary,
+    /// appends a `raft_safety` check carrying the witness reference.
+    pub fn checks_from_key_summaries(
+        summaries: &[KeyCheckSummary],
+        violation: Option<&ViolationReport>,
+    ) -> Vec<VerdictCheckV1> {
+        let mut attached_witness = false;
+        let mut checks: Vec<VerdictCheckV1> = summaries
+            .iter()
+            .map(|summary| match &summary.outcome {
+                PartitionCheckOutcome::Verified => VerdictCheckV1 {
+                    scope: format!("linearizability:{}", summary.key),
+                    key: Some(summary.key.clone()),
+                    outcome: "verified".to_string(),
+                    reason: "partition_linearizable".to_string(),
+                    coverage: summary.coverage,
+                    witness_refs: Vec::new(),
+                },
+                PartitionCheckOutcome::Violation { message } => {
+                    let key_prefix = format!("Key '{}':", summary.key);
+                    let witness_refs = match violation {
+                        Some(report)
+                            if !attached_witness
+                                && report.oracle == "Linearizability"
+                                && report.message.starts_with(&key_prefix) =>
+                        {
+                            attached_witness = true;
+                            vec![format!(
+                                "violation:{}:{}",
+                                report.oracle, report.timestamp_ns
+                            )]
+                        }
+                        _ => Vec::new(),
+                    };
+                    VerdictCheckV1 {
+                        scope: format!("linearizability:{}", summary.key),
+                        key: Some(summary.key.clone()),
+                        outcome: "violation".to_string(),
+                        reason: message.clone(),
+                        coverage: summary.coverage,
+                        witness_refs,
+                    }
+                }
+                PartitionCheckOutcome::Inconclusive { message } => VerdictCheckV1 {
+                    scope: format!("linearizability:{}", summary.key),
+                    key: Some(summary.key.clone()),
+                    outcome: "inconclusive".to_string(),
+                    reason: message.clone(),
+                    coverage: summary.coverage,
+                    witness_refs: Vec::new(),
+                },
+            })
+            .collect();
+
+        if let Some(report) = violation {
+            if !attached_witness {
+                checks.push(VerdictCheckV1 {
+                    scope: "raft_safety".to_string(),
+                    key: None,
+                    outcome: "violation".to_string(),
+                    reason: report.message.clone(),
+                    coverage: CheckCoverage::Complete,
+                    witness_refs: vec![format!("violation:{}:{}", report.oracle, report.timestamp_ns)],
+                });
+            }
+        }
+        checks
+    }
+
+    /// Parses and validates a versioned [`VerdictV1`] JSON document.
+    ///
+    /// Rejects missing, malformed, or unsupported `verdict_version` values and omitted nullable
+    /// fields without downgrading.
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(raw).map_err(|err| format!("Invalid verdict JSON: {err}"))?;
+        validate_verdict_object(&value)?;
+        serde_json::from_value(value).map_err(|err| format!("Invalid VerdictV1 payload: {err}"))
+    }
+
+    /// Serializes this verdict as compact JSON.
+    pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Serializes this verdict as pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
+/// Companion export bundling a [`VerdictV1`] with an optional legacy [`TraceFile`].
+///
+/// Legacy `TraceFile` readers continue consuming `--export-trace` / `TraceFile` directly without
+/// schema changes, while version-aware consumers MUST decode through
+/// [`TraceVerdictExportV1::from_json_str`] to validate `verdict.verdict_version` and nullable keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceVerdictExportV1 {
+    pub verdict: VerdictV1,
+    pub trace: Option<TraceFile>,
+}
+
+impl TraceVerdictExportV1 {
+    /// Parses and validates a [`TraceVerdictExportV1`] JSON document, checking `verdict.verdict_version`.
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|err| format!("Invalid verdict export JSON: {err}"))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "Expected JSON object for TraceVerdictExportV1".to_string())?;
+        let verdict_val = obj
+            .get("verdict")
+            .ok_or_else(|| "Missing required field 'verdict'".to_string())?;
+        if !obj.contains_key("trace") {
+            return Err("Missing required field 'trace'".to_string());
+        }
+        validate_verdict_object(verdict_val)?;
+        serde_json::from_value(value)
+            .map_err(|err| format!("Invalid TraceVerdictExportV1 payload: {err}"))
+    }
+
+    /// Serializes this export envelope as compact JSON.
+    pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Serializes this export envelope as pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
+fn validate_verdict_object(value: &serde_json::Value) -> Result<(), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "Expected JSON object for VerdictV1".to_string())?;
+    let version = obj
+        .get("verdict_version")
+        .ok_or_else(|| "Missing required field 'verdict_version'".to_string())?;
+    let Some(num) = version.as_u64() else {
+        return Err(format!(
+            "Unsupported or malformed verdict_version: {version} (expected integer {VERDICT_VERSION})"
+        ));
+    };
+    if num != u64::from(VERDICT_VERSION) {
+        return Err(format!(
+            "Unsupported verdict_version: {num} (expected {VERDICT_VERSION})"
+        ));
+    }
+    for field in ["violation", "invalid_input"] {
+        if !obj.contains_key(field) {
+            return Err(format!("Missing required nullable field '{field}'"));
+        }
+    }
+    if let Some(checks) = obj.get("checks").and_then(|c| c.as_array()) {
+        for (idx, check) in checks.iter().enumerate() {
+            let check_obj = check
+                .as_object()
+                .ok_or_else(|| format!("Expected JSON object for checks[{idx}]"))?;
+            if !check_obj.contains_key("key") {
+                return Err(format!("Missing required nullable field 'checks[{idx}].key'"));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Compact key capturing observable Raft state changes so snapshots avoid redundant spam.
 type SnapshotFingerprint = (RoleKey, Term, Option<NodeId>, LogIndex, LogIndex, usize);
@@ -571,6 +796,157 @@ mod tests {
             ),
             "unexpected oracle name: {}",
             violation.oracle
+        );
+    }
+
+    #[test]
+    fn verdict_v1_and_trace_export_validate_version_and_preserve_legacy_trace() {
+        let rec = TraceRecorder::new();
+        let trace = rec.build_trace_file(7, "clean", "none", 5, 1_000, false, None);
+        let verdict = VerdictV1 {
+            verdict_version: VERDICT_VERSION,
+            mode: VerdictMode::Diagnostic,
+            outcome: VerdictOutcome::Violation,
+            reason: "linearizability_violation".to_string(),
+            coverage: CheckCoverage::Partial,
+            inconclusive_keys: vec!["k1".to_string()],
+            violation: Some(ViolationReport {
+                timestamp_ns: 500,
+                oracle: "Linearizability".to_string(),
+                message: "Key 'k0': stale read".to_string(),
+            }),
+            invalid_input: None,
+            checks: VerdictV1::checks_from_key_summaries(
+                &[
+                    KeyCheckSummary {
+                        key: "k0".to_string(),
+                        outcome: PartitionCheckOutcome::Violation {
+                            message: "Key 'k0': stale read".to_string(),
+                        },
+                        coverage: CheckCoverage::Complete,
+                    },
+                    KeyCheckSummary {
+                        key: "k1".to_string(),
+                        outcome: PartitionCheckOutcome::Inconclusive {
+                            message: "budget exhausted".to_string(),
+                        },
+                        coverage: CheckCoverage::Unknown,
+                    },
+                ],
+                Some(&ViolationReport {
+                    timestamp_ns: 500,
+                    oracle: "Linearizability".to_string(),
+                    message: "Key 'k0': stale read".to_string(),
+                }),
+            ),
+        };
+        let export = TraceVerdictExportV1 {
+            verdict: verdict.clone(),
+            trace: Some(trace.clone()),
+        };
+        let json = export.to_json_pretty().unwrap();
+        let decoded = TraceVerdictExportV1::from_json_str(&json).unwrap();
+        assert_eq!(decoded, export);
+        assert_eq!(decoded.verdict.verdict_version, 1);
+        assert_eq!(decoded.verdict.coverage, CheckCoverage::Partial);
+        assert_eq!(decoded.verdict.inconclusive_keys, vec!["k1"]);
+        assert_eq!(decoded.verdict.checks[0].witness_refs, vec!["violation:Linearizability:500"]);
+
+        // Legacy TraceFile JSON stays decodable without verdict_version.
+        let legacy_json = TraceRecorder::to_json_pretty(&trace).unwrap();
+        let legacy_val: serde_json::Value = serde_json::from_str(&legacy_json).unwrap();
+        assert!(legacy_val.get("verdict_version").is_none());
+        let legacy_decoded: TraceFile = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy_decoded, trace);
+
+        // Missing, malformed, and unsupported verdict_version must be rejected.
+        let v_json = verdict.to_json_string().unwrap();
+        let mut obj: serde_json::Value = serde_json::from_str(&v_json).unwrap();
+        obj.as_object_mut().unwrap().remove("verdict_version");
+        assert!(VerdictV1::from_json_str(&obj.to_string())
+            .unwrap_err()
+            .contains("verdict_version"));
+        for bad in [
+            serde_json::json!(2),
+            serde_json::json!(0),
+            serde_json::json!("1"),
+            serde_json::json!(1.5),
+            serde_json::json!(null),
+        ] {
+            let mut bad_obj: serde_json::Value = serde_json::from_str(&v_json).unwrap();
+            bad_obj["verdict_version"] = bad;
+            assert!(
+                VerdictV1::from_json_str(&bad_obj.to_string()).is_err(),
+                "expected rejection for verdict_version={bad_obj}"
+            );
+        }
+        assert!(TraceVerdictExportV1::from_json_str(&legacy_json).is_err());
+        let mut bad_export: serde_json::Value = serde_json::from_str(&json).unwrap();
+        bad_export["verdict"]["verdict_version"] = serde_json::json!(2);
+        assert!(TraceVerdictExportV1::from_json_str(&bad_export.to_string())
+            .unwrap_err()
+            .contains("verdict_version"));
+        assert!(TraceVerdictExportV1::from_json_str("[]")
+            .unwrap_err()
+            .contains("Expected JSON object"));
+        let mut omitted_trace: serde_json::Value = serde_json::from_str(&json).unwrap();
+        omitted_trace.as_object_mut().unwrap().remove("trace");
+        assert!(TraceVerdictExportV1::from_json_str(&omitted_trace.to_string())
+            .unwrap_err()
+            .contains("trace"));
+        let mut omitted_viol: serde_json::Value = serde_json::from_str(&v_json).unwrap();
+        omitted_viol.as_object_mut().unwrap().remove("violation");
+        assert!(VerdictV1::from_json_str(&omitted_viol.to_string())
+            .unwrap_err()
+            .contains("violation"));
+
+        // Witness attaches to the matching key rather than blindly picking the first Violation entry.
+        let report_k1 = ViolationReport {
+            timestamp_ns: 777,
+            oracle: "Linearizability".to_string(),
+            message: "Key 'k1': stale read".to_string(),
+        };
+        let matched = VerdictV1::checks_from_key_summaries(
+            &[
+                KeyCheckSummary {
+                    key: "k0".to_string(),
+                    outcome: PartitionCheckOutcome::Violation {
+                        message: "Key 'k0': other".to_string(),
+                    },
+                    coverage: CheckCoverage::Complete,
+                },
+                KeyCheckSummary {
+                    key: "k1".to_string(),
+                    outcome: PartitionCheckOutcome::Violation {
+                        message: "Key 'k1': stale read".to_string(),
+                    },
+                    coverage: CheckCoverage::Complete,
+                },
+            ],
+            Some(&report_k1),
+        );
+        assert!(matched[0].witness_refs.is_empty());
+        assert_eq!(matched[1].witness_refs, vec!["violation:Linearizability:777"]);
+
+        // If report doesn't match any linearizability summary, append a raft_safety check carrying it.
+        let safety = ViolationReport {
+            timestamp_ns: 999,
+            oracle: "StateMachineSafety".to_string(),
+            message: "diverged".to_string(),
+        };
+        let appended = VerdictV1::checks_from_key_summaries(
+            &[KeyCheckSummary {
+                key: "k0".to_string(),
+                outcome: PartitionCheckOutcome::Verified,
+                coverage: CheckCoverage::Complete,
+            }],
+            Some(&safety),
+        );
+        assert_eq!(appended.len(), 2);
+        assert_eq!(appended[1].scope, "raft_safety");
+        assert_eq!(
+            appended[1].witness_refs,
+            vec!["violation:StateMachineSafety:999"]
         );
     }
 }

@@ -18,7 +18,7 @@ Keep the existing TraceFile, JSON array and NDJSON histories, process config, an
 
 ### Verdict version 1
 
-The JSON object carries `mode` (`ci` or `diagnostic`), `outcome`, `reason`, and a `checks` array. Each check identifies its scope (including the partition or key when applicable), outcome, reason, coverage and any witness references. Coverage distinguishes complete, partial and unknown. Preserve per-check results independently of the overall outcome.
+The JSON object carries `verdict_version` (integer `1`), `mode` (`ci` or `diagnostic`), `outcome`, `reason`, `coverage`, `inconclusive_keys`, nullable `violation` / `invalid_input` fields, and a `checks` array. Each check identifies its `scope` (including the partition or key when applicable), `key`, `outcome`, `reason`, `coverage`, and `witness_refs`. Coverage distinguishes complete, partial and unknown. Preserve per-check results independently of the overall outcome. `oracle::VerdictV1` and `oracle::TraceVerdictExportV1` implement this schema for `chaos-cli replay --export-verdict` (diagnostic mode; legacy `--export-trace` and `replay` exit codes remain unchanged pending `T51`) and `chaos-wasm`'s additive `*_verdict_v1` exports (`Q01`). `VerdictV1::from_json_str` and `TraceVerdictExportV1::from_json_str` reject missing, malformed, or unsupported `verdict_version` values without downgrading.
 
 | Exit | Outcome | Meaning |
 |---|---|---|

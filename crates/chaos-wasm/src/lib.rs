@@ -2,12 +2,14 @@
 //! to `viewer/index.html` via `#[wasm_bindgen]`.
 
 use oracle::{
-    bug_label, check_linearizability_with_config, run_with_oracles_and_config, shrink_with_config,
-    InconclusiveSearch, InvalidHistoryError, LinearizabilityConfig, LinearizabilityOutcome,
-    OracleObserver, RunOracleOutcome, ShrinkConfig, ShrinkError, TraceRecorder,
+    bug_label, check_linearizability_with_config, linearizability_to_verdict_v1,
+    run_with_oracles_and_config, shrink_with_config, CheckCoverage, InconclusiveSearch,
+    InvalidHistoryError, LinearizabilityConfig, OracleObserver, RunOracleOutcome, ShrinkConfig,
+    ShrinkError, TraceRecorder, TraceVerdictExportV1, VerdictCheckV1, VerdictMode, VerdictOutcome,
+    VerdictV1, VERDICT_VERSION,
 };
 use raft_core::{
-    BugConfig, Effect, Input, NodeId, RaftNode, Role, TraceFile, ViolationReport,
+    BugConfig, Effect, Input, NodeId, OpRecord, RaftNode, Role, TraceFile, ViolationReport,
 };
 use rand::Rng;
 use sim_kernel::{
@@ -72,32 +74,9 @@ impl WasmChaosLab {
         duration_ms: u64,
         lin_config: &LinearizabilityConfig,
     ) -> String {
-        let cfg = self.make_sim_config(duration_ms);
-        let (outcome, recorder, oracle_outcome) =
-            run_with_oracles_and_config(&cfg, true, lin_config);
+        let (trace_file, oracle_outcome) = self.execute_batch(duration_ms, lin_config);
         match oracle_outcome {
-            RunOracleOutcome::Pass => {
-                let trace_file = recorder.build_trace_file(
-                    cfg.seed,
-                    cfg.profile.as_str(),
-                    &self.bug_name,
-                    cfg.node_count as usize,
-                    outcome.duration_ns,
-                    false,
-                    None,
-                );
-                serialize_trace_file(&trace_file)
-            }
-            RunOracleOutcome::Violation { report, .. } => {
-                let trace_file = recorder.build_trace_file(
-                    cfg.seed,
-                    cfg.profile.as_str(),
-                    &self.bug_name,
-                    cfg.node_count as usize,
-                    outcome.duration_ns,
-                    false,
-                    Some(report),
-                );
+            RunOracleOutcome::Pass | RunOracleOutcome::Violation { .. } => {
                 serialize_trace_file(&trace_file)
             }
             RunOracleOutcome::InvalidHistory(err) => serialize_invalid_history(&err),
@@ -105,12 +84,65 @@ impl WasmChaosLab {
         }
     }
 
+    fn run_duration_ms_verdict_v1_with_lin_config(
+        &self,
+        duration_ms: u64,
+        lin_config: &LinearizabilityConfig,
+    ) -> String {
+        let (trace_file, oracle_outcome) = self.execute_batch(duration_ms, lin_config);
+        serialize_verdict_export_v1(
+            oracle_outcome.to_verdict_v1(VerdictMode::Diagnostic),
+            Some(trace_file),
+        )
+    }
+
+    fn execute_batch(
+        &self,
+        duration_ms: u64,
+        lin_config: &LinearizabilityConfig,
+    ) -> (TraceFile, RunOracleOutcome) {
+        let cfg = self.make_sim_config(duration_ms);
+        let (outcome, recorder, oracle_outcome) =
+            run_with_oracles_and_config(&cfg, true, lin_config);
+        let trace_file = recorder.build_trace_file(
+            cfg.seed,
+            cfg.profile.as_str(),
+            &self.bug_name,
+            cfg.node_count as usize,
+            outcome.duration_ns,
+            false,
+            oracle_outcome.violation_report().cloned(),
+        );
+        (trace_file, oracle_outcome)
+    }
+
     fn step_ms_with_lin_config(
         &mut self,
         delta_ms: u64,
         lin_config: &LinearizabilityConfig,
     ) -> String {
-        self.interactive.step_ms_with_lin_config(delta_ms, lin_config)
+        let (trace_file, oracle_outcome) =
+            self.interactive.step_with_lin_config(delta_ms, lin_config);
+        match oracle_outcome {
+            RunOracleOutcome::Pass | RunOracleOutcome::Violation { .. } => {
+                serialize_trace_file(&trace_file)
+            }
+            RunOracleOutcome::InvalidHistory(err) => serialize_invalid_history(&err),
+            RunOracleOutcome::Inconclusive(inc) => serialize_inconclusive(&inc),
+        }
+    }
+
+    fn step_ms_verdict_v1_with_lin_config(
+        &mut self,
+        delta_ms: u64,
+        lin_config: &LinearizabilityConfig,
+    ) -> String {
+        let (trace_file, oracle_outcome) =
+            self.interactive.step_with_lin_config(delta_ms, lin_config);
+        serialize_verdict_export_v1(
+            oracle_outcome.to_verdict_v1(VerdictMode::Diagnostic),
+            Some(trace_file),
+        )
     }
 
     fn shrink_and_export_with_lin_config(
@@ -135,6 +167,25 @@ impl WasmChaosLab {
             }
         }
     }
+
+    fn shrink_and_export_verdict_v1_with_lin_config(
+        &self,
+        duration_ms: u64,
+        lin_config: &LinearizabilityConfig,
+    ) -> String {
+        let cfg = self.make_sim_config(duration_ms);
+        let shrink_cfg = ShrinkConfig {
+            linearizability: *lin_config,
+            ..ShrinkConfig::default()
+        };
+        match shrink_with_config(&cfg, &shrink_cfg) {
+            Ok(result) => serialize_verdict_export_v1(
+                result.verdict_v1(VerdictMode::Diagnostic),
+                Some(result.trace_file),
+            ),
+            Err(err) => serialize_verdict_export_v1(err.to_verdict_v1(VerdictMode::Diagnostic), None),
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -151,6 +202,27 @@ impl WasmChaosLab {
         self.run_duration_ms_with_lin_config(duration_ms, &LinearizabilityConfig::default())
     }
 
+    /// Runs a full batch simulation and returns a versioned `TraceVerdictExportV1` JSON envelope.
+    pub fn run_duration_ms_verdict_v1(&mut self, duration_ms: u64) -> String {
+        self.run_duration_ms_verdict_v1_with_lin_config(
+            duration_ms,
+            &LinearizabilityConfig::default(),
+        )
+    }
+
+    /// Runs a full batch simulation with an explicit per-key linearizability state cap and returns
+    /// a versioned `TraceVerdictExportV1` JSON envelope.
+    pub fn run_duration_ms_verdict_v1_with_max_nodes(
+        &mut self,
+        duration_ms: u64,
+        max_nodes: u32,
+    ) -> String {
+        let lin_config = LinearizabilityConfig {
+            max_nodes: max_nodes as usize,
+        };
+        self.run_duration_ms_verdict_v1_with_lin_config(duration_ms, &lin_config)
+    }
+
     /// Advances the interactive cluster by `delta_ms` virtual milliseconds and returns `TraceFile` JSON
     /// (or a structured `{"outcome":"invalid_input"|"inconclusive","error":"..."}` JSON object).
     ///
@@ -158,6 +230,25 @@ impl WasmChaosLab {
     /// already latched, returns the frozen result without advancing simulation state.
     pub fn step_ms(&mut self, delta_ms: u64) -> String {
         self.step_ms_with_lin_config(delta_ms, &LinearizabilityConfig::default())
+    }
+
+    /// Advances the interactive cluster by `delta_ms` virtual milliseconds and returns a versioned
+    /// `TraceVerdictExportV1` JSON envelope preserving coverage, missing keys, and checks.
+    pub fn step_ms_verdict_v1(&mut self, delta_ms: u64) -> String {
+        self.step_ms_verdict_v1_with_lin_config(delta_ms, &LinearizabilityConfig::default())
+    }
+
+    /// Advances the interactive cluster with an explicit per-key linearizability state cap and
+    /// returns a versioned `TraceVerdictExportV1` JSON envelope.
+    pub fn step_ms_verdict_v1_with_max_nodes(
+        &mut self,
+        delta_ms: u64,
+        max_nodes: u32,
+    ) -> String {
+        let lin_config = LinearizabilityConfig {
+            max_nodes: max_nodes as usize,
+        };
+        self.step_ms_verdict_v1_with_lin_config(delta_ms, &lin_config)
     }
 
     /// Bidirectionally isolates the highest-term live leader (no-op if no leader is currently live).
@@ -186,10 +277,64 @@ impl WasmChaosLab {
     pub fn shrink_and_export(&self, duration_ms: u64) -> String {
         self.shrink_and_export_with_lin_config(duration_ms, &LinearizabilityConfig::default())
     }
+
+    /// Runs `oracle::shrink` and returns a versioned `TraceVerdictExportV1` JSON envelope.
+    pub fn shrink_and_export_verdict_v1(&self, duration_ms: u64) -> String {
+        self.shrink_and_export_verdict_v1_with_lin_config(
+            duration_ms,
+            &LinearizabilityConfig::default(),
+        )
+    }
+}
+
+/// Evaluates a JSON array of V1 `OpRecord`s with `max_nodes` and returns a `VerdictV1` JSON object.
+#[wasm_bindgen]
+pub fn evaluate_history_verdict_v1(history_json: &str, max_nodes: u32) -> String {
+    let history: Vec<OpRecord> = match serde_json::from_str(history_json) {
+        Ok(ops) => ops,
+        Err(err) => {
+            let verdict = VerdictV1 {
+                verdict_version: VERDICT_VERSION,
+                mode: VerdictMode::Diagnostic,
+                outcome: VerdictOutcome::InvalidInput,
+                reason: "malformed_history_json".to_string(),
+                coverage: CheckCoverage::Unknown,
+                inconclusive_keys: Vec::new(),
+                violation: None,
+                invalid_input: None,
+                checks: vec![VerdictCheckV1 {
+                    scope: "history_admission".to_string(),
+                    key: None,
+                    outcome: "invalid_input".to_string(),
+                    reason: err.to_string(),
+                    coverage: CheckCoverage::Unknown,
+                    witness_refs: Vec::new(),
+                }],
+            };
+            return serialize_verdict_v1(&verdict);
+        }
+    };
+    let lin_config = LinearizabilityConfig {
+        max_nodes: max_nodes as usize,
+    };
+    let lin = check_linearizability_with_config(&history, &lin_config);
+    serialize_verdict_v1(&linearizability_to_verdict_v1(&lin, VerdictMode::Diagnostic))
 }
 
 fn serialize_trace_file(trace_file: &TraceFile) -> String {
     serde_json::to_string(trace_file)
+        .unwrap_or_else(|err| serde_json::json!({ "error": err.to_string() }).to_string())
+}
+
+fn serialize_verdict_v1(verdict: &VerdictV1) -> String {
+    verdict
+        .to_json_string()
+        .unwrap_or_else(|err| serde_json::json!({ "error": err.to_string() }).to_string())
+}
+
+fn serialize_verdict_export_v1(verdict: VerdictV1, trace: Option<TraceFile>) -> String {
+    TraceVerdictExportV1 { verdict, trace }
+        .to_json_string()
         .unwrap_or_else(|err| serde_json::json!({ "error": err.to_string() }).to_string())
 }
 
@@ -242,11 +387,6 @@ enum InteractivePayload {
     Pause,
 }
 
-enum InteractiveStop {
-    Invalid(InvalidHistoryError),
-    Inconclusive(InconclusiveSearch),
-}
-
 /// Step-by-step deterministic cluster wrapper built directly over `sim-kernel` and `oracle` primitives.
 struct InteractiveCluster {
     seed: u64,
@@ -265,7 +405,7 @@ struct InteractiveCluster {
     client: ClientWorkload,
     observer: OracleObserver,
     violation: Option<ViolationReport>,
-    non_violation_stop: Option<InteractiveStop>,
+    latched_outcome: Option<RunOracleOutcome>,
 }
 
 impl InteractiveCluster {
@@ -313,7 +453,7 @@ impl InteractiveCluster {
             client,
             observer,
             violation: None,
-            non_violation_stop: None,
+            latched_outcome: None,
         };
         cluster.bootstrap();
         cluster
@@ -353,12 +493,17 @@ impl InteractiveCluster {
             .maybe_record_snapshots(0, &self.nodes, &self.crashed);
     }
 
-    fn step_ms_with_lin_config(
+    fn latch_outcome(&mut self, outcome: RunOracleOutcome) {
+        self.violation = outcome.violation_report().cloned();
+        self.latched_outcome = Some(outcome);
+    }
+
+    fn step_with_lin_config(
         &mut self,
         delta_ms: u64,
         lin_config: &LinearizabilityConfig,
-    ) -> String {
-        if self.violation.is_none() && self.non_violation_stop.is_none() {
+    ) -> (TraceFile, RunOracleOutcome) {
+        if self.latched_outcome.is_none() {
             let delay_ns = delta_ms.saturating_mul(NS_PER_MS);
             self.queue.schedule(delay_ns, InteractivePayload::Pause);
 
@@ -372,46 +517,35 @@ impl InteractiveCluster {
                     &self.nodes,
                     &self.crashed,
                 ) {
-                    self.violation = Some(report);
+                    self.latch_outcome(RunOracleOutcome::Violation {
+                        report,
+                        coverage: CheckCoverage::Partial,
+                        inconclusive_keys: Vec::new(),
+                        checks: Vec::new(),
+                    });
                     break;
                 }
             }
 
-            if self.violation.is_none() && !self.client.history().is_empty() {
-                match check_linearizability_with_config(self.client.history(), lin_config) {
-                    LinearizabilityOutcome::Valid => {}
-                    LinearizabilityOutcome::Violation { report, .. } => {
-                        self.observer.recorder.record_all_snapshots(
-                            self.queue.now_ns(),
-                            &self.nodes,
-                            &self.crashed,
-                        );
-                        self.violation = Some(report);
-                    }
-                    LinearizabilityOutcome::Invalid(err) => {
-                        self.observer.recorder.record_all_snapshots(
-                            self.queue.now_ns(),
-                            &self.nodes,
-                            &self.crashed,
-                        );
-                        self.non_violation_stop = Some(InteractiveStop::Invalid(err));
-                    }
-                    LinearizabilityOutcome::Inconclusive(inc) => {
-                        self.observer.recorder.record_all_snapshots(
-                            self.queue.now_ns(),
-                            &self.nodes,
-                            &self.crashed,
-                        );
-                        self.non_violation_stop = Some(InteractiveStop::Inconclusive(inc));
-                    }
+            if self.latched_outcome.is_none() && !self.client.history().is_empty() {
+                let outcome = RunOracleOutcome::from_linearizability(
+                    check_linearizability_with_config(self.client.history(), lin_config),
+                );
+                if !matches!(outcome, RunOracleOutcome::Pass) {
+                    self.observer.recorder.record_all_snapshots(
+                        self.queue.now_ns(),
+                        &self.nodes,
+                        &self.crashed,
+                    );
+                    self.latch_outcome(outcome);
                 }
             }
         }
-        match &self.non_violation_stop {
-            Some(InteractiveStop::Invalid(err)) => serialize_invalid_history(err),
-            Some(InteractiveStop::Inconclusive(inc)) => serialize_inconclusive(inc),
-            None => serialize_trace_file(&self.build_trace_file()),
-        }
+        let outcome = self
+            .latched_outcome
+            .clone()
+            .unwrap_or(RunOracleOutcome::Pass);
+        (self.build_trace_file(), outcome)
     }
 
     fn isolate_leader(&mut self) {
@@ -918,5 +1052,192 @@ mod tests {
         assert!(step_val["violation"].is_null());
         assert!(step_val["error"].is_string());
         assert!(interactive.interactive.violation.is_none());
+    }
+
+    #[test]
+    fn verdict_v1_batch_step_shrink_and_history_preserve_partial_and_controls() {
+        // Legacy batch output remains TraceFile without verdict_version.
+        let mut clean = WasmChaosLab::try_new(42, "clean", "none").unwrap();
+        let legacy_json = clean.run_duration_ms(12_000);
+        let legacy_val: serde_json::Value = serde_json::from_str(&legacy_json).unwrap();
+        assert!(legacy_val.get("verdict_version").is_none());
+        let _: TraceFile = serde_json::from_str(&legacy_json).unwrap();
+
+        // Versioned batch complete control.
+        let batch_pass =
+            TraceVerdictExportV1::from_json_str(&clean.run_duration_ms_verdict_v1(12_000)).unwrap();
+        assert_eq!(batch_pass.verdict.verdict_version, VERDICT_VERSION);
+        assert_eq!(batch_pass.verdict.outcome, VerdictOutcome::Verified);
+        assert_eq!(batch_pass.verdict.coverage, CheckCoverage::Complete);
+        assert!(batch_pass.verdict.inconclusive_keys.is_empty());
+        assert!(batch_pass.trace.is_some());
+
+        // Versioned batch inconclusive control via max_nodes=1.
+        let batch_inc = TraceVerdictExportV1::from_json_str(
+            &clean.run_duration_ms_verdict_v1_with_max_nodes(12_000, 1),
+        )
+        .unwrap();
+        assert_eq!(batch_inc.verdict.outcome, VerdictOutcome::Inconclusive);
+        assert_eq!(batch_inc.verdict.coverage, CheckCoverage::Unknown);
+        assert!(!batch_inc.verdict.inconclusive_keys.is_empty());
+        assert!(batch_inc.trace.as_ref().unwrap().violation.is_none());
+
+        // Versioned step inconclusive latching across repeated calls.
+        let mut interactive = WasmChaosLab::try_new(42, "clean", "none").unwrap();
+        let step_inc = TraceVerdictExportV1::from_json_str(
+            &interactive.step_ms_verdict_v1_with_max_nodes(2_000, 1),
+        )
+        .unwrap();
+        assert_eq!(step_inc.verdict.outcome, VerdictOutcome::Inconclusive);
+        let step_inc_again =
+            TraceVerdictExportV1::from_json_str(&interactive.step_ms_verdict_v1(0)).unwrap();
+        assert_eq!(step_inc_again.verdict, step_inc.verdict);
+        assert_eq!(
+            step_inc_again.trace.as_ref().unwrap().metadata.blake3_hash,
+            step_inc.trace.as_ref().unwrap().metadata.blake3_hash
+        );
+
+        // Versioned shrink preserves violation on failing seed and expectation_unmet on clean seed.
+        let failing = WasmChaosLab::try_new(1, "partition-storm", "stale-leader-read").unwrap();
+        let shrunk =
+            TraceVerdictExportV1::from_json_str(&failing.shrink_and_export_verdict_v1(30_000))
+                .unwrap();
+        assert_eq!(shrunk.verdict.outcome, VerdictOutcome::Violation);
+        assert_eq!(shrunk.verdict.coverage, CheckCoverage::Complete);
+        assert_eq!(
+            shrunk.verdict.violation.as_ref().unwrap().oracle,
+            "Linearizability"
+        );
+        assert!(shrunk.trace.as_ref().unwrap().metadata.shrunk);
+
+        let clean_shrink =
+            TraceVerdictExportV1::from_json_str(&clean.shrink_and_export_verdict_v1(2_000)).unwrap();
+        assert_eq!(
+            clean_shrink.verdict.outcome,
+            VerdictOutcome::ExpectationUnmet
+        );
+        assert!(clean_shrink.trace.is_none());
+
+        // History evaluator preserves partial verdict witness & missing keys in both key orders.
+        for (viol_key, inc_key) in [("a", "b"), ("b", "a")] {
+            let mut ops = vec![OpRecord {
+                op_id: 1,
+                client_id: 1,
+                key: viol_key.to_string(),
+                invoke_ns: 10,
+                complete_ns: Some(20),
+                cmd: raft_core::KvCommand::Get {
+                    key: viol_key.to_string(),
+                },
+                result: Some(raft_core::KvResult::Value(Some("ghost".to_string()))),
+            }];
+            for i in 0..6u64 {
+                ops.push(OpRecord {
+                    op_id: 10 + i,
+                    client_id: i,
+                    key: inc_key.to_string(),
+                    invoke_ns: 100 + i,
+                    complete_ns: Some(200 + i),
+                    cmd: raft_core::KvCommand::Put {
+                        key: inc_key.to_string(),
+                        value: format!("v{i}"),
+                    },
+                    result: Some(raft_core::KvResult::Ok),
+                });
+            }
+            let raw = serde_json::to_string(&ops).unwrap();
+            let v = VerdictV1::from_json_str(&evaluate_history_verdict_v1(&raw, 2)).unwrap();
+            assert_eq!(v.outcome, VerdictOutcome::Violation);
+            assert_eq!(v.coverage, CheckCoverage::Partial);
+            assert_eq!(v.inconclusive_keys, vec![inc_key.to_string()]);
+            assert!(v
+                .violation
+                .as_ref()
+                .unwrap()
+                .message
+                .contains(&format!("Key '{viol_key}'")));
+            assert_eq!(v.checks.len(), 2);
+        }
+
+        let malformed = VerdictV1::from_json_str(&evaluate_history_verdict_v1("{bad", 2)).unwrap();
+        assert_eq!(malformed.outcome, VerdictOutcome::InvalidInput);
+        assert_eq!(malformed.coverage, CheckCoverage::Unknown);
+
+        // History-only valid verdict must NOT fabricate a raft_safety check.
+        let complete_raw = serde_json::to_string(&vec![OpRecord {
+            op_id: 1,
+            client_id: 1,
+            key: "k0".to_string(),
+            invoke_ns: 10,
+            complete_ns: Some(20),
+            cmd: raft_core::KvCommand::Get {
+                key: "k0".to_string(),
+            },
+            result: Some(raft_core::KvResult::Value(None)),
+        }])
+        .unwrap();
+        let complete_v =
+            VerdictV1::from_json_str(&evaluate_history_verdict_v1(&complete_raw, 2)).unwrap();
+        assert_eq!(complete_v.outcome, VerdictOutcome::Verified);
+        assert_eq!(complete_v.coverage, CheckCoverage::Complete);
+        assert_eq!(complete_v.checks.len(), 1);
+        assert_eq!(complete_v.checks[0].scope, "linearizability");
+
+        // Optional env-gated dump for scripts/check_wasm_verdicts.mjs native-vs-WASM deepEqual parity.
+        if let Some(dump_path) = std::env::var_os("CHAOS_DUMP_NATIVE_VERDICTS") {
+            let make_partial = |viol_key: &str, inc_key: &str| {
+                let mut ops = vec![OpRecord {
+                    op_id: 1,
+                    client_id: 1,
+                    key: viol_key.to_string(),
+                    invoke_ns: 10,
+                    complete_ns: Some(20),
+                    cmd: raft_core::KvCommand::Get {
+                        key: viol_key.to_string(),
+                    },
+                    result: Some(raft_core::KvResult::Value(Some("ghost".to_string()))),
+                }];
+                for i in 0..6u64 {
+                    ops.push(OpRecord {
+                        op_id: 10 + i,
+                        client_id: i,
+                        key: inc_key.to_string(),
+                        invoke_ns: 100 + i,
+                        complete_ns: Some(200 + i),
+                        cmd: raft_core::KvCommand::Put {
+                            key: inc_key.to_string(),
+                            value: format!("v{i}"),
+                        },
+                        result: Some(raft_core::KvResult::Ok),
+                    });
+                }
+                ops
+            };
+            let invalid_raw = serde_json::to_string(&vec![OpRecord {
+                op_id: 2,
+                client_id: 1,
+                key: "k0".to_string(),
+                invoke_ns: 30,
+                complete_ns: Some(20),
+                cmd: raft_core::KvCommand::Get {
+                    key: "k0".to_string(),
+                },
+                result: Some(raft_core::KvResult::Value(None)),
+            }])
+            .unwrap();
+            let all_inc_raw = serde_json::to_string(&make_partial("k0", "k0")[1..]).unwrap();
+            let pa_raw = serde_json::to_string(&make_partial("a", "b")).unwrap();
+            let pb_raw = serde_json::to_string(&make_partial("b", "a")).unwrap();
+            let parse = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+            let map = serde_json::json!({
+                "partial_a_viol_b_inc": parse(evaluate_history_verdict_v1(&pa_raw, 2)),
+                "partial_a_inc_b_viol": parse(evaluate_history_verdict_v1(&pb_raw, 2)),
+                "complete": parse(evaluate_history_verdict_v1(&complete_raw, 2)),
+                "invalid": parse(evaluate_history_verdict_v1(&invalid_raw, 2)),
+                "all_inconclusive": parse(evaluate_history_verdict_v1(&all_inc_raw, 2)),
+                "malformed_json": parse(evaluate_history_verdict_v1("{bad", 2)),
+            });
+            std::fs::write(dump_path, serde_json::to_string_pretty(&map).unwrap()).unwrap();
+        }
     }
 }

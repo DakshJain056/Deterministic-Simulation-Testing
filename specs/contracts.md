@@ -278,3 +278,9 @@ inspection format with its original numeric types and digest scope. Its
 nullable violation field reports the presence of a recorded violation.
 Evidence coverage is unknown unless supplied separately. Core public types,
 RPCs, durable state and V1 post-swap CAS semantics retain their existing contracts.
+
+Additive versioned verdict exports (`VerdictV1` with `verdict_version: 1` and
+`TraceVerdictExportV1 { verdict, trace }`) live in `crates/oracle/src/trace.rs`
+and are re-exported from `oracle`. Consumers that need coverage, inconclusive
+keys, or per-key checks must read the versioned export and validate
+`verdict_version == 1`. Legacy `TraceFile` readers remain unchanged.

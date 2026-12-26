@@ -22,7 +22,11 @@ pub use linearizability::{
 };
 pub use raft_invariants::{NodeView, WhiteBoxOracle};
 pub use shrinker::{
-    bug_label, ddmin, run_with_oracles, run_with_oracles_and_config, shrink, shrink_with_config,
-    RunOracleOutcome, ShrinkConfig, ShrinkError, ShrinkResult, DEFAULT_TRUNCATE_AFTER_VIOLATION_NS,
+    bug_label, ddmin, linearizability_to_verdict_v1, run_with_oracles, run_with_oracles_and_config,
+    shrink, shrink_with_config, RunOracleOutcome, ShrinkConfig, ShrinkError, ShrinkResult,
+    DEFAULT_TRUNCATE_AFTER_VIOLATION_NS,
 };
-pub use trace::{describe_rpc, OracleObserver, TraceRecorder};
+pub use trace::{
+    describe_rpc, OracleObserver, TraceRecorder, TraceVerdictExportV1, VerdictCheckV1,
+    VerdictMode, VerdictOutcome, VerdictV1, VERDICT_VERSION,
+};

@@ -2,9 +2,12 @@
 
 use crate::linearizability::{
     check_linearizability_with_config, CheckCoverage, InconclusiveSearch, InvalidHistoryError,
-    LinearizabilityConfig, LinearizabilityOutcome,
+    KeyCheckSummary, LinearizabilityConfig, LinearizabilityOutcome,
 };
-use crate::trace::{OracleObserver, TraceRecorder};
+use crate::trace::{
+    OracleObserver, TraceRecorder, VerdictCheckV1, VerdictMode, VerdictOutcome, VerdictV1,
+    VERDICT_VERSION,
+};
 use raft_core::{BugConfig, TraceFile, ViolationReport};
 use sim_kernel::{run_simulation_with_observer, SimConfig, SimOutcome};
 use std::collections::BTreeSet;
@@ -42,6 +45,7 @@ pub enum RunOracleOutcome {
         report: ViolationReport,
         coverage: CheckCoverage,
         inconclusive_keys: Vec<String>,
+        checks: Vec<KeyCheckSummary>,
     },
     /// Client history failed validation before linearizability search ran.
     InvalidHistory(InvalidHistoryError),
@@ -50,6 +54,26 @@ pub enum RunOracleOutcome {
 }
 
 impl RunOracleOutcome {
+    /// Converts a [`LinearizabilityOutcome`] without dropping coverage, missing keys, or per-key checks.
+    pub fn from_linearizability(outcome: LinearizabilityOutcome) -> Self {
+        match outcome {
+            LinearizabilityOutcome::Valid => Self::Pass,
+            LinearizabilityOutcome::Violation {
+                report,
+                coverage,
+                inconclusive_keys,
+                checks,
+            } => Self::Violation {
+                report,
+                coverage,
+                inconclusive_keys,
+                checks,
+            },
+            LinearizabilityOutcome::Invalid(err) => Self::InvalidHistory(err),
+            LinearizabilityOutcome::Inconclusive(inc) => Self::Inconclusive(inc),
+        }
+    }
+
     /// Returns the proven violation witness, if any.
     pub fn violation_report(&self) -> Option<&ViolationReport> {
         match self {
@@ -57,6 +81,176 @@ impl RunOracleOutcome {
             Self::Pass | Self::InvalidHistory(_) | Self::Inconclusive(_) => None,
         }
     }
+
+    /// Returns the aggregate check coverage across evaluated checks.
+    pub fn coverage(&self) -> CheckCoverage {
+        match self {
+            Self::Pass => CheckCoverage::Complete,
+            Self::Violation { coverage, .. } => *coverage,
+            Self::InvalidHistory(_) => CheckCoverage::Unknown,
+            Self::Inconclusive(inc) => inc.coverage,
+        }
+    }
+
+    /// Returns partition keys whose search remained inconclusive.
+    pub fn inconclusive_keys(&self) -> &[String] {
+        match self {
+            Self::Violation {
+                inconclusive_keys, ..
+            } => inconclusive_keys,
+            Self::Inconclusive(inc) => &inc.inconclusive_keys,
+            Self::Pass | Self::InvalidHistory(_) => &[],
+        }
+    }
+
+    /// Returns per-key linearizability check summaries, if search produced them.
+    pub fn checks(&self) -> &[KeyCheckSummary] {
+        match self {
+            Self::Violation { checks, .. } => checks,
+            Self::Inconclusive(inc) => &inc.checks,
+            Self::Pass | Self::InvalidHistory(_) => &[],
+        }
+    }
+
+    /// Builds a versioned [`VerdictV1`] preserving witness, coverage, inconclusive keys, and checks.
+    pub fn to_verdict_v1(&self, mode: VerdictMode) -> VerdictV1 {
+        match self {
+            Self::Pass => VerdictV1 {
+                verdict_version: VERDICT_VERSION,
+                mode,
+                outcome: VerdictOutcome::Verified,
+                reason: "all_checks_passed".to_string(),
+                coverage: CheckCoverage::Complete,
+                inconclusive_keys: Vec::new(),
+                violation: None,
+                invalid_input: None,
+                checks: vec![
+                    VerdictCheckV1 {
+                        scope: "raft_safety".to_string(),
+                        key: None,
+                        outcome: "verified".to_string(),
+                        reason: "no_safety_violation".to_string(),
+                        coverage: CheckCoverage::Complete,
+                        witness_refs: Vec::new(),
+                    },
+                    VerdictCheckV1 {
+                        scope: "linearizability".to_string(),
+                        key: None,
+                        outcome: "verified".to_string(),
+                        reason: "all_partitions_linearizable".to_string(),
+                        coverage: CheckCoverage::Complete,
+                        witness_refs: Vec::new(),
+                    },
+                ],
+            },
+            Self::Violation {
+                report,
+                coverage,
+                inconclusive_keys,
+                checks,
+            } => {
+                let reason = if report.oracle == "Linearizability" {
+                    "linearizability_violation"
+                } else {
+                    "safety_violation"
+                };
+                let verdict_checks = if checks.is_empty() {
+                    vec![
+                        VerdictCheckV1 {
+                            scope: "raft_safety".to_string(),
+                            key: None,
+                            outcome: "violation".to_string(),
+                            reason: report.message.clone(),
+                            coverage: CheckCoverage::Complete,
+                            witness_refs: vec![format!(
+                                "violation:{}:{}",
+                                report.oracle, report.timestamp_ns
+                            )],
+                        },
+                        VerdictCheckV1 {
+                            scope: "linearizability".to_string(),
+                            key: None,
+                            outcome: "not_run".to_string(),
+                            reason: "skipped_after_safety_violation".to_string(),
+                            coverage: CheckCoverage::Unknown,
+                            witness_refs: Vec::new(),
+                        },
+                    ]
+                } else {
+                    VerdictV1::checks_from_key_summaries(checks, Some(report))
+                };
+                VerdictV1 {
+                    verdict_version: VERDICT_VERSION,
+                    mode,
+                    outcome: VerdictOutcome::Violation,
+                    reason: reason.to_string(),
+                    coverage: *coverage,
+                    inconclusive_keys: inconclusive_keys.clone(),
+                    violation: Some(report.clone()),
+                    invalid_input: None,
+                    checks: verdict_checks,
+                }
+            }
+            Self::InvalidHistory(err) => VerdictV1 {
+                verdict_version: VERDICT_VERSION,
+                mode,
+                outcome: VerdictOutcome::InvalidInput,
+                reason: "invalid_history".to_string(),
+                coverage: CheckCoverage::Unknown,
+                inconclusive_keys: Vec::new(),
+                violation: None,
+                invalid_input: Some(err.clone()),
+                checks: vec![VerdictCheckV1 {
+                    scope: "history_admission".to_string(),
+                    key: Some(err.key.clone()),
+                    outcome: "invalid_input".to_string(),
+                    reason: format!("op {}: {}", err.op_id, err.message),
+                    coverage: CheckCoverage::Unknown,
+                    witness_refs: Vec::new(),
+                }],
+            },
+            Self::Inconclusive(inc) => VerdictV1 {
+                verdict_version: VERDICT_VERSION,
+                mode,
+                outcome: VerdictOutcome::Inconclusive,
+                reason: "search_budget_exhausted".to_string(),
+                coverage: inc.coverage,
+                inconclusive_keys: inc.inconclusive_keys.clone(),
+                violation: None,
+                invalid_input: None,
+                checks: VerdictV1::checks_from_key_summaries(&inc.checks, None),
+            },
+        }
+    }
+}
+
+/// Converts a history-only [`LinearizabilityOutcome`] into [`VerdictV1`] without fabricating
+/// a `raft_safety` check when no Raft cluster or white-box oracle ran.
+pub fn linearizability_to_verdict_v1(
+    outcome: &LinearizabilityOutcome,
+    mode: VerdictMode,
+) -> VerdictV1 {
+    if matches!(outcome, LinearizabilityOutcome::Valid) {
+        return VerdictV1 {
+            verdict_version: VERDICT_VERSION,
+            mode,
+            outcome: VerdictOutcome::Verified,
+            reason: "all_partitions_linearizable".to_string(),
+            coverage: CheckCoverage::Complete,
+            inconclusive_keys: Vec::new(),
+            violation: None,
+            invalid_input: None,
+            checks: vec![VerdictCheckV1 {
+                scope: "linearizability".to_string(),
+                key: None,
+                outcome: "verified".to_string(),
+                reason: "all_partitions_linearizable".to_string(),
+                coverage: CheckCoverage::Complete,
+                witness_refs: Vec::new(),
+            }],
+        };
+    }
+    RunOracleOutcome::from_linearizability(outcome.clone()).to_verdict_v1(mode)
 }
 
 /// Typed failure returned when shrinking cannot minimize a conclusive violation.
@@ -66,6 +260,56 @@ pub enum ShrinkError {
     InvalidHistory(InvalidHistoryError),
     Inconclusive(InconclusiveSearch),
     Internal(String),
+}
+
+impl ShrinkError {
+    /// Converts a shrink failure into a versioned [`VerdictV1`] preserving structured cause details.
+    pub fn to_verdict_v1(&self, mode: VerdictMode) -> VerdictV1 {
+        match self {
+            Self::NoViolation(msg) => VerdictV1 {
+                verdict_version: VERDICT_VERSION,
+                mode,
+                outcome: VerdictOutcome::ExpectationUnmet,
+                reason: "no_violation_to_shrink".to_string(),
+                coverage: CheckCoverage::Complete,
+                inconclusive_keys: Vec::new(),
+                violation: None,
+                invalid_input: None,
+                checks: vec![VerdictCheckV1 {
+                    scope: "shrink".to_string(),
+                    key: None,
+                    outcome: "expectation_unmet".to_string(),
+                    reason: msg.clone(),
+                    coverage: CheckCoverage::Complete,
+                    witness_refs: Vec::new(),
+                }],
+            },
+            Self::InvalidHistory(err) => {
+                RunOracleOutcome::InvalidHistory(err.clone()).to_verdict_v1(mode)
+            }
+            Self::Inconclusive(inc) => {
+                RunOracleOutcome::Inconclusive(inc.clone()).to_verdict_v1(mode)
+            }
+            Self::Internal(msg) => VerdictV1 {
+                verdict_version: VERDICT_VERSION,
+                mode,
+                outcome: VerdictOutcome::InfrastructureFailure,
+                reason: "shrink_internal_error".to_string(),
+                coverage: CheckCoverage::Unknown,
+                inconclusive_keys: Vec::new(),
+                violation: None,
+                invalid_input: None,
+                checks: vec![VerdictCheckV1 {
+                    scope: "shrink".to_string(),
+                    key: None,
+                    outcome: "infrastructure_failure".to_string(),
+                    reason: msg.clone(),
+                    coverage: CheckCoverage::Unknown,
+                    witness_refs: Vec::new(),
+                }],
+            },
+        }
+    }
 }
 
 impl fmt::Display for ShrinkError {
@@ -105,6 +349,31 @@ pub struct ShrinkResult {
     pub disabled_faults: BTreeSet<usize>,
     /// Contract-compliant [`TraceFile`] captured from the final shrunk replay (`shrunk: true`).
     pub trace_file: TraceFile,
+    /// Coverage attained during the final shrunk replay's oracle evaluation.
+    pub coverage: CheckCoverage,
+    /// Partition keys whose search remained inconclusive during the final shrunk replay.
+    pub inconclusive_keys: Vec<String>,
+    /// Per-key check summaries recorded during the final shrunk replay.
+    pub checks: Vec<KeyCheckSummary>,
+}
+
+impl ShrinkResult {
+    /// Builds a versioned [`VerdictV1`] from the final shrunk replay's violation and coverage.
+    pub fn verdict_v1(&self, mode: VerdictMode) -> VerdictV1 {
+        let Some(report) = self.trace_file.violation.clone() else {
+            return ShrinkError::Internal(
+                "ShrinkResult missing violation report on trace_file".to_string(),
+            )
+            .to_verdict_v1(mode);
+        };
+        RunOracleOutcome::Violation {
+            report,
+            coverage: self.coverage,
+            inconclusive_keys: self.inconclusive_keys.clone(),
+            checks: self.checks.clone(),
+        }
+        .to_verdict_v1(mode)
+    }
 }
 
 /// Minimizes the fault schedule for a failing `config` using [`ShrinkConfig::default`].
@@ -182,8 +451,13 @@ pub fn shrink_with_config(
     final_cfg.disabled_faults = disabled_faults.clone();
     let (final_outcome, recorder, final_oracle) =
         run_with_oracles_and_config(&final_cfg, true, &shrink_cfg.linearizability);
-    let violation = match final_oracle {
-        RunOracleOutcome::Violation { report, .. } => report,
+    let (violation, coverage, inconclusive_keys, checks) = match final_oracle {
+        RunOracleOutcome::Violation {
+            report,
+            coverage,
+            inconclusive_keys,
+            checks,
+        } => (report, coverage, inconclusive_keys, checks),
         RunOracleOutcome::Pass => {
             return Err(ShrinkError::Internal(
                 "Internal shrink error: final minimal mask did not reproduce violation".to_string(),
@@ -223,6 +497,9 @@ pub fn shrink_with_config(
         minimal_fault_count,
         disabled_faults,
         trace_file,
+        coverage,
+        inconclusive_keys,
+        checks,
     })
 }
 
@@ -326,25 +603,15 @@ pub fn run_with_oracles_and_config(
     let oracle_outcome = if let Some(report) = outcome.violation.clone() {
         RunOracleOutcome::Violation {
             report,
-            coverage: CheckCoverage::Complete,
+            coverage: CheckCoverage::Partial,
             inconclusive_keys: Vec::new(),
+            checks: Vec::new(),
         }
     } else {
-        match check_linearizability_with_config(&outcome.history, lin_config) {
-            LinearizabilityOutcome::Valid => RunOracleOutcome::Pass,
-            LinearizabilityOutcome::Violation {
-                report,
-                coverage,
-                inconclusive_keys,
-                ..
-            } => RunOracleOutcome::Violation {
-                report,
-                coverage,
-                inconclusive_keys,
-            },
-            LinearizabilityOutcome::Invalid(err) => RunOracleOutcome::InvalidHistory(err),
-            LinearizabilityOutcome::Inconclusive(inc) => RunOracleOutcome::Inconclusive(inc),
-        }
+        RunOracleOutcome::from_linearizability(check_linearizability_with_config(
+            &outcome.history,
+            lin_config,
+        ))
     };
     (outcome, observer.recorder, oracle_outcome)
 }
@@ -510,5 +777,218 @@ mod tests {
             }
             other => panic!("expected ShrinkError::Inconclusive, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn verdict_v1_preserves_partial_violation_and_controls_in_both_key_orders() {
+        use raft_core::{KvCommand, KvResult, OpRecord};
+
+        let make_viol_ops = |key: &str, base_id: u64| {
+            vec![OpRecord {
+                op_id: base_id,
+                client_id: 1,
+                key: key.to_string(),
+                invoke_ns: 10,
+                complete_ns: Some(20),
+                cmd: KvCommand::Get {
+                    key: key.to_string(),
+                },
+                result: Some(KvResult::Value(Some("ghost".to_string()))),
+            }]
+        };
+        let make_exhaust_ops = |key: &str, base_id: u64| {
+            (0..6u64)
+                .map(|i| OpRecord {
+                    op_id: base_id + i,
+                    client_id: i,
+                    key: key.to_string(),
+                    invoke_ns: 100 + i,
+                    complete_ns: Some(200 + i),
+                    cmd: KvCommand::Put {
+                        key: key.to_string(),
+                        value: format!("v{i}"),
+                    },
+                    result: Some(KvResult::Ok),
+                })
+                .collect::<Vec<_>>()
+        };
+        let tight = LinearizabilityConfig { max_nodes: 2 };
+
+        for (viol_key, inc_key) in [("a", "b"), ("b", "a")] {
+            let mut history = make_viol_ops(viol_key, 1);
+            history.extend(make_exhaust_ops(inc_key, 10));
+            let lin = check_linearizability_with_config(&history, &tight);
+            let run_outcome = RunOracleOutcome::from_linearizability(lin);
+            assert_eq!(run_outcome.coverage(), CheckCoverage::Partial);
+            assert_eq!(run_outcome.inconclusive_keys(), &[inc_key.to_string()]);
+            assert_eq!(run_outcome.checks().len(), 2);
+
+            let verdict = run_outcome.to_verdict_v1(VerdictMode::Diagnostic);
+            assert_eq!(verdict.verdict_version, VERDICT_VERSION);
+            assert_eq!(verdict.outcome, VerdictOutcome::Violation);
+            assert_eq!(verdict.coverage, CheckCoverage::Partial);
+            assert_eq!(verdict.inconclusive_keys, vec![inc_key.to_string()]);
+            let report = verdict.violation.as_ref().expect("witness preserved");
+            assert_eq!(report.oracle, "Linearizability");
+            assert!(report.message.contains(&format!("Key '{viol_key}'")));
+            assert_eq!(verdict.checks.len(), 2);
+            let viol_check = verdict
+                .checks
+                .iter()
+                .find(|c| c.key.as_deref() == Some(viol_key))
+                .unwrap();
+            let inc_check = verdict
+                .checks
+                .iter()
+                .find(|c| c.key.as_deref() == Some(inc_key))
+                .unwrap();
+            assert_eq!(viol_check.outcome, "violation");
+            assert_eq!(viol_check.coverage, CheckCoverage::Complete);
+            assert_eq!(viol_check.witness_refs.len(), 1);
+            assert_eq!(inc_check.outcome, "inconclusive");
+            assert_eq!(inc_check.coverage, CheckCoverage::Unknown);
+            assert!(inc_check.witness_refs.is_empty());
+        }
+
+        // Complete, invalid, and wholly inconclusive controls.
+        let valid = RunOracleOutcome::from_linearizability(check_linearizability_with_config(
+            &[OpRecord {
+                op_id: 1,
+                client_id: 1,
+                key: "k0".to_string(),
+                invoke_ns: 10,
+                complete_ns: Some(20),
+                cmd: KvCommand::Get {
+                    key: "k0".to_string(),
+                },
+                result: Some(KvResult::Value(None)),
+            }],
+            &tight,
+        ))
+        .to_verdict_v1(VerdictMode::Diagnostic);
+        assert_eq!(valid.outcome, VerdictOutcome::Verified);
+        assert_eq!(valid.coverage, CheckCoverage::Complete);
+        assert!(valid.inconclusive_keys.is_empty());
+
+        let invalid = RunOracleOutcome::from_linearizability(check_linearizability_with_config(
+            &[OpRecord {
+                op_id: 2,
+                client_id: 1,
+                key: "k0".to_string(),
+                invoke_ns: 30,
+                complete_ns: Some(20),
+                cmd: KvCommand::Get {
+                    key: "k0".to_string(),
+                },
+                result: Some(KvResult::Value(None)),
+            }],
+            &tight,
+        ))
+        .to_verdict_v1(VerdictMode::Diagnostic);
+        assert_eq!(invalid.outcome, VerdictOutcome::InvalidInput);
+        assert_eq!(invalid.coverage, CheckCoverage::Unknown);
+        assert_eq!(invalid.invalid_input.as_ref().unwrap().op_id, 2);
+
+        let all_inc = RunOracleOutcome::from_linearizability(check_linearizability_with_config(
+            &make_exhaust_ops("k0", 1),
+            &tight,
+        ))
+        .to_verdict_v1(VerdictMode::Diagnostic);
+        assert_eq!(all_inc.outcome, VerdictOutcome::Inconclusive);
+        assert_eq!(all_inc.coverage, CheckCoverage::Unknown);
+        assert_eq!(all_inc.inconclusive_keys, vec!["k0".to_string()]);
+        assert!(all_inc.violation.is_none());
+
+        // History-only linearizability_to_verdict_v1 must not fabricate raft_safety: verified.
+        let history_valid =
+            linearizability_to_verdict_v1(&LinearizabilityOutcome::Valid, VerdictMode::Diagnostic);
+        assert_eq!(history_valid.outcome, VerdictOutcome::Verified);
+        assert_eq!(history_valid.checks.len(), 1);
+        assert_eq!(history_valid.checks[0].scope, "linearizability");
+
+        // White-box short-circuit records linearizability as not_run/unknown and coverage partial.
+        let wb_verdict = RunOracleOutcome::Violation {
+            report: ViolationReport {
+                timestamp_ns: 42,
+                oracle: "StateMachineSafety".to_string(),
+                message: "diverged".to_string(),
+            },
+            coverage: CheckCoverage::Partial,
+            inconclusive_keys: Vec::new(),
+            checks: Vec::new(),
+        }
+        .to_verdict_v1(VerdictMode::Diagnostic);
+        assert_eq!(wb_verdict.coverage, CheckCoverage::Partial);
+        assert_eq!(wb_verdict.checks.len(), 2);
+        assert_eq!(wb_verdict.checks[0].scope, "raft_safety");
+        assert_eq!(wb_verdict.checks[1].scope, "linearizability");
+        assert_eq!(wb_verdict.checks[1].outcome, "not_run");
+        assert_eq!(wb_verdict.checks[1].coverage, CheckCoverage::Unknown);
+
+        // ShrinkResult::verdict_v1 preserves partial coverage, inconclusive_keys, and checks.
+        let trace = TraceRecorder::new().build_trace_file(
+            1,
+            "partition-storm",
+            "stale-leader-read",
+            5,
+            100,
+            true,
+            Some(ViolationReport {
+                timestamp_ns: 50,
+                oracle: "Linearizability".to_string(),
+                message: "Key 'k0': stale".to_string(),
+            }),
+        );
+        let sr = ShrinkResult {
+            original_fault_count: 3,
+            minimal_fault_count: 2,
+            disabled_faults: BTreeSet::new(),
+            trace_file: trace,
+            coverage: CheckCoverage::Partial,
+            inconclusive_keys: vec!["k1".to_string()],
+            checks: vec![
+                crate::linearizability::KeyCheckSummary {
+                    key: "k0".to_string(),
+                    outcome: crate::linearizability::PartitionCheckOutcome::Violation {
+                        message: "Key 'k0': stale".to_string(),
+                    },
+                    coverage: CheckCoverage::Complete,
+                },
+                crate::linearizability::KeyCheckSummary {
+                    key: "k1".to_string(),
+                    outcome: crate::linearizability::PartitionCheckOutcome::Inconclusive {
+                        message: "budget exhausted".to_string(),
+                    },
+                    coverage: CheckCoverage::Unknown,
+                },
+            ],
+        };
+        let sr_verdict = sr.verdict_v1(VerdictMode::Diagnostic);
+        assert_eq!(sr_verdict.outcome, VerdictOutcome::Violation);
+        assert_eq!(sr_verdict.coverage, CheckCoverage::Partial);
+        assert_eq!(sr_verdict.inconclusive_keys, vec!["k1".to_string()]);
+        assert_eq!(sr_verdict.checks[0].witness_refs, vec!["violation:Linearizability:50"]);
+
+        // ShrinkError::InvalidHistory and ShrinkError::Inconclusive preserve structured causes.
+        let err_inv = ShrinkError::InvalidHistory(InvalidHistoryError {
+            key: "k0".to_string(),
+            op_id: 9,
+            message: "reversed".to_string(),
+        })
+        .to_verdict_v1(VerdictMode::Diagnostic);
+        assert_eq!(err_inv.outcome, VerdictOutcome::InvalidInput);
+        assert_eq!(err_inv.invalid_input.as_ref().unwrap().op_id, 9);
+
+        let err_inc = ShrinkError::Inconclusive(InconclusiveSearch {
+            key: "k1".to_string(),
+            timestamp_ns: 77,
+            message: "budget exhausted".to_string(),
+            coverage: CheckCoverage::Unknown,
+            inconclusive_keys: vec!["k1".to_string()],
+            checks: vec![],
+        })
+        .to_verdict_v1(VerdictMode::Diagnostic);
+        assert_eq!(err_inc.outcome, VerdictOutcome::Inconclusive);
+        assert_eq!(err_inc.inconclusive_keys, vec!["k1".to_string()]);
     }
 }

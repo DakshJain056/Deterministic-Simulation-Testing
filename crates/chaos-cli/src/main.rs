@@ -5,9 +5,10 @@ mod verify_cmd;
 
 use clap::{Parser, Subcommand};
 use oracle::{
-    bug_label, check_linearizability, run_with_oracles, shrink, CheckCoverage, InconclusiveSearch,
-    InvalidHistoryError, LinearizabilityOutcome, OracleObserver, RunOracleOutcome, ShrinkError,
-    TraceRecorder,
+    bug_label, check_linearizability, linearizability::PartitionCheckOutcome, run_with_oracles,
+    shrink, CheckCoverage, InconclusiveSearch, InvalidHistoryError, KeyCheckSummary,
+    OracleObserver, RunOracleOutcome, ShrinkError, TraceRecorder, TraceVerdictExportV1,
+    VerdictCheckV1, VerdictMode, VerdictOutcome, VerdictV1, VERDICT_VERSION,
 };
 use raft_core::{BugConfig, KvCommand, NodeId, RaftNode, Role, TraceFile, ViolationReport};
 use rayon::prelude::*;
@@ -67,6 +68,9 @@ enum Commands {
         /// Export the recorded TraceFile JSON to this path.
         #[arg(long)]
         export_trace: Option<PathBuf>,
+        /// Export a versioned VerdictV1 + TraceFile JSON envelope (verdict_version: 1) to this path.
+        #[arg(long)]
+        export_verdict: Option<PathBuf>,
         /// Print ONLY the final Blake3 hex digest to stdout (used by check_determinism.sh).
         #[arg(long)]
         print_hash_only: bool,
@@ -225,6 +229,7 @@ enum SeedOracleOutcome {
         report: ViolationReport,
         coverage: CheckCoverage,
         inconclusive_keys: Vec<String>,
+        checks: Vec<KeyCheckSummary>,
     },
     InvalidHistory(InvalidHistoryError),
     Inconclusive(InconclusiveSearch),
@@ -308,6 +313,7 @@ fn main() -> ExitCode {
             inject_bug,
             shrink: do_shrink,
             export_trace,
+            export_verdict,
             print_hash_only,
         } => run_replay(
             seed,
@@ -316,6 +322,7 @@ fn main() -> ExitCode {
             &inject_bug,
             do_shrink,
             export_trace.as_deref(),
+            export_verdict.as_deref(),
             print_hash_only,
         ),
         Commands::BenchmarkMutations {
@@ -445,12 +452,18 @@ fn run_fuzz(
             if let SeedOracleOutcome::Linearizability {
                 coverage: CheckCoverage::Partial,
                 inconclusive_keys,
+                checks,
                 ..
             } = kind
             {
                 if !inconclusive_keys.is_empty() {
+                    let conclusive = checks
+                        .iter()
+                        .filter(|c| !matches!(c.outcome, PartitionCheckOutcome::Inconclusive { .. }))
+                        .count();
                     println!(
-                        "Partial coverage on seed={fail_seed}; inconclusive key(s): {}",
+                        "Partial coverage on seed={fail_seed} ({conclusive}/{} key(s) conclusive); inconclusive key(s): {}",
+                        checks.len(),
                         inconclusive_keys.join(", ")
                     );
                 }
@@ -503,6 +516,7 @@ fn run_fuzz(
     Ok(ExitCode::SUCCESS)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_replay(
     seed: u64,
     profile_str: &str,
@@ -510,38 +524,66 @@ fn run_replay(
     bug_str: &str,
     do_shrink: bool,
     export_path: Option<&Path>,
+    export_verdict_path: Option<&Path>,
     print_hash_only: bool,
 ) -> Result<ExitCode, String> {
     let profile = ChaosProfile::from_cli_name(profile_str)?;
     let duration_ns = parse_duration_ns(duration_str)?;
     let bugs = BugConfig::from_cli_name(bug_str)?;
+    if let (Some(trace_path), Some(verdict_path)) = (export_path, export_verdict_path) {
+        if trace_path == verdict_path {
+            return Err(format!(
+                "--export-trace and --export-verdict must point to different files ('{}')",
+                trace_path.display()
+            ));
+        }
+    }
     let mut cfg = SimConfig::new(seed, profile, bugs);
     cfg.duration_ns = duration_ns;
 
     if do_shrink {
         let result = match shrink(&cfg) {
             Ok(res) => res,
-            Err(ShrinkError::InvalidHistory(err)) => {
-                eprintln!(
-                    "error: invalid client history (key='{}', op={}): {}",
-                    err.key, err.op_id, err.message
-                );
-                return Ok(ExitCode::from(2));
+            Err(err) => {
+                if let Some(path) = export_verdict_path {
+                    let export = TraceVerdictExportV1 {
+                        verdict: err.to_verdict_v1(VerdictMode::Diagnostic),
+                        trace: None,
+                    };
+                    write_verdict_export_json(path, &export)?;
+                }
+                return match err {
+                    ShrinkError::InvalidHistory(invalid) => {
+                        eprintln!(
+                            "error: invalid client history (key='{}', op={}): {}",
+                            invalid.key, invalid.op_id, invalid.message
+                        );
+                        Ok(ExitCode::from(2))
+                    }
+                    ShrinkError::Inconclusive(inc) => {
+                        eprintln!(
+                            "inconclusive: linearizability search incomplete (key='{}', coverage={}, inconclusive_keys=[{}]): {}",
+                            inc.key,
+                            inc.coverage.as_str(),
+                            inc.inconclusive_keys.join(", "),
+                            inc.message
+                        );
+                        Ok(ExitCode::from(3))
+                    }
+                    other => Err(other.to_string()),
+                };
             }
-            Err(ShrinkError::Inconclusive(inc)) => {
-                eprintln!(
-                    "inconclusive: linearizability search incomplete (key='{}', coverage={}): {}",
-                    inc.key,
-                    inc.coverage.as_str(),
-                    inc.message
-                );
-                return Ok(ExitCode::from(3));
-            }
-            Err(err) => return Err(err.to_string()),
         };
         let hash = result.trace_file.metadata.blake3_hash.clone();
         if let Some(path) = export_path {
             write_trace_json(path, &result.trace_file)?;
+        }
+        if let Some(path) = export_verdict_path {
+            let export = TraceVerdictExportV1 {
+                verdict: result.verdict_v1(VerdictMode::Diagnostic),
+                trace: Some(result.trace_file.clone()),
+            };
+            write_verdict_export_json(path, &export)?;
         }
         if print_hash_only {
             println!("{hash}");
@@ -559,11 +601,15 @@ fn run_replay(
         );
         if let Some(v) = &result.trace_file.violation {
             println!(
-                "Violation: oracle={} t={:.1}ms msg=\"{}\"",
+                "Violation: oracle={} t={:.1}ms coverage={} msg=\"{}\"",
                 v.oracle,
                 v.timestamp_ns as f64 / 1_000_000.0,
+                result.coverage.as_str(),
                 v.message
             );
+            if !result.inconclusive_keys.is_empty() {
+                println!("Inconclusive keys: {}", result.inconclusive_keys.join(", "));
+            }
         }
         if let Some(path) = export_path {
             println!(
@@ -572,25 +618,78 @@ fn run_replay(
                 path.display()
             );
         }
+        if let Some(path) = export_verdict_path {
+            println!("Exported verdict v1 to {}", path.display());
+        }
         return Ok(ExitCode::SUCCESS);
     }
 
-    let keep_full_trace = export_path.is_some();
+    let keep_full_trace = export_path.is_some() || export_verdict_path.is_some();
     let (outcome, recorder, oracle_outcome) = run_with_oracles(&cfg, keep_full_trace);
     let trace_hash = recorder.blake3_hash();
     let violation = oracle_outcome.violation_report().cloned();
-
-    if let Some(path) = export_path {
-        let trace_file = recorder.build_trace_file(
+    let trace_file = if keep_full_trace {
+        Some(recorder.build_trace_file(
             cfg.seed,
             cfg.profile.as_str(),
             &bug_label(&cfg.bugs),
             cfg.node_count as usize,
             outcome.duration_ns,
             false,
-            violation.clone(),
-        );
-        write_trace_json(path, &trace_file)?;
+            violation,
+        ))
+    } else {
+        None
+    };
+
+    if let (Some(path), Some(tf)) = (export_path, trace_file.as_ref()) {
+        write_trace_json(path, tf)?;
+    }
+    if let (Some(path), Some(tf)) = (export_verdict_path, trace_file) {
+        let verdict = match (&oracle_outcome, &outcome.liveness_error) {
+            (RunOracleOutcome::Pass, Some(msg)) => VerdictV1 {
+                verdict_version: VERDICT_VERSION,
+                mode: VerdictMode::Diagnostic,
+                outcome: VerdictOutcome::Violation,
+                reason: "liveness_violation".to_string(),
+                coverage: CheckCoverage::Complete,
+                inconclusive_keys: Vec::new(),
+                violation: None,
+                invalid_input: None,
+                checks: vec![
+                    VerdictCheckV1 {
+                        scope: "raft_safety".to_string(),
+                        key: None,
+                        outcome: "verified".to_string(),
+                        reason: "no_safety_violation".to_string(),
+                        coverage: CheckCoverage::Complete,
+                        witness_refs: Vec::new(),
+                    },
+                    VerdictCheckV1 {
+                        scope: "linearizability".to_string(),
+                        key: None,
+                        outcome: "verified".to_string(),
+                        reason: "all_partitions_linearizable".to_string(),
+                        coverage: CheckCoverage::Complete,
+                        witness_refs: Vec::new(),
+                    },
+                    VerdictCheckV1 {
+                        scope: "liveness".to_string(),
+                        key: None,
+                        outcome: "violation".to_string(),
+                        reason: msg.clone(),
+                        coverage: CheckCoverage::Complete,
+                        witness_refs: Vec::new(),
+                    },
+                ],
+            },
+            _ => oracle_outcome.to_verdict_v1(VerdictMode::Diagnostic),
+        };
+        let export = TraceVerdictExportV1 {
+            verdict,
+            trace: Some(tf),
+        };
+        write_verdict_export_json(path, &export)?;
     }
 
     if print_hash_only {
@@ -615,6 +714,7 @@ fn run_replay(
             report: v,
             coverage,
             inconclusive_keys,
+            ..
         } => {
             println!(
                 "Violation: oracle={} t={:.1}ms coverage={} msg=\"{}\"",
@@ -637,9 +737,10 @@ fn run_replay(
         }
         RunOracleOutcome::Inconclusive(inc) => {
             println!(
-                "Inconclusive: key='{}' coverage={} msg=\"{}\"",
+                "Inconclusive: key='{}' coverage={} inconclusive_keys=[{}] msg=\"{}\"",
                 inc.key,
                 inc.coverage.as_str(),
+                inc.inconclusive_keys.join(", "),
                 inc.message
             );
             ExitCode::from(3)
@@ -659,6 +760,9 @@ fn run_replay(
             recorder.events().len(),
             path.display()
         );
+    }
+    if let Some(path) = export_verdict_path {
+        println!("Exported verdict v1 to {}", path.display());
     }
 
     Ok(exit_code)
@@ -756,20 +860,21 @@ fn execute_seed_with_metrics(
     let oracle_outcome = if let Some(report) = outcome.violation {
         SeedOracleOutcome::Safety(report)
     } else {
-        match check_linearizability(&outcome.history) {
-            LinearizabilityOutcome::Valid => SeedOracleOutcome::Pass,
-            LinearizabilityOutcome::Violation {
+        match RunOracleOutcome::from_linearizability(check_linearizability(&outcome.history)) {
+            RunOracleOutcome::Pass => SeedOracleOutcome::Pass,
+            RunOracleOutcome::Violation {
                 report,
                 coverage,
                 inconclusive_keys,
-                ..
+                checks,
             } => SeedOracleOutcome::Linearizability {
                 report,
                 coverage,
                 inconclusive_keys,
+                checks,
             },
-            LinearizabilityOutcome::Invalid(err) => SeedOracleOutcome::InvalidHistory(err),
-            LinearizabilityOutcome::Inconclusive(inc) => SeedOracleOutcome::Inconclusive(inc),
+            RunOracleOutcome::InvalidHistory(err) => SeedOracleOutcome::InvalidHistory(err),
+            RunOracleOutcome::Inconclusive(inc) => SeedOracleOutcome::Inconclusive(inc),
         }
     };
     let wall_ms = timer.elapsed_ms_f64();
@@ -1093,7 +1198,7 @@ fn build_rayon_pool(workers: usize) -> Result<rayon::ThreadPool, String> {
         .map_err(|e| format!("Failed to build rayon thread pool: {e}"))
 }
 
-fn write_trace_json(path: &Path, trace: &TraceFile) -> Result<(), String> {
+fn write_json_creating_parents(path: &Path, json: &str, label: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -1104,10 +1209,21 @@ fn write_trace_json(path: &Path, trace: &TraceFile) -> Result<(), String> {
             })?;
         }
     }
+    fs::write(path, json)
+        .map_err(|e| format!("Failed to write {label} '{}': {e}", path.display()))
+}
+
+fn write_trace_json(path: &Path, trace: &TraceFile) -> Result<(), String> {
     let json = TraceRecorder::to_json_pretty(trace)
         .map_err(|e| format!("Failed to serialize trace JSON: {e}"))?;
-    fs::write(path, json)
-        .map_err(|e| format!("Failed to write trace file '{}': {e}", path.display()))
+    write_json_creating_parents(path, &json, "trace file")
+}
+
+fn write_verdict_export_json(path: &Path, export: &TraceVerdictExportV1) -> Result<(), String> {
+    let json = export
+        .to_json_pretty()
+        .map_err(|e| format!("Failed to serialize verdict export JSON: {e}"))?;
+    write_json_creating_parents(path, &json, "verdict export file")
 }
 
 #[cfg(test)]
@@ -1203,6 +1319,7 @@ mod tests {
                     report: lin,
                     coverage: CheckCoverage::Partial,
                     inconclusive_keys: vec!["k1".into()],
+                    checks: Vec::new(),
                 },
                 liveness_error: None,
                 wall_ms: 12.0,
@@ -1363,5 +1480,107 @@ mod tests {
         let table = format_mutation_table(&rows);
         assert!(table.contains("| `figure8` | 18/20 (90.0%) | 4125.5 ms | 32.1 ms | StateMachineSafety | `0` |"));
         assert!(table.contains("| `missing-fsync-vote` | 0/20 (0.0%) | N/A | N/A | — | — |"));
+    }
+
+    #[test]
+    fn replay_cli_parses_export_verdict_and_preserves_partial_export() {
+        let parsed = Cli::try_parse_from([
+            "chaos-cli",
+            "replay",
+            "--seed",
+            "1",
+            "--profile",
+            "partition-storm",
+            "--export-trace",
+            "out_trace.json",
+            "--export-verdict",
+            "out_verdict.json",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::Replay {
+                export_trace,
+                export_verdict,
+                ..
+            } => {
+                assert_eq!(export_trace.as_deref(), Some(Path::new("out_trace.json")));
+                assert_eq!(
+                    export_verdict.as_deref(),
+                    Some(Path::new("out_verdict.json"))
+                );
+            }
+            other => panic!("expected Replay command, got {other:?}"),
+        }
+
+        let rec = TraceRecorder::new();
+        let tf = rec.build_trace_file(1, "clean", "none", 5, 100, false, None);
+        let outcome = RunOracleOutcome::Violation {
+            report: ViolationReport {
+                timestamp_ns: 50,
+                oracle: "Linearizability".into(),
+                message: "Key 'k0': stale read".into(),
+            },
+            coverage: CheckCoverage::Partial,
+            inconclusive_keys: vec!["k1".into()],
+            checks: vec![
+                KeyCheckSummary {
+                    key: "k0".into(),
+                    outcome: oracle::linearizability::PartitionCheckOutcome::Violation {
+                        message: "Key 'k0': stale read".into(),
+                    },
+                    coverage: CheckCoverage::Complete,
+                },
+                KeyCheckSummary {
+                    key: "k1".into(),
+                    outcome: oracle::linearizability::PartitionCheckOutcome::Inconclusive {
+                        message: "budget exhausted".into(),
+                    },
+                    coverage: CheckCoverage::Unknown,
+                },
+            ],
+        };
+        let export = TraceVerdictExportV1 {
+            verdict: outcome.to_verdict_v1(VerdictMode::Diagnostic),
+            trace: Some(tf),
+        };
+        let json = export.to_json_pretty().unwrap();
+        let decoded = TraceVerdictExportV1::from_json_str(&json).unwrap();
+        assert_eq!(decoded.verdict.coverage, CheckCoverage::Partial);
+        assert_eq!(decoded.verdict.inconclusive_keys, vec!["k1"]);
+        assert_eq!(decoded.verdict.checks.len(), 2);
+        assert_eq!(
+            decoded.verdict.violation.as_ref().unwrap().oracle,
+            "Linearizability"
+        );
+
+        // Reject identical --export-trace and --export-verdict paths before writing.
+        let same = Path::new("same_out.json");
+        assert!(run_replay(42, "clean", "12s", "none", false, Some(same), Some(same), false).is_err());
+
+        // Exercise real run_replay end-to-end into a unique temp directory.
+        let dir = std::env::temp_dir().join(format!("chaos_cli_q01_replay_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let trace_p = dir.join("clean_trace.json");
+        let verdict_p = dir.join("clean_verdict.json");
+        let code = run_replay(
+            42,
+            "clean",
+            "12s",
+            "none",
+            false,
+            Some(&trace_p),
+            Some(&verdict_p),
+            false,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let legacy: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&trace_p).unwrap()).unwrap();
+        assert!(legacy.get("verdict_version").is_none());
+        let env = TraceVerdictExportV1::from_json_str(&fs::read_to_string(&verdict_p).unwrap())
+            .unwrap();
+        assert_eq!(env.verdict.outcome, VerdictOutcome::Verified);
+        assert_eq!(env.verdict.coverage, CheckCoverage::Complete);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
