@@ -3,6 +3,7 @@
 //! Partitions histories by key (`ADR-003`) and handles indeterminate timed-out writes
 //! (`complete_ns: None`, `result: None`) per `GOTCHA-002`.
 
+use crate::search::{format_budget_message, run_search, PreparedOp, SearchModel, SearchOutcome};
 use raft_core::{KvCommand, KvResult, OpRecord, ViolationReport};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,12 +19,6 @@ pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Conservative per-trial budget used during minimal counterexample extraction.
 const MINIMIZE_TRIAL_MAX_NODES: usize = 20_000;
-
-/// Fixed architecture-independent accounting overhead per `visited` entry.
-pub(crate) const VISITED_ENTRY_OVERHEAD_BYTES: usize = 64;
-
-/// Fixed architecture-independent accounting overhead per live search frame.
-pub(crate) const FRAME_OVERHEAD_BYTES: usize = 64;
 
 /// Coverage attained across all key partitions during a linearizability check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,334 +461,52 @@ enum KeyCheckOutcome {
     Inconclusive { timestamp_ns: u64, message: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BudgetReason {
-    States,
-    Memory { used_bytes: usize },
-}
+struct V1SearchModel;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SearchOutcome {
-    Linearizable,
-    NotLinearizable,
-    BudgetExceeded(BudgetReason),
-}
+impl SearchModel for V1SearchModel {
+    type Op = OpRecord;
+    type State = Option<String>;
 
-enum EnterOutcome {
-    Linearizable,
-    NotLinearizable,
-    BudgetExceeded(BudgetReason),
-    PushedFrame,
-}
-
-#[derive(Debug, Clone)]
-struct PreparedOp<'a> {
-    record: &'a OpRecord,
-    is_complete: bool,
-}
-
-struct SearchFrame {
-    state: Option<String>,
-    complete_cursor: usize,
-    invoke_cursor: usize,
-    undo_start: usize,
-    chosen_op: Option<usize>,
-    candidates: Vec<usize>,
-    next_cand: usize,
-    frame_bytes: usize,
-}
-
-struct SearchCtx<'a> {
-    ops: &'a [PreparedOp<'a>],
-    complete_count: usize,
-    invoke_order: &'a [usize],
-    limits: SearchLimits,
-    mask: Vec<u64>,
-    state: Option<String>,
-    complete_cursor: usize,
-    invoke_cursor: usize,
-    visited: BTreeSet<(Vec<u64>, Option<String>)>,
-    visited_bytes: usize,
-    live_frame_bytes: usize,
-    undo_bits: Vec<usize>,
-    stack: Vec<SearchFrame>,
-    expanded: usize,
-}
-
-impl<'a> SearchCtx<'a> {
-    fn would_exceed_memory(&self, extra_bytes: usize) -> bool {
-        match self
-            .visited_bytes
-            .checked_add(self.live_frame_bytes)
-            .and_then(|used| used.checked_add(extra_bytes))
-        {
-            Some(total) => total > self.limits.max_memory_bytes,
-            None => true,
-        }
+    fn initial_state(&self) -> Self::State {
+        None
     }
 
-    fn total_bytes(&self) -> usize {
-        self.visited_bytes.saturating_add(self.live_frame_bytes)
+    fn invoke_ns(&self, op: &Self::Op) -> u64 {
+        op.invoke_ns
     }
 
-    fn advance_complete_cursor(&mut self) {
-        while self.complete_cursor < self.complete_count
-            && bit_is_set(&self.mask, self.complete_cursor)
-        {
-            self.complete_cursor += 1;
-        }
+    fn complete_ns(&self, op: &Self::Op) -> Option<u64> {
+        op.complete_ns
     }
 
-    fn advance_invoke_cursor(&mut self) {
-        while self.invoke_cursor < self.invoke_order.len()
-            && bit_is_set(&self.mask, self.invoke_order[self.invoke_cursor])
-        {
-            self.invoke_cursor += 1;
-        }
-    }
-
-    fn rollback_undo(&mut self, undo_start: usize, chosen_op: Option<usize>) {
-        let removed = self.undo_bits.len() - undo_start;
-        for idx in self.undo_bits.drain(undo_start..) {
-            clear_bit(&mut self.mask, idx);
-        }
-        self.live_frame_bytes = self
-            .live_frame_bytes
-            .saturating_sub(removed.saturating_mul(8));
-        if let Some(bit) = chosen_op {
-            clear_bit(&mut self.mask, bit);
-        }
-    }
-
-    fn enter_state(&mut self, chosen_op: Option<usize>) -> EnterOutcome {
-        let undo_start = self.undo_bits.len();
-        self.advance_complete_cursor();
-
-        let candidates = loop {
-            if self.complete_cursor >= self.complete_count {
-                return EnterOutcome::Linearizable;
+    fn apply_checked(
+        &self,
+        state: &Self::State,
+        op: &PreparedOp<'_, Self::Op>,
+    ) -> Option<Self::State> {
+        let (next_state, model_result) = SingleKeyModel::apply(state, &op.record.cmd);
+        if op.is_complete {
+            if op.record.result.as_ref() != Some(&model_result) {
+                return None;
             }
-            let Some(min_complete) = self.ops[self.complete_cursor].record.complete_ns else {
-                unreachable!("ops[0..complete_count] are all completed ops");
-            };
-
-            self.advance_invoke_cursor();
-            let mut eligible = Vec::new();
-            let mut p = self.invoke_cursor;
-            while p < self.invoke_order.len() {
-                let idx = self.invoke_order[p];
-                if self.ops[idx].record.invoke_ns > min_complete {
-                    break;
-                }
-                if !bit_is_set(&self.mask, idx) {
-                    eligible.push(idx);
-                }
-                p += 1;
-            }
-
-            if eligible.len() == 1 {
-                // `complete_cursor` is unlinearized and invoked `<= min_complete`, so it must be
-                // the sole eligible op and is strictly forced next.
-                let forced_idx = eligible[0];
-                debug_assert_eq!(forced_idx, self.complete_cursor);
-                if self.expanded >= self.limits.max_nodes {
-                    self.rollback_undo(undo_start, chosen_op);
-                    return EnterOutcome::BudgetExceeded(BudgetReason::States);
-                }
-                if self.would_exceed_memory(8) {
-                    let used_bytes = self.total_bytes();
-                    self.rollback_undo(undo_start, chosen_op);
-                    return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
-                }
-                self.expanded += 1;
-
-                let Some(next_state) = apply_checked(&self.state, &self.ops[forced_idx]) else {
-                    self.rollback_undo(undo_start, chosen_op);
-                    return EnterOutcome::NotLinearizable;
-                };
-                set_bit(&mut self.mask, forced_idx);
-                self.undo_bits.push(forced_idx);
-                self.live_frame_bytes = self.live_frame_bytes.saturating_add(8);
-                self.state = next_state;
-                self.advance_complete_cursor();
-                continue;
-            }
-
-            // Preserve historical deterministic order: completed ops (earliest completion first)
-            // before indeterminate writes (invoke order).
-            eligible.sort_unstable();
-            break eligible;
-        };
-
-        if self.expanded >= self.limits.max_nodes {
-            self.rollback_undo(undo_start, chosen_op);
-            return EnterOutcome::BudgetExceeded(BudgetReason::States);
-        }
-
-        let trimmed_mask = trim_trailing_zeros(&self.mask);
-        let entry_bytes = visited_entry_bytes(&trimmed_mask, &self.state);
-        let frame_bytes = frame_cost_bytes(candidates.len(), &self.state);
-        let visit_key = (trimmed_mask, self.state.clone());
-
-        if self.visited.contains(&visit_key) {
-            self.rollback_undo(undo_start, chosen_op);
-            return EnterOutcome::NotLinearizable;
-        }
-
-        let required_bytes = match entry_bytes.checked_add(frame_bytes) {
-            Some(b) => b,
-            None => {
-                let used_bytes = self.total_bytes();
-                self.rollback_undo(undo_start, chosen_op);
-                return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
-            }
-        };
-        if self.would_exceed_memory(required_bytes) {
-            let used_bytes = self.total_bytes();
-            self.rollback_undo(undo_start, chosen_op);
-            return EnterOutcome::BudgetExceeded(BudgetReason::Memory { used_bytes });
-        }
-
-        self.visited.insert(visit_key);
-        self.visited_bytes = self.visited_bytes.saturating_add(entry_bytes);
-        self.expanded += 1;
-
-        self.stack.push(SearchFrame {
-            state: self.state.clone(),
-            complete_cursor: self.complete_cursor,
-            invoke_cursor: self.invoke_cursor,
-            undo_start,
-            chosen_op,
-            candidates,
-            next_cand: 0,
-            frame_bytes,
-        });
-        self.live_frame_bytes = self.live_frame_bytes.saturating_add(frame_bytes);
-        EnterOutcome::PushedFrame
-    }
-
-    fn run(&mut self) -> SearchOutcome {
-        match self.enter_state(None) {
-            EnterOutcome::Linearizable => return SearchOutcome::Linearizable,
-            EnterOutcome::NotLinearizable => return SearchOutcome::NotLinearizable,
-            EnterOutcome::BudgetExceeded(reason) => return SearchOutcome::BudgetExceeded(reason),
-            EnterOutcome::PushedFrame => {}
-        }
-
-        while !self.stack.is_empty() {
-            let next_cand = {
-                let frame = self.stack.last_mut().expect("stack is non-empty");
-                if frame.next_cand >= frame.candidates.len() {
-                    None
-                } else {
-                    let idx = frame.candidates[frame.next_cand];
-                    frame.next_cand += 1;
-                    Some(idx)
-                }
-            };
-
-            let Some(cand_idx) = next_cand else {
-                let finished = self.stack.pop().expect("stack is non-empty");
-                self.live_frame_bytes = self.live_frame_bytes.saturating_sub(finished.frame_bytes);
-                self.rollback_undo(finished.undo_start, finished.chosen_op);
-
-                if let Some(parent) = self.stack.last() {
-                    self.state = parent.state.clone();
-                    self.complete_cursor = parent.complete_cursor;
-                    self.invoke_cursor = parent.invoke_cursor;
-                } else {
-                    debug_assert!(self.undo_bits.is_empty());
-                    debug_assert_eq!(self.live_frame_bytes, 0);
-                    return SearchOutcome::NotLinearizable;
-                }
-                continue;
-            };
-
-            let Some(next_state) = apply_checked(&self.state, &self.ops[cand_idx]) else {
-                continue;
-            };
-
-            set_bit(&mut self.mask, cand_idx);
-            self.state = next_state;
-            match self.enter_state(Some(cand_idx)) {
-                EnterOutcome::Linearizable => return SearchOutcome::Linearizable,
-                // Stop immediately once a deterministic state or memory limit is reached so the
-                // checker never burns exponential work scanning remaining sibling branches.
-                EnterOutcome::BudgetExceeded(reason) => {
-                    return SearchOutcome::BudgetExceeded(reason);
-                }
-                EnterOutcome::PushedFrame => {}
-                EnterOutcome::NotLinearizable => {
-                    let parent = self.stack.last().expect("parent frame exists");
-                    self.state = parent.state.clone();
-                    self.complete_cursor = parent.complete_cursor;
-                    self.invoke_cursor = parent.invoke_cursor;
-                }
+        } else if let KvCommand::Cas { .. } = op.record.cmd {
+            // Linearizing a failed indeterminate CAS is a no-op identical to skipping it.
+            if matches!(model_result, KvResult::CasResult { swapped: false, .. }) {
+                return None;
             }
         }
-
-        unreachable!("search exits when the root frame pops")
+        Some(next_state)
     }
-}
 
-fn apply_checked(state: &Option<String>, op: &PreparedOp<'_>) -> Option<Option<String>> {
-    let (next_state, model_result) = SingleKeyModel::apply(state, &op.record.cmd);
-    if op.is_complete {
-        if op.record.result.as_ref() != Some(&model_result) {
-            return None;
-        }
-    } else if let KvCommand::Cas { .. } = op.record.cmd {
-        // Linearizing a failed indeterminate CAS is a no-op identical to skipping it.
-        if matches!(model_result, KvResult::CasResult { swapped: false, .. }) {
-            return None;
-        }
+    fn state_bytes(&self, state: &Self::State) -> usize {
+        opt_string_bytes(state)
     }
-    Some(next_state)
 }
 
 fn opt_string_bytes(state: &Option<String>) -> usize {
     match state {
         None => 16,
         Some(s) => 32usize.saturating_add(s.len()),
-    }
-}
-
-fn visited_entry_bytes(trimmed_mask: &[u64], state: &Option<String>) -> usize {
-    VISITED_ENTRY_OVERHEAD_BYTES
-        .saturating_add(trimmed_mask.len().saturating_mul(8))
-        .saturating_add(opt_string_bytes(state))
-}
-
-fn frame_cost_bytes(candidate_count: usize, state: &Option<String>) -> usize {
-    FRAME_OVERHEAD_BYTES
-        .saturating_add(candidate_count.saturating_mul(8))
-        .saturating_add(opt_string_bytes(state))
-}
-
-pub(crate) fn trim_trailing_zeros(mask: &[u64]) -> Vec<u64> {
-    let end = mask.iter().rposition(|&w| w != 0).map_or(0, |i| i + 1);
-    mask[..end].to_vec()
-}
-
-pub(crate) fn format_budget_message(
-    key: &str,
-    limits: &SearchLimits,
-    op_count: usize,
-    reason: BudgetReason,
-) -> String {
-    match reason {
-        BudgetReason::States => {
-            format!(
-                "Key '{key}': search budget ({} states) exceeded across {op_count} ops",
-                limits.max_nodes
-            )
-        }
-        BudgetReason::Memory { used_bytes } => {
-            format!(
-                "Key '{key}': search memory budget ({} bytes; used {used_bytes}) exceeded across {op_count} ops",
-                limits.max_memory_bytes
-            )
-        }
     }
 }
 
@@ -949,96 +662,7 @@ fn verify_prepared_ops(ops: &[OpRecord], limits: &SearchLimits) -> SearchOutcome
         });
     }
 
-    if complete_count == 0 {
-        return SearchOutcome::Linearizable;
-    }
-
-    let mut invoke_order: Vec<usize> = (0..prepared.len()).collect();
-    invoke_order.sort_by_key(|&idx| (prepared[idx].record.invoke_ns, idx));
-
-    // Phase 1: peel strictly forced single-op prefixes at the root without allocating mask/visited/stack.
-    let mut state: Option<String> = None;
-    let mut root_complete = 0usize;
-    let mut root_invoke = 0usize;
-    let mut expanded = 0usize;
-
-    while root_complete < complete_count {
-        let forced_op = &prepared[root_complete];
-        let Some(min_complete) = forced_op.record.complete_ns else {
-            unreachable!("prepared[0..complete_count] are all completed ops");
-        };
-        debug_assert!(forced_op.record.invoke_ns <= min_complete);
-
-        while root_invoke < invoke_order.len() && invoke_order[root_invoke] < root_complete {
-            root_invoke += 1;
-        }
-
-        let mut p = root_invoke;
-        let mut eligible_count = 0usize;
-        while p < invoke_order.len() {
-            let idx = invoke_order[p];
-            if prepared[idx].record.invoke_ns > min_complete {
-                break;
-            }
-            if idx >= root_complete {
-                eligible_count += 1;
-                if eligible_count > 1 {
-                    break;
-                }
-            }
-            p += 1;
-        }
-
-        if eligible_count != 1 {
-            break;
-        }
-
-        if expanded >= limits.max_nodes {
-            return SearchOutcome::BudgetExceeded(BudgetReason::States);
-        }
-        expanded += 1;
-
-        match apply_checked(&state, forced_op) {
-            Some(next_state) => {
-                state = next_state;
-                root_complete += 1;
-            }
-            None => return SearchOutcome::NotLinearizable,
-        }
-    }
-
-    if root_complete == complete_count {
-        return SearchOutcome::Linearizable;
-    }
-
-    // Phase 2: compact past the permanently linearized root prefix and run iterative frame-based DFS.
-    let active = &prepared[root_complete..];
-    let active_complete_count = complete_count - root_complete;
-    let active_invoke_order: Vec<usize> = invoke_order[root_invoke..]
-        .iter()
-        .copied()
-        .filter(|&idx| idx >= root_complete)
-        .map(|idx| idx - root_complete)
-        .collect();
-
-    let words = active.len().div_ceil(64);
-    let mut ctx = SearchCtx {
-        ops: active,
-        complete_count: active_complete_count,
-        invoke_order: &active_invoke_order,
-        limits: *limits,
-        mask: vec![0u64; words],
-        state,
-        complete_cursor: 0,
-        invoke_cursor: 0,
-        visited: BTreeSet::new(),
-        visited_bytes: 0,
-        live_frame_bytes: 0,
-        undo_bits: Vec::new(),
-        stack: Vec::new(),
-        expanded,
-    };
-    ctx.run()
+    run_search(&V1SearchModel, &prepared, complete_count, limits)
 }
 
 /// Shrinks a nonlinearizable single-key history down to a minimal conflicting subset while
@@ -1136,21 +760,6 @@ fn written_value(cmd: &KvCommand) -> Option<&str> {
         KvCommand::Cas { new_value, .. } => Some(new_value.as_str()),
         KvCommand::Get { .. } => None,
     }
-}
-
-#[inline]
-fn bit_is_set(mask: &[u64], idx: usize) -> bool {
-    (mask[idx / 64] & (1u64 << (idx % 64))) != 0
-}
-
-#[inline]
-fn set_bit(mask: &mut [u64], idx: usize) {
-    mask[idx / 64] |= 1u64 << (idx % 64);
-}
-
-#[inline]
-fn clear_bit(mask: &mut [u64], idx: usize) {
-    mask[idx / 64] &= !(1u64 << (idx % 64));
 }
 
 fn format_op(op: &OpRecord) -> String {

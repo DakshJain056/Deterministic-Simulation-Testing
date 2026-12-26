@@ -4,6 +4,7 @@ pub mod generic_models;
 pub mod history_shrinker;
 pub mod linearizability;
 pub mod raft_invariants;
+mod search;
 pub mod shrinker;
 pub mod trace;
 
