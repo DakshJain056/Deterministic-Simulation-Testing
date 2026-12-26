@@ -2,21 +2,79 @@
 //! ASCII interval timeline renderer, and standalone zero-server HTML counterexample report.
 
 use crate::WallTimer;
-use oracle::generic_models::{
-    parse_jsonl_history_with_lines, validate_generic_history_with_lines,
-};
+use oracle::generic_models::parse_jsonl_history_with_lines;
 use oracle::{
-    check_generic_linearizability_with_config, shrink_history_with_config, CheckCoverage,
-    GenericLinearizabilityResult, GenericOp, GenericResult, HistoryOp, LinearizabilityConfig,
-    ModelKind,
+    check_validated_generic_history_with_config, shrink_history_with_config, CheckCoverage,
+    GenericLinearizabilityResult, GenericOp, GenericResult, HistoryOp, InvalidGenericHistory,
+    LinearizabilityConfig, ModelKind, ValidatedGenericHistory,
 };
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
 /// Width in monospace columns of the rendered interval bar in ASCII timelines.
 const TIMELINE_BAR_WIDTH: usize = 40;
+
+/// Failure returned by [`load_history_snapshot_with_hooks`].
+#[derive(Debug)]
+pub(crate) enum HistoryLoadError {
+    Io(std::io::Error),
+    Parse(String),
+    Invalid(InvalidGenericHistory),
+}
+
+type ParseHistoryFn<'a> = dyn FnMut(&str) -> Result<Vec<(usize, HistoryOp)>, String> + 'a;
+
+/// Injectable ingestion stages so tests can assert one read, parse, and admission pass.
+pub(crate) struct HistoryIngestHooks<'a> {
+    pub(crate) read: &'a mut dyn FnMut(&Path) -> std::io::Result<String>,
+    pub(crate) parse: &'a mut ParseHistoryFn<'a>,
+    pub(crate) admit: &'a mut dyn FnMut(
+        Vec<(usize, HistoryOp)>,
+        ModelKind,
+    ) -> Result<ValidatedGenericHistory, InvalidGenericHistory>,
+}
+
+pub(crate) fn with_default_ingest_hooks<R>(f: impl FnOnce(&mut HistoryIngestHooks<'_>) -> R) -> R {
+    let mut read = |path: &Path| fs::read_to_string(path);
+    let mut parse = |raw: &str| parse_jsonl_history_with_lines(raw);
+    let mut admit =
+        |indexed: Vec<(usize, HistoryOp)>, model: ModelKind| {
+            ValidatedGenericHistory::from_indexed_ops(indexed, model)
+        };
+    let mut hooks = HistoryIngestHooks {
+        read: &mut read,
+        parse: &mut parse,
+        admit: &mut admit,
+    };
+    f(&mut hooks)
+}
+
+pub(crate) fn load_history_snapshot_with_hooks(
+    input_path: &Path,
+    model: ModelKind,
+    hooks: &mut HistoryIngestHooks<'_>,
+) -> Result<ValidatedGenericHistory, HistoryLoadError> {
+    let raw = (hooks.read)(input_path).map_err(HistoryLoadError::Io)?;
+    let indexed_ops = (hooks.parse)(&raw).map_err(HistoryLoadError::Parse)?;
+    (hooks.admit)(indexed_ops, model).map_err(HistoryLoadError::Invalid)
+}
+
+pub(crate) fn format_parse_error(path: &Path, err: &str) -> String {
+    format!("error: invalid NDJSON history '{}': {err}", path.display())
+}
+
+pub(crate) fn format_invalid_history(path: Option<&Path>, err: &InvalidGenericHistory) -> String {
+    let path_part = path.map_or_else(String::new, |p| format!(" '{}'", p.display()));
+    let op_part = err
+        .op_id
+        .map_or_else(String::new, |id| format!(", op={id}"));
+    let line_part = err.line.map_or_else(String::new, |ln| format!(", line={ln}"));
+    format!(
+        "error: invalid history{path_part} (key='{}'{op_part}{line_part}): {}",
+        err.key, err.message
+    )
+}
 
 /// Executes `chaos-cli verify` and returns the documented exit code (`0`, `1`, `2`, or `3`).
 pub(crate) fn run_verify(
@@ -60,6 +118,28 @@ pub(crate) fn execute_verify_with_config(
     json_out_path: Option<&Path>,
     config: &LinearizabilityConfig,
 ) -> u8 {
+    with_default_ingest_hooks(|hooks| {
+        execute_verify_with_hooks(
+            input_path,
+            model_str,
+            do_shrink,
+            html_path,
+            json_out_path,
+            config,
+            hooks,
+        )
+    })
+}
+
+pub(crate) fn execute_verify_with_hooks(
+    input_path: &Path,
+    model_str: &str,
+    do_shrink: bool,
+    html_path: Option<&Path>,
+    json_out_path: Option<&Path>,
+    config: &LinearizabilityConfig,
+    hooks: &mut HistoryIngestHooks<'_>,
+) -> u8 {
     let model = match ModelKind::from_cli_name(model_str) {
         Ok(m) => m,
         Err(err) => {
@@ -68,26 +148,23 @@ pub(crate) fn execute_verify_with_config(
         }
     };
 
-    let raw = match fs::read_to_string(input_path) {
-        Ok(content) => content,
-        Err(err) => {
+    let snapshot = match load_history_snapshot_with_hooks(input_path, model, hooks) {
+        Ok(s) => s,
+        Err(HistoryLoadError::Io(err)) => {
             eprintln!("error: failed to read '{}': {err}", input_path.display());
             return 2;
         }
-    };
-
-    let indexed_ops = match parse_jsonl_history_with_lines(&raw) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            eprintln!(
-                "error: invalid NDJSON history '{}': {err}",
-                input_path.display()
-            );
+        Err(HistoryLoadError::Parse(err)) => {
+            eprintln!("{}", format_parse_error(input_path, &err));
+            return 2;
+        }
+        Err(HistoryLoadError::Invalid(err)) => {
+            eprintln!("{}", format_invalid_history(None, &err));
             return 2;
         }
     };
 
-    if indexed_ops.is_empty() {
+    if snapshot.is_empty() {
         eprintln!(
             "error: invalid history '{}': history contains no operations",
             input_path.display()
@@ -95,36 +172,38 @@ pub(crate) fn execute_verify_with_config(
         return 2;
     }
 
-    if let Err(err) = validate_generic_history_with_lines(&indexed_ops, model) {
-        let op_part = err
-            .op_id
-            .map_or_else(String::new, |id| format!(", op={id}"));
-        let line_part = err.line.map_or_else(String::new, |ln| format!(", line={ln}"));
-        eprintln!(
-            "error: invalid history (key='{}'{op_part}{line_part}): {}",
-            err.key, err.message
-        );
-        return 2;
-    }
+    verify_snapshot(
+        input_path,
+        &snapshot,
+        do_shrink,
+        html_path,
+        json_out_path,
+        config,
+    )
+}
 
-    let ops: Vec<HistoryOp> = indexed_ops.into_iter().map(|(_, op)| op).collect();
-
-    let key_count = ops
-        .iter()
-        .map(|op| op.key.as_str())
-        .collect::<BTreeSet<_>>()
-        .len();
+/// Adjudicates an already-validated immutable snapshot without touching the filesystem or
+/// repeating parse/admission checks.
+pub(crate) fn verify_snapshot(
+    source_path: &Path,
+    snapshot: &ValidatedGenericHistory,
+    do_shrink: bool,
+    html_path: Option<&Path>,
+    json_out_path: Option<&Path>,
+    config: &LinearizabilityConfig,
+) -> u8 {
+    let model = snapshot.model();
+    let total_ops = snapshot.len();
+    let key_count = snapshot.key_count();
 
     let timer = WallTimer::start();
-    let result = check_generic_linearizability_with_config(&ops, model, config);
+    let result = check_validated_generic_history_with_config(snapshot, config);
     let elapsed_ms = timer.elapsed_ms_f64();
 
     match result {
         GenericLinearizabilityResult::Valid => {
             println!(
-                "PASS: verified {} ops across {} keys in {:.2} ms (coverage=complete)",
-                ops.len(),
-                key_count,
+                "PASS: verified {total_ops} ops across {key_count} keys in {:.2} ms (coverage=complete)",
                 elapsed_ms
             );
             0
@@ -135,9 +214,13 @@ pub(crate) fn execute_verify_with_config(
             line,
             message,
         } => {
-            let op_part = op_id.map_or_else(String::new, |id| format!(", op={id}"));
-            let line_part = line.map_or_else(String::new, |ln| format!(", line={ln}"));
-            eprintln!("error: invalid history (key='{key}'{op_part}{line_part}): {message}");
+            let err = InvalidGenericHistory {
+                key,
+                op_id,
+                line,
+                message,
+            };
+            eprintln!("{}", format_invalid_history(None, &err));
             2
         }
         GenericLinearizabilityResult::Inconclusive {
@@ -223,13 +306,13 @@ pub(crate) fn execute_verify_with_config(
 
             if let Some(path) = html_path {
                 let html = render_html_report(
-                    &input_path.display().to_string(),
+                    &source_path.display().to_string(),
                     model,
                     &key,
                     &display_message,
                     &display_ops,
                     &ascii_timeline,
-                    ops.len(),
+                    total_ops,
                     key_count,
                     original_key_ops,
                     shrunk_from,
@@ -1042,5 +1125,168 @@ mod tests {
         let pos_done = rendered.find("op=1 c=1").expect("u64::MAX op present");
         let pos_indet = rendered.find("op=2 c=2").expect("indeterminate op present");
         assert!(pos_done < pos_indet, "timeline:\n{rendered}");
+    }
+
+    #[test]
+    fn verify_ingests_once_and_uses_original_snapshot_after_backing_file_changes() {
+        let valid_kv = concat!(
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"v1\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "{\"op_id\":2,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":15,\"complete_ns\":25,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"v1\"}}\n",
+        );
+        let buggy_lock = include_str!("../../../examples/sample_buggy_lock.jsonl");
+        let partial_kv = concat!(
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"a_big\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"1\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "{\"op_id\":2,\"client_id\":1,\"key\":\"a_big\",\"invoke_ns\":11,\"complete_ns\":20,\"op\":{\"type\":\"Put\",\"value\":\"2\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "{\"op_id\":3,\"client_id\":1,\"key\":\"a_big\",\"invoke_ns\":21,\"complete_ns\":30,\"op\":{\"type\":\"Put\",\"value\":\"3\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "{\"op_id\":4,\"client_id\":2,\"key\":\"a_big\",\"invoke_ns\":31,\"complete_ns\":40,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"3\"}}\n",
+            "{\"op_id\":5,\"client_id\":2,\"key\":\"b_viol\",\"invoke_ns\":10,\"complete_ns\":20,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"ghost\"}}\n",
+        );
+
+        let run_mutating_case = |name: &str,
+                                 initial: &str,
+                                 replacement: &str,
+                                 model: &str,
+                                 do_shrink: bool,
+                                 html_out: Option<&Path>,
+                                 json_out: Option<&Path>,
+                                 config: &LinearizabilityConfig|
+         -> (u8, usize, usize, usize) {
+            let path = unique_tmp_path(name);
+            fs::write(&path, initial).unwrap();
+            let mut reads = 0usize;
+            let mut parses = 0usize;
+            let mut admissions = 0usize;
+            let exit = {
+                let mut read = |p: &Path| {
+                    reads += 1;
+                    let content = fs::read_to_string(p)?;
+                    fs::write(p, replacement)?;
+                    Ok(content)
+                };
+                let mut parse = |raw: &str| {
+                    parses += 1;
+                    parse_jsonl_history_with_lines(raw)
+                };
+                let mut admit = |indexed: Vec<(usize, HistoryOp)>, m: ModelKind| {
+                    admissions += 1;
+                    let snap = ValidatedGenericHistory::from_indexed_ops(indexed, m)?;
+                    fs::write(&path, "{corrupted after admission}\n").unwrap();
+                    Ok(snap)
+                };
+                let mut hooks = HistoryIngestHooks {
+                    read: &mut read,
+                    parse: &mut parse,
+                    admit: &mut admit,
+                };
+                execute_verify_with_hooks(
+                    &path, model, do_shrink, html_out, json_out, config, &mut hooks,
+                )
+            };
+            let _ = fs::remove_file(&path);
+            (exit, reads, parses, admissions)
+        };
+
+        // 1. Valid snapshot mutated to violating/corrupt bytes still exits 0.
+        assert_eq!(
+            run_mutating_case(
+                "q03_valid_mutated.jsonl",
+                valid_kv,
+                buggy_lock,
+                "kv",
+                false,
+                None,
+                None,
+                &LinearizabilityConfig::default(),
+            ),
+            (0, 1, 1, 1)
+        );
+
+        // 2. Failing lock snapshot (with shrink/html/json) mutated to valid KV still exits 1.
+        let html_path = unique_tmp_path("q03_mutated_lock.html");
+        let json_path = unique_tmp_path("q03_mutated_lock.json");
+        assert_eq!(
+            run_mutating_case(
+                "q03_buggy_mutated.jsonl",
+                buggy_lock,
+                valid_kv,
+                "lock",
+                true,
+                Some(&html_path),
+                Some(&json_path),
+                &LinearizabilityConfig::default(),
+            ),
+            (1, 1, 1, 1)
+        );
+        let html = fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("lock:orders"));
+        assert!(html.contains("5 ops -&gt; 2 ops (shrunk)"));
+        let shrunk_ops: Vec<HistoryOp> =
+            serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(shrunk_ops.len(), 2);
+        let _ = fs::remove_file(&html_path);
+        let _ = fs::remove_file(&json_path);
+
+        // 3. Partial witness snapshot mutated to valid KV still exits 1 with partial coverage.
+        let partial_html = unique_tmp_path("q03_mutated_partial.html");
+        assert_eq!(
+            run_mutating_case(
+                "q03_partial_mutated.jsonl",
+                partial_kv,
+                valid_kv,
+                "kv",
+                false,
+                Some(&partial_html),
+                None,
+                &LinearizabilityConfig { max_nodes: 2 },
+            ),
+            (1, 1, 1, 1)
+        );
+        let phtml = fs::read_to_string(&partial_html).unwrap();
+        assert!(phtml.contains("b_viol"));
+        assert!(phtml.contains("partial (inconclusive: a_big)"));
+        let _ = fs::remove_file(&partial_html);
+
+        // 4. Malformed line number and duplicate op_id preserve exact line numbers.
+        let bad_json_path = unique_tmp_path("q03_bad_json_ln.jsonl");
+        fs::write(&bad_json_path, "\n\n{not json}\n").unwrap();
+        with_default_ingest_hooks(|hooks| {
+            let err = load_history_snapshot_with_hooks(&bad_json_path, ModelKind::Kv, hooks)
+                .expect_err("malformed JSON must fail");
+            match err {
+                HistoryLoadError::Parse(msg) => {
+                    let formatted = format_parse_error(&bad_json_path, &msg);
+                    assert!(formatted.contains("Line 3"), "got: {formatted}");
+                }
+                _ => panic!("expected parse error"),
+            }
+        });
+        assert_eq!(execute_verify(&bad_json_path, "kv", false, None, None), 2);
+        let _ = fs::remove_file(&bad_json_path);
+
+        let dup_path = unique_tmp_path("q03_dup_ln.jsonl");
+        fs::write(
+            &dup_path,
+            concat!(
+                "\n",
+                "{\"op_id\":10,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"a\"},\"result\":{\"type\":\"Ok\"}}\n",
+                "\n",
+                "{\"op_id\":10,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":20,\"complete_ns\":30,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"a\"}}\n",
+            ),
+        )
+        .unwrap();
+        with_default_ingest_hooks(|hooks| {
+            let err = load_history_snapshot_with_hooks(&dup_path, ModelKind::Kv, hooks)
+                .expect_err("duplicate op_id must fail");
+            match err {
+                HistoryLoadError::Invalid(inv) => {
+                    let formatted = format_invalid_history(None, &inv);
+                    assert!(formatted.contains("op=10, line=4"), "got: {formatted}");
+                    assert!(formatted.contains("already seen at line 2"), "got: {formatted}");
+                }
+                _ => panic!("expected invalid error"),
+            }
+        });
+        assert_eq!(execute_verify(&dup_path, "kv", false, None, None), 2);
+        let _ = fs::remove_file(&dup_path);
     }
 }

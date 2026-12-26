@@ -10,9 +10,12 @@ pub mod trace;
 
 pub use generic_models::{
     check_generic_linearizability, check_generic_linearizability_with_config,
-    check_generic_linearizability_with_limits, format_history_op, parse_jsonl_history,
-    validate_generic_history, GenericLinearizabilityResult, GenericOp, GenericResult, HistoryOp,
-    InvalidGenericHistory, ModelKind,
+    check_generic_linearizability_with_limits, check_validated_generic_history,
+    check_validated_generic_history_with_config, check_validated_generic_history_with_limits,
+    format_history_op, parse_jsonl_history, parse_jsonl_history_with_lines,
+    validate_generic_history, validate_generic_history_with_lines, GenericHistoryError,
+    GenericLinearizabilityResult, GenericOp, GenericResult, HistoryOp, InvalidGenericHistory,
+    ModelKind, ValidatedGenericHistory,
 };
 pub use history_shrinker::{shrink_history, shrink_history_with_config, HistoryShrinkResult};
 pub use linearizability::{

@@ -1,12 +1,11 @@
 //! `chaos-cli proxy-test` subcommand: orchestrates `ProxyMesh`, `ProcessNemesis`,
 //! external `[workload]`, and automatic Option 2 linearizability verification.
 
-use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
 use chaos_proxy::{config::RunMode, run_session_blocking, NemesisError, ProxyConfig};
-use oracle::{parse_jsonl_history, validate_generic_history, ModelKind};
+use oracle::{LinearizabilityConfig, ModelKind};
 
 use crate::verify_cmd;
 
@@ -16,6 +15,16 @@ pub(crate) fn run_proxy_test(config_path: &Path) -> ExitCode {
 }
 
 pub(crate) fn execute_proxy_test(config_path: &Path) -> u8 {
+    verify_cmd::with_default_ingest_hooks(|hooks| {
+        execute_proxy_test_with_io(config_path, &LinearizabilityConfig::default(), hooks)
+    })
+}
+
+pub(crate) fn execute_proxy_test_with_io(
+    config_path: &Path,
+    verify_config: &LinearizabilityConfig,
+    hooks: &mut verify_cmd::HistoryIngestHooks<'_>,
+) -> u8 {
     let cfg = match ProxyConfig::from_file(config_path) {
         Ok(c) => c,
         Err(err) => {
@@ -25,12 +34,17 @@ pub(crate) fn execute_proxy_test(config_path: &Path) -> u8 {
     };
 
     // Validate model name up front before spawning any child processes.
-    if cfg.run.mode == RunMode::Verify {
-        if let Err(err) = ModelKind::from_cli_name(&cfg.run.model) {
-            eprintln!("error: {err}");
-            return 2;
+    let verify_model = if cfg.run.mode == RunMode::Verify {
+        match ModelKind::from_cli_name(&cfg.run.model) {
+            Ok(model) => Some(model),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return 2;
+            }
         }
-    }
+    } else {
+        None
+    };
 
     let report = match run_session_blocking(&cfg) {
         Ok(r) => r,
@@ -82,6 +96,11 @@ pub(crate) fn execute_proxy_test(config_path: &Path) -> u8 {
         return 0;
     }
 
+    let Some(model) = verify_model else {
+        eprintln!("error: infrastructure failure: verify session missing parsed model");
+        return 4;
+    };
+
     let Some(ops_path) = report.ops_log_path.as_deref() else {
         eprintln!(
             "error: infrastructure failure: verify session did not produce a run-owned ops_log path"
@@ -90,62 +109,52 @@ pub(crate) fn execute_proxy_test(config_path: &Path) -> u8 {
     };
     println!("Session ops log: {}", ops_path.display());
 
-    let raw = match fs::read_to_string(ops_path) {
-        Ok(content) => content,
-        Err(err) => {
+    let snapshot = match verify_cmd::load_history_snapshot_with_hooks(ops_path, model, hooks) {
+        Ok(parsed) => parsed,
+        Err(verify_cmd::HistoryLoadError::Io(err)) => {
             eprintln!(
                 "error: infrastructure failure: failed to read session ops_log '{}': {err}",
                 ops_path.display()
             );
             return 4;
         }
-    };
-    let ops = match parse_jsonl_history(&raw) {
-        Ok(parsed) => parsed,
-        Err(err) => {
+        Err(verify_cmd::HistoryLoadError::Parse(err)) => {
+            eprintln!("{}", verify_cmd::format_parse_error(ops_path, &err));
+            return 2;
+        }
+        Err(verify_cmd::HistoryLoadError::Invalid(err)) => {
             eprintln!(
-                "error: invalid NDJSON history '{}': {err}",
-                ops_path.display()
+                "{}",
+                verify_cmd::format_invalid_history(Some(ops_path), &err)
             );
             return 2;
         }
     };
-    if let Ok(model) = ModelKind::from_cli_name(&cfg.run.model) {
-        if let Err(err) = validate_generic_history(&ops, model) {
-            let op_part = err
-                .op_id
-                .map_or_else(String::new, |id| format!(", op={id}"));
-            eprintln!(
-                "error: invalid history '{}' (key='{}'{op_part}): {}",
-                ops_path.display(),
-                err.key,
-                err.message
-            );
-            return 2;
-        }
-    }
-    if ops.is_empty() {
+    if snapshot.is_empty() {
         eprintln!(
             "error: infrastructure failure: session ops_log '{}' contains no operations",
             ops_path.display()
         );
         return 4;
     }
-    let completed_ops = ops
-        .iter()
-        .filter(|op| op.complete_ns.is_some() && op.result.is_some())
-        .count();
-    if completed_ops == 0 {
+    if snapshot.completed_ops() == 0 {
         eprintln!(
             "error: infrastructure failure: session ops_log '{}' contains {} operation(s) but 0 completed operations",
             ops_path.display(),
-            ops.len()
+            snapshot.len()
         );
         return 4;
     }
 
     let html_path = cfg.run.html_report.as_deref().map(Path::new);
-    verify_cmd::execute_verify(ops_path, &cfg.run.model, cfg.run.shrink, html_path, None)
+    verify_cmd::verify_snapshot(
+        ops_path,
+        &snapshot,
+        cfg.run.shrink,
+        html_path,
+        None,
+        verify_config,
+    )
 }
 
 #[cfg(test)]
@@ -821,6 +830,225 @@ args = ["{workload_py}", "hang", "{wl_pid}"]
         assert_pid_reaped(&pid_hang_node);
 
         assert_eq!(fs::read_to_string(&stale_ops).unwrap(), valid_ops);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_proxy_test_ingests_one_snapshot_and_preserves_exit_codes_and_line_numbers() {
+        use oracle::generic_models::parse_jsonl_history_with_lines;
+        use oracle::{HistoryOp, ValidatedGenericHistory};
+
+        let dir = unique_dir("q03_snapshot");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let echo_py = dir.join("mock_echo.py");
+        let writer_py = dir.join("mock_writer.py");
+        fs::write(&echo_py, MOCK_ECHO_PY).unwrap();
+        fs::write(
+            &writer_py,
+            r#"
+import os, sys
+src = sys.argv[1]
+ops_path = os.environ["CHAOS_OPS_LOG"]
+with open(src, "r") as r, open(ops_path, "w") as w:
+    w.write(r.read())
+"#,
+        )
+        .unwrap();
+
+        let valid_kv = concat!(
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":100,\"complete_ns\":200,\"op\":{\"type\":\"Put\",\"value\":\"v1\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "{\"op_id\":2,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":300,\"complete_ns\":400,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"v1\"}}\n",
+        );
+        let buggy_lock = concat!(
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"lock:a\",\"invoke_ns\":100,\"complete_ns\":500,\"op\":{\"type\":\"Acquire\",\"owner\":\"A\"},\"result\":{\"type\":\"Bool\",\"ok\":true}}\n",
+            "{\"op_id\":2,\"client_id\":2,\"key\":\"lock:a\",\"invoke_ns\":200,\"complete_ns\":600,\"op\":{\"type\":\"Acquire\",\"owner\":\"B\"},\"result\":{\"type\":\"Bool\",\"ok\":true}}\n",
+        );
+        let partial_kv = concat!(
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"a_big\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"1\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "{\"op_id\":2,\"client_id\":1,\"key\":\"a_big\",\"invoke_ns\":11,\"complete_ns\":20,\"op\":{\"type\":\"Put\",\"value\":\"2\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "{\"op_id\":3,\"client_id\":1,\"key\":\"a_big\",\"invoke_ns\":21,\"complete_ns\":30,\"op\":{\"type\":\"Put\",\"value\":\"3\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "{\"op_id\":4,\"client_id\":2,\"key\":\"a_big\",\"invoke_ns\":31,\"complete_ns\":40,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"3\"}}\n",
+            "{\"op_id\":5,\"client_id\":2,\"key\":\"b_viol\",\"invoke_ns\":10,\"complete_ns\":20,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"ghost\"}}\n",
+        );
+        let bad_json_ln3 = "\n\n{not json}\n";
+        let dup_id_ln4 = concat!(
+            "\n",
+            "{\"op_id\":10,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"a\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "\n",
+            "{\"op_id\":10,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":20,\"complete_ns\":30,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"a\"}}\n",
+        );
+        let reversed_ln3 = concat!(
+            "\n",
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":null,\"op\":{\"type\":\"Put\",\"value\":\"a\"},\"result\":null}\n",
+            "{\"op_id\":2,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":50,\"complete_ns\":10,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":null}}\n",
+        );
+        let indet_only = "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":10,\"complete_ns\":null,\"op\":{\"type\":\"Put\",\"value\":\"a\"},\"result\":null}\n";
+
+        let run_case = |label: &str,
+                        model: &str,
+                        shrink: bool,
+                        html_out: Option<&Path>,
+                        src_content: &str,
+                        overwrite_after_ingest: Option<&str>,
+                        verify_cfg: &LinearizabilityConfig,
+                        seed: u64|
+         -> (u8, usize, usize, usize, Option<String>) {
+            let src_file = dir.join(format!("{label}_src.jsonl"));
+            fs::write(&src_file, src_content).unwrap();
+            let lp = pick_free_port();
+            let pp = pick_free_port();
+            let pid_file = dir.join(format!("{label}.pid"));
+            let html_line = html_out
+                .map(|p| format!("html_report = \"{}\"\n", p.display()))
+                .unwrap_or_default();
+            let cfg_file = dir.join(format!("{label}.toml"));
+            fs::write(
+                &cfg_file,
+                format!(
+                    "[run]\nduration_secs = 1\nseed = {seed}\nmodel = \"{model}\"\nshrink = {shrink}\n{html_line}\n\
+                     [[nodes]]\nid = 0\nlisten_addr = \"127.0.0.1:{lp}\"\nproxy_addr = \"127.0.0.1:{pp}\"\ncmd = \"python3\"\nargs = [\"{echo}\", \"{lp}\", \"{pid}\"]\n\n\
+                     [workload]\ncmd = \"python3\"\nargs = [\"{writer}\", \"{src}\"]\n",
+                    echo = echo_py.display(),
+                    pid = pid_file.display(),
+                    writer = writer_py.display(),
+                    src = src_file.display(),
+                ),
+            )
+            .unwrap();
+
+            let mut reads = 0usize;
+            let mut parses = 0usize;
+            let mut admissions = 0usize;
+            let ingested_path: std::cell::RefCell<Option<PathBuf>> = std::cell::RefCell::new(None);
+            let captured_err: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+            let exit = {
+                let mut read = |p: &Path| {
+                    reads += 1;
+                    *ingested_path.borrow_mut() = Some(p.to_path_buf());
+                    let content = fs::read_to_string(p)?;
+                    if let Some(next) = overwrite_after_ingest {
+                        fs::write(p, next)?;
+                    }
+                    Ok(content)
+                };
+                let mut parse = |raw: &str| {
+                    parses += 1;
+                    let res = parse_jsonl_history_with_lines(raw);
+                    if let Err(ref msg) = res {
+                        *captured_err.borrow_mut() =
+                            Some(verify_cmd::format_parse_error(Path::new("ops.jsonl"), msg));
+                    }
+                    res
+                };
+                let mut admit = |indexed: Vec<(usize, HistoryOp)>, m: ModelKind| {
+                    admissions += 1;
+                    let res = ValidatedGenericHistory::from_indexed_ops(indexed, m);
+                    if res.is_ok() && overwrite_after_ingest.is_some() {
+                        if let Some(ref p) = *ingested_path.borrow() {
+                            fs::write(p, "{corrupted after admission}\n").unwrap();
+                        }
+                    }
+                    if let Err(ref inv) = res {
+                        *captured_err.borrow_mut() = Some(verify_cmd::format_invalid_history(
+                            Some(Path::new("ops.jsonl")),
+                            inv,
+                        ));
+                    }
+                    res
+                };
+                let mut hooks = verify_cmd::HistoryIngestHooks {
+                    read: &mut read,
+                    parse: &mut parse,
+                    admit: &mut admit,
+                };
+                execute_proxy_test_with_io(&cfg_file, verify_cfg, &mut hooks)
+            };
+            assert_pid_reaped(&pid_file);
+            (exit, reads, parses, admissions, captured_err.into_inner())
+        };
+
+        let default_cfg = LinearizabilityConfig::default();
+
+        // 1. Valid session overwritten with violating JSON after read -> still exits 0, 1 pass each.
+        let (exit, r, p, a, _) =
+            run_case("valid_mut", "kv", false, None, valid_kv, Some(buggy_lock), &default_cfg, 100);
+        assert_eq!((exit, r, p, a), (0, 1, 1, 1));
+
+        // 2. Failing lock session overwritten with valid KV after read -> still exits 1 with HTML report.
+        let lock_html = dir.join("q03_lock.html");
+        let (exit, r, p, a, _) = run_case(
+            "buggy_mut",
+            "lock",
+            true,
+            Some(&lock_html),
+            buggy_lock,
+            Some(valid_kv),
+            &default_cfg,
+            101,
+        );
+        assert_eq!((exit, r, p, a), (1, 1, 1, 1));
+        let html = fs::read_to_string(&lock_html).unwrap();
+        assert!(html.contains("lock:a") && html.contains("VIOLATION"));
+
+        // 3. Partial witness overwritten with valid KV -> still exits 1 with partial coverage.
+        let partial_html = dir.join("q03_partial.html");
+        let (exit, r, p, a, _) = run_case(
+            "partial_mut",
+            "kv",
+            false,
+            Some(&partial_html),
+            partial_kv,
+            Some(valid_kv),
+            &LinearizabilityConfig { max_nodes: 2 },
+            102,
+        );
+        assert_eq!((exit, r, p, a), (1, 1, 1, 1));
+        let phtml = fs::read_to_string(&partial_html).unwrap();
+        assert!(phtml.contains("b_viol") && phtml.contains("partial (inconclusive: a_big)"));
+
+        // 4. Inconclusive only -> exit 3, 1 pass each.
+        let (exit, r, p, a, _) = run_case(
+            "inconclusive",
+            "kv",
+            false,
+            None,
+            valid_kv,
+            None,
+            &LinearizabilityConfig { max_nodes: 1 },
+            103,
+        );
+        assert_eq!((exit, r, p, a), (3, 1, 1, 1));
+
+        // 5. Malformed JSON line number -> exit 2, Line 3 preserved, admission not called.
+        let (exit, r, p, a, err) =
+            run_case("bad_json", "kv", false, None, bad_json_ln3, None, &default_cfg, 104);
+        assert_eq!((exit, r, p, a), (2, 1, 1, 0));
+        assert!(err.unwrap().contains("Line 3"));
+
+        // 6. Duplicate op_id -> exit 2, exact line=4 and prior line 2 preserved.
+        let (exit, r, p, a, err) =
+            run_case("dup_id", "kv", false, None, dup_id_ln4, None, &default_cfg, 105);
+        assert_eq!((exit, r, p, a), (2, 1, 1, 1));
+        let msg = err.unwrap();
+        assert!(msg.contains("op=10, line=4") && msg.contains("already seen at line 2"), "{msg}");
+
+        // 7. Indeterminate op followed by malformed op on line 3 -> exit 2 (not exit 4), line=3.
+        let (exit, r, p, a, err) =
+            run_case("indet_plus_bad", "kv", false, None, reversed_ln3, None, &default_cfg, 106);
+        assert_eq!((exit, r, p, a), (2, 1, 1, 1));
+        assert!(err.unwrap().contains("line=3"));
+
+        // 8. Valid indeterminate-only (zero completions) -> exit 4, 1 pass each.
+        let (exit, r, p, a, _) =
+            run_case("zero_comp", "kv", false, None, indet_only, None, &default_cfg, 107);
+        assert_eq!((exit, r, p, a), (4, 1, 1, 1));
+
+        // 9. Whitespace-only (empty) session -> exit 4, 1 pass each (distinct from verify exit 2).
+        let (exit, r, p, a, _) =
+            run_case("empty_ws", "kv", false, None, "  \n\t\n", None, &default_cfg, 108);
+        assert_eq!((exit, r, p, a), (4, 1, 1, 1));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

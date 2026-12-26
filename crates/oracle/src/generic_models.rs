@@ -182,6 +182,101 @@ impl GenericLinearizabilityResult {
     }
 }
 
+/// Error returned when parsing and admitting a generic NDJSON history snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenericHistoryError {
+    Parse(String),
+    Invalid(InvalidGenericHistory),
+}
+
+/// An immutable, admission-checked generic history snapshot for a single [`ModelKind`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedGenericHistory {
+    model: ModelKind,
+    ops: Vec<HistoryOp>,
+    completed_ops: usize,
+    key_count: usize,
+}
+
+impl ValidatedGenericHistory {
+    /// Parses NDJSON lines once and validates the full history against `model`.
+    pub fn from_jsonl(input: &str, model: ModelKind) -> Result<Self, GenericHistoryError> {
+        let indexed = parse_jsonl_history_with_lines(input).map_err(GenericHistoryError::Parse)?;
+        Self::from_indexed_ops(indexed, model).map_err(GenericHistoryError::Invalid)
+    }
+
+    /// Validates `(1-based line, op)` pairs once against `model`, preserving line numbers on error.
+    pub fn from_indexed_ops(
+        indexed_ops: Vec<(usize, HistoryOp)>,
+        model: ModelKind,
+    ) -> Result<Self, InvalidGenericHistory> {
+        let summary = validate_generic_history_iter(
+            indexed_ops.iter().map(|(line, op)| (Some(*line), op)),
+            model,
+        )?;
+        let ops = indexed_ops.into_iter().map(|(_, op)| op).collect();
+        Ok(Self {
+            model,
+            ops,
+            completed_ops: summary.completed_ops,
+            key_count: summary.key_count,
+        })
+    }
+
+    /// Validates raw operations once against `model` and wraps them in an immutable snapshot.
+    pub fn from_ops(ops: Vec<HistoryOp>, model: ModelKind) -> Result<Self, InvalidGenericHistory> {
+        let summary = validate_generic_history_iter(ops.iter().map(|op| (None, op)), model)?;
+        Ok(Self {
+            model,
+            ops,
+            completed_ops: summary.completed_ops,
+            key_count: summary.key_count,
+        })
+    }
+
+    /// Returns the model this snapshot was validated against.
+    pub fn model(&self) -> ModelKind {
+        self.model
+    }
+
+    /// Returns the immutable slice of admitted operations.
+    pub fn ops(&self) -> &[HistoryOp] {
+        &self.ops
+    }
+
+    /// Returns the total number of admitted operations.
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Returns `true` when the snapshot contains zero operations.
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Returns the number of completed operations (`complete_ns.is_some() && result.is_some()`).
+    pub fn completed_ops(&self) -> usize {
+        self.completed_ops
+    }
+
+    /// Returns the number of distinct keys present in the snapshot.
+    pub fn key_count(&self) -> usize {
+        self.key_count
+    }
+}
+
+struct AdmissionSummary {
+    completed_ops: usize,
+    key_count: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_ADMISSION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_VALIDATE_OP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Validates every `(1-based line, op)` pair in `history` against `model` before any per-key
 /// search begins, preserving source line numbers on failure.
 pub fn validate_generic_history_with_lines(
@@ -189,6 +284,7 @@ pub fn validate_generic_history_with_lines(
     model: ModelKind,
 ) -> Result<(), InvalidGenericHistory> {
     validate_generic_history_iter(history.iter().map(|(line, op)| (Some(*line), op)), model)
+        .map(|_| ())
 }
 
 /// Validates every operation in `history` against `model` before any per-key search begins.
@@ -200,14 +296,18 @@ pub fn validate_generic_history(
     history: &[HistoryOp],
     model: ModelKind,
 ) -> Result<(), InvalidGenericHistory> {
-    validate_generic_history_iter(history.iter().map(|op| (None, op)), model)
+    validate_generic_history_iter(history.iter().map(|op| (None, op)), model).map(|_| ())
 }
 
 fn validate_generic_history_iter<'a>(
     history: impl IntoIterator<Item = (Option<usize>, &'a HistoryOp)>,
     model: ModelKind,
-) -> Result<(), InvalidGenericHistory> {
+) -> Result<AdmissionSummary, InvalidGenericHistory> {
+    #[cfg(test)]
+    TEST_ADMISSION_CALLS.with(|c| c.set(c.get() + 1));
     let mut seen_op_ids: BTreeMap<u64, Option<usize>> = BTreeMap::new();
+    let mut keys: BTreeSet<&'a str> = BTreeSet::new();
+    let mut completed_ops = 0usize;
     for (line, op) in history {
         validate_op(op, model, line)?;
         if let Some(prev_line) = seen_op_ids.insert(op.op_id, line) {
@@ -227,8 +327,15 @@ fn validate_generic_history_iter<'a>(
                 ),
             });
         }
+        if op.complete_ns.is_some() && op.result.is_some() {
+            completed_ops += 1;
+        }
+        keys.insert(op.key.as_str());
     }
-    Ok(())
+    Ok(AdmissionSummary {
+        completed_ops,
+        key_count: keys.len(),
+    })
 }
 
 fn validate_op(
@@ -236,6 +343,8 @@ fn validate_op(
     model: ModelKind,
     line: Option<usize>,
 ) -> Result<(), InvalidGenericHistory> {
+    #[cfg(test)]
+    TEST_VALIDATE_OP_CALLS.with(|c| c.set(c.get() + 1));
     if !is_op_supported(model, &op.op) {
         return Err(InvalidGenericHistory {
             key: op.key.clone(),
@@ -249,20 +358,22 @@ fn validate_op(
             ),
         });
     }
+    if let Some(end) = op.complete_ns {
+        if end < op.invoke_ns {
+            return Err(InvalidGenericHistory {
+                key: op.key.clone(),
+                op_id: Some(op.op_id),
+                line,
+                message: format!(
+                    "Key '{}': operation {} has complete_ns < invoke_ns",
+                    op.key,
+                    format_history_op(op)
+                ),
+            });
+        }
+    }
     match (op.complete_ns, &op.result) {
-        (Some(end), Some(res)) => {
-            if end < op.invoke_ns {
-                return Err(InvalidGenericHistory {
-                    key: op.key.clone(),
-                    op_id: Some(op.op_id),
-                    line,
-                    message: format!(
-                        "Key '{}': operation {} has complete_ns < invoke_ns",
-                        op.key,
-                        format_history_op(op)
-                    ),
-                });
-            }
+        (Some(_), Some(res)) => {
             if !is_result_valid_for_op(model, &op.op, res) {
                 return Err(InvalidGenericHistory {
                     key: op.key.clone(),
@@ -277,19 +388,7 @@ fn validate_op(
                 });
             }
         }
-        (Some(end), None) => {
-            if end < op.invoke_ns {
-                return Err(InvalidGenericHistory {
-                    key: op.key.clone(),
-                    op_id: Some(op.op_id),
-                    line,
-                    message: format!(
-                        "Key '{}': operation {} has complete_ns < invoke_ns",
-                        op.key,
-                        format_history_op(op)
-                    ),
-                });
-            }
+        (Some(_), None) => {
             return Err(InvalidGenericHistory {
                 key: op.key.clone(),
                 op_id: Some(op.op_id),
@@ -321,6 +420,8 @@ fn validate_op(
 /// Parses an NDJSON history string into `(1-based line number, HistoryOp)` pairs, skipping blank
 /// lines and reporting 1-based line numbers on JSON parse errors.
 pub fn parse_jsonl_history_with_lines(input: &str) -> Result<Vec<(usize, HistoryOp)>, String> {
+    #[cfg(test)]
+    TEST_PARSE_CALLS.with(|c| c.set(c.get() + 1));
     let mut ops = Vec::new();
     for (idx, line) in input.lines().enumerate() {
         let trimmed = line.trim();
@@ -357,6 +458,30 @@ pub fn check_generic_linearizability_with_config(
     check_generic_linearizability_with_limits(history, model, &SearchLimits::from_config(config))
 }
 
+/// Checks an already-validated [`ValidatedGenericHistory`] using [`LinearizabilityConfig::default`].
+pub fn check_validated_generic_history(
+    history: &ValidatedGenericHistory,
+) -> GenericLinearizabilityResult {
+    check_validated_generic_history_with_limits(history, &SearchLimits::default())
+}
+
+/// Checks an already-validated [`ValidatedGenericHistory`] without repeating admission checks.
+pub fn check_validated_generic_history_with_config(
+    history: &ValidatedGenericHistory,
+    config: &LinearizabilityConfig,
+) -> GenericLinearizabilityResult {
+    check_validated_generic_history_with_limits(history, &SearchLimits::from_config(config))
+}
+
+/// Checks an already-validated [`ValidatedGenericHistory`] with explicit search limits and
+/// without repeating admission checks.
+pub fn check_validated_generic_history_with_limits(
+    history: &ValidatedGenericHistory,
+    limits: &SearchLimits,
+) -> GenericLinearizabilityResult {
+    check_partitions_validated(&history.ops, history.model, limits)
+}
+
 /// Validates the entire `history`, then checks every key partition independently via iterative
 /// Wing & Gong search with explicit deterministic state and memory limits.
 pub fn check_generic_linearizability_with_limits(
@@ -373,6 +498,14 @@ pub fn check_generic_linearizability_with_limits(
         };
     }
 
+    check_partitions_validated(history, model, limits)
+}
+
+fn check_partitions_validated(
+    history: &[HistoryOp],
+    model: ModelKind,
+    limits: &SearchLimits,
+) -> GenericLinearizabilityResult {
     let mut by_key: BTreeMap<String, Vec<HistoryOp>> = BTreeMap::new();
     for op in history {
         by_key.entry(op.key.clone()).or_default().push(op.clone());
@@ -385,7 +518,7 @@ pub fn check_generic_linearizability_with_limits(
     let mut first_inconclusive: Option<(String, String)> = None;
 
     for (key, ops) in by_key {
-        match check_key_status_with_limits(&key, &ops, model, limits) {
+        match check_key_status_validated(&key, &ops, model, limits) {
             KeyCheckStatus::Valid => {
                 has_conclusive = true;
                 checks.push(KeyCheckSummary {
@@ -791,7 +924,12 @@ pub(crate) fn check_key_status(
     model: ModelKind,
     max_nodes: usize,
 ) -> KeyCheckStatus {
-    check_key_status_with_limits(
+    for op in raw_ops {
+        if let Err(err) = validate_op(op, model, None) {
+            return KeyCheckStatus::Malformed(err);
+        }
+    }
+    check_key_status_validated(
         key,
         raw_ops,
         model,
@@ -802,18 +940,12 @@ pub(crate) fn check_key_status(
     )
 }
 
-fn check_key_status_with_limits(
+fn check_key_status_validated(
     key: &str,
     raw_ops: &[HistoryOp],
     model: ModelKind,
     limits: &SearchLimits,
 ) -> KeyCheckStatus {
-    for op in raw_ops {
-        if let Err(err) = validate_op(op, model, None) {
-            return KeyCheckStatus::Malformed(err);
-        }
-    }
-
     let mut relevant: Vec<HistoryOp> = raw_ops
         .iter()
         .filter(|op| should_include_op(op))
@@ -2906,6 +3038,116 @@ mod tests {
             check_generic_linearizability_with_limits(&two_concurrent, ModelKind::Kv, &zero_mem),
             GenericLinearizabilityResult::Inconclusive { message, .. }
                 if message.contains("search memory budget")
+        ));
+    }
+
+    #[test]
+    fn validated_snapshot_parses_and_admits_once_and_raw_api_still_validates() {
+        let raw = concat!(
+            "\n",
+            "{\"op_id\":1,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"a\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "{\"op_id\":2,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":15,\"complete_ns\":null,\"op\":{\"type\":\"Put\",\"value\":\"b\"},\"result\":null}\n",
+            "{\"op_id\":3,\"client_id\":3,\"key\":\"k1\",\"invoke_ns\":20,\"complete_ns\":30,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":null}}\n",
+        );
+
+        let reset = || {
+            TEST_PARSE_CALLS.with(|c| c.set(0));
+            TEST_ADMISSION_CALLS.with(|c| c.set(0));
+            TEST_VALIDATE_OP_CALLS.with(|c| c.set(0));
+        };
+        let counts = || {
+            (
+                TEST_PARSE_CALLS.with(std::cell::Cell::get),
+                TEST_ADMISSION_CALLS.with(std::cell::Cell::get),
+                TEST_VALIDATE_OP_CALLS.with(std::cell::Cell::get),
+            )
+        };
+
+        reset();
+        let snapshot = ValidatedGenericHistory::from_jsonl(raw, ModelKind::Kv)
+            .expect("valid snapshot must pass admission");
+        assert_eq!(counts(), (1, 1, 3));
+        assert_eq!(snapshot.model(), ModelKind::Kv);
+        assert_eq!(snapshot.len(), 3);
+        assert!(!snapshot.is_empty());
+        assert_eq!(snapshot.completed_ops(), 2);
+        assert_eq!(snapshot.key_count(), 2);
+        assert_eq!(snapshot.ops().len(), 3);
+
+        // Checking the validated snapshot performs zero extra parses or admission passes.
+        reset();
+        assert_eq!(
+            check_validated_generic_history(&snapshot),
+            GenericLinearizabilityResult::Valid
+        );
+        assert_eq!(counts(), (0, 0, 0));
+
+        // Raw public checker still validates once across all ops (never twice per op).
+        reset();
+        assert_eq!(
+            check_generic_linearizability(snapshot.ops(), ModelKind::Kv),
+            GenericLinearizabilityResult::Valid
+        );
+        assert_eq!(counts(), (0, 1, 3));
+
+        // Snapshot admission preserves 1-based line numbers on duplicate op_id and malformed ops.
+        let dup = concat!(
+            "\n",
+            "{\"op_id\":7,\"client_id\":1,\"key\":\"k0\",\"invoke_ns\":0,\"complete_ns\":10,\"op\":{\"type\":\"Put\",\"value\":\"a\"},\"result\":{\"type\":\"Ok\"}}\n",
+            "\n",
+            "{\"op_id\":7,\"client_id\":2,\"key\":\"k0\",\"invoke_ns\":15,\"complete_ns\":25,\"op\":{\"type\":\"Get\"},\"result\":{\"type\":\"Value\",\"value\":\"a\"}}\n",
+        );
+        let err = ValidatedGenericHistory::from_jsonl(dup, ModelKind::Kv)
+            .expect_err("duplicate op_id must fail admission");
+        match err {
+            GenericHistoryError::Invalid(inv) => {
+                assert_eq!(inv.line, Some(4));
+                assert_eq!(inv.op_id, Some(7));
+                assert!(inv.message.contains("already seen at line 2"), "{inv:?}");
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+
+        // Empty snapshot is accepted at the library boundary with zero counts.
+        reset();
+        let empty = ValidatedGenericHistory::from_jsonl("  \n\t\n", ModelKind::Kv)
+            .expect("library accepts empty history");
+        assert_eq!(counts(), (1, 1, 0));
+        assert!(empty.is_empty());
+        assert_eq!(empty.completed_ops(), 0);
+        assert_eq!(empty.key_count(), 0);
+        assert_eq!(
+            check_validated_generic_history(&empty),
+            GenericLinearizabilityResult::Valid
+        );
+
+        // `validate_op` still reports `complete_ns < invoke_ns` before missing result after lifting the check.
+        let reversed_missing = mk_op(9, 1, "k0", 50, Some(10), GenericOp::Get, None);
+        let err = ValidatedGenericHistory::from_indexed_ops(
+            vec![(3, reversed_missing)],
+            ModelKind::Kv,
+        )
+        .expect_err("reversed timestamp without result must fail");
+        assert_eq!(err.line, Some(3));
+        assert!(err.message.contains("complete_ns < invoke_ns"), "{err:?}");
+
+        // Valid `from_ops` rejects unvalidated input and keeps valid snapshots immutable.
+        let raw_bad = vec![mk_op(
+            1,
+            1,
+            "k0",
+            20,
+            Some(10),
+            GenericOp::Get,
+            Some(GenericResult::Value { value: None }),
+        )];
+        assert!(ValidatedGenericHistory::from_ops(raw_bad, ModelKind::Kv).is_err());
+
+        // `parse` error returns `GenericHistoryError::Parse` with 1-based line number.
+        let bad_json = "\n\n{bad}\n";
+        assert!(matches!(
+            ValidatedGenericHistory::from_jsonl(bad_json, ModelKind::Kv),
+            Err(GenericHistoryError::Parse(msg)) if msg.contains("Line 3")
         ));
     }
 }
