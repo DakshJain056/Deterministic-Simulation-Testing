@@ -1,9 +1,9 @@
 ---
 trigger: always_on
-description: "Automatically commits and pushes every completed ticket to GitHub after the mechanical gate passes."
+description: "Push each completed backend ticket to GitHub after verification."
 ---
-# Automated GitHub Delivery Protocol
-1. **Never push unverified code:** Always ship using `./scripts/ship_ticket.sh <TXX> "<short summary>"`, which runs `./scripts/gate_ticket.sh` first.
-2. **One clean commit per ticket:** Immediately after updating `docs/memory/` and `specs/STATUS.md` for a completed ticket, run `./scripts/ship_ticket.sh <TXX> "<summary>"` without waiting for user confirmation.
-3. **Self-heal rebase conflicts:** If a parallel agent updated `docs/memory/HANDOVER.md`, `DECISIONS.md`, `WORKAROUNDS_AND_GOTCHAS.md`, or `specs/STATUS.md`, keep BOTH entries chronologically, run `git add -A && git rebase --continue && git push -u origin main`.
-4. **Never use `--force` or `--no-verify`.**
+# GitHub ticket delivery
+
+For Q00–Q07 and T21–T68 follow the [roadmap delivery procedure](../../specs/BACKEND_ROADMAP.md#github-delivery). Automatically ship one verified ticket to origin/main with `./scripts/ship_ticket.sh <ID> "summary"` after staging only the reviewed ticket changes. Require remote SHA confirmation. Honor explicit local-only requests.
+
+Never ship previews, planning work, failed gates, unrelated changes or historical tickets automatically. Do not force-push, bypass hooks or rebase automatically.
